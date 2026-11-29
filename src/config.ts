@@ -127,6 +127,15 @@ const DEFAULT_PLANS: PlanConfig[] = [
     credRef: null,
     extra: {},
   },
+  {
+    slug: 'opencode-go',
+    name: 'OpenCode Go',
+    adapter: 'opencode-go',
+    enabled: true,
+    pollIntervalSec: 300,
+    credRef: null,
+    extra: {},
+  },
 ];
 
 export function homeDir(): string {
@@ -180,9 +189,9 @@ export function loadConfig(): AppConfig {
       user = {};
     }
   }
-  const plans: PlanConfig[] = normalizePlanSet(
+  const plans: PlanConfig[] = backfillNewDefaults(normalizePlanSet(
     Array.isArray(user.plans) && user.plans.length > 0 ? user.plans : DEFAULT_PLANS,
-  );
+  ));
   return {
     port: envPort() ?? user.port ?? 9288,
     plans,
@@ -266,6 +275,18 @@ export function savePlansConfig(plans: PlanConfig[]): void {
   mkdirSync(ensureHome(), { recursive: true });
   writeFileSync(file, JSON.stringify(doc, null, 2) + '\n', { mode: 0o600 });
   chmodSync(file, 0o600);
+}
+
+/**
+ * 已有 config.json 的用户升级时,自动补入 DEFAULT_PLANS 里新增的 adapter。
+ * 条件:用户 plans 里没有任何 plan 使用该 adapter——说明是新增的,不是用户
+ * 主动删掉的(删掉的 adapter 不会再被补回,因为 config.json 保存时已落盘;
+ * 要重新使用需去设置页手动添加)。
+ */
+function backfillNewDefaults(plans: PlanConfig[]): PlanConfig[] {
+  const userAdapters = new Set(plans.map((p) => p.adapter));
+  const missing = DEFAULT_PLANS.filter((def) => !userAdapters.has(def.adapter));
+  return missing.length > 0 ? [...plans, ...missing] : plans;
 }
 
 /** 将历史上的 GLM legacy/current 双 plan 收敛为一个 provider。 */

@@ -1,5 +1,5 @@
 import { describe, expect, test } from 'bun:test';
-import { DEFAULT_PLANS, DEFAULT_RESUME, normalizePlanSet } from '../src/config.ts';
+import { DEFAULT_PLANS, DEFAULT_RESUME, loadConfig, normalizePlanSet } from '../src/config.ts';
 
 describe('plan configuration', () => {
   test('默认配置只暴露一个 GLM plan，且不要求 region', () => {
@@ -18,6 +18,18 @@ describe('plan configuration', () => {
     const glm = plans.filter((plan) => plan.adapter === 'glm');
     expect(glm).toHaveLength(1);
     expect(glm[0]!.slug).toBe('glm');
+  });
+
+  test('DEFAULT_PLANS 包含 opencode-go', () => {
+    const oc = DEFAULT_PLANS.find((p) => p.adapter === 'opencode-go');
+    expect(oc).toBeDefined();
+    expect(oc!.slug).toBe('opencode-go');
+  });
+
+  test('loadConfig 自动补入新 adapter（已有 config 的用户升级）', () => {
+    const cfg = loadConfig();
+    const adapters = new Set(cfg.plans.map((p) => p.adapter));
+    expect(adapters.has('opencode-go')).toBe(true);
   });
 
   test('DSH resume defaults to the web GUI URL', () => {
