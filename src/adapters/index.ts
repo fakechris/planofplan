@@ -10,6 +10,7 @@ import { factoryAdapter } from './factory.ts';
 import { deepseekAdapter } from './deepseek.ts';
 import { agyAdapter } from './agy.ts';
 import { devinAdapter } from './devin.ts';
+import { opencodeGoAdapter } from './opencode-go.ts';
 
 export const registry: Record<string, PlanAdapter> = {
   minimax: minimaxAdapter,
@@ -23,6 +24,7 @@ export const registry: Record<string, PlanAdapter> = {
   deepseek: deepseekAdapter,
   agy: agyAdapter,
   devin: devinAdapter,
+  'opencode-go': opencodeGoAdapter,
 };
 
 export function getAdapter(slug: string): PlanAdapter | null {
