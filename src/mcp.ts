@@ -116,7 +116,8 @@ function toolPlanQuotaStatus(store: Store, cfg: AppConfig): string {
       const unit = w.unit && w.unit !== 'percent' ? ` ${w.unit}` : '';
       const reset = w.resetAt != null ? `, ${fmtReset(w.resetAt, now)}` : '';
       const note = w.note ? ` (${w.note})` : '';
-      const forecast = w.forecast ? ` · forecast: ${formatQuotaForecast(w.forecast, { now, locale: 'en' })}` : '';
+      const forecastText = w.forecast ? formatQuotaForecast(w.forecast, { locale: 'en' }) : '';
+      const forecast = forecastText ? ` · ${forecastText}` : '';
       lines.push(`  ${w.label}: ${used}${total}${unit}${pct}${reset}${note}${forecast}`);
     }
   }

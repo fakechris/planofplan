@@ -30,20 +30,20 @@ describe('CLI usage forecast', () => {
       const plan = DEFAULT_PLANS.find((item) => item.slug === 'antigravity')!;
       store.syncPlan(plan);
       const now = Date.now();
-      const t0 = now - 2 * 3_600_000;
-      for (let index = 0; index < 3; index += 1) {
+      const t0 = now - 2.5 * 3_600_000;
+      for (let index = 0; index < 6; index += 1) {
         store.insertWindows(plan.slug, [{
-          window: 'gemini_weekly', label: 'Gemini Week', used: 36 + index * 2, total: 100,
-          unit: 'percent', percentage: 36 + index * 2, resetAt: now + 24 * 3_600_000, note: null,
-        }], t0 + index * 3_600_000);
+          window: 'gemini_rolling_5h', label: 'Gemini 5H', used: 20 + index, total: 100,
+          unit: 'percent', percentage: 20 + index, resetAt: now + 5 * 3_600_000, note: null,
+        }], t0 + index * 30 * 60_000);
       }
       store.close();
 
       const human = await runUsage(home, ['--provider', plan.slug]);
       expect(human.code).toBe(0);
       expect(human.stderr).toBe('');
-      expect(human.stdout).toContain('预测：');
-      expect(human.stdout).toContain('🟢 按当前速度，本周期额度大致够用');
+      expect(human.stdout).toContain('预计剩约 65%');
+      expect(human.stdout).not.toContain('预测：');
       expect(human.stdout).not.toContain('百分点');
       expect(human.stdout).not.toContain('置信度');
 

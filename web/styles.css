@@ -676,7 +676,7 @@ a.attr-sha:hover { text-decoration: underline; }
 .win { position: relative; }
 .win-head { justify-content: space-between; gap: 10px; margin-bottom: 7px; font-size: var(--text-sm); }
 .win-label { color: var(--text); font-weight: var(--weight-semibold); }
-.win-meta { color: var(--muted); font-variant-numeric: tabular-nums; }
+.win-meta { flex: 0 0 auto; color: var(--muted); font-variant-numeric: tabular-nums; }
 /* 余额/进度的主数字:白 + 大号,跟 usage-metric 一档;balance-only provider 在此渲
    染余额值,pct-providers 在此渲染百分比。 */
 .win-meta b { color: var(--text); font-size: var(--text-xl); font-weight: var(--weight-bold); letter-spacing: -0.02em; font-variant-numeric: tabular-nums; }
@@ -704,19 +704,13 @@ a.attr-sha:hover { text-decoration: underline; }
 .forecast-marker.bad { border-color: var(--danger); }
 .forecast-marker.unknown { border-color: var(--muted); }
 .forecast-marker.confidence-low { border-left-style: dashed; opacity: 0.65; }
+/* 跨周期结论与窗口标题、当前百分比同一行，不额外占高度。 */
 .win-forecast {
-  display: flex; align-items: baseline; gap: 6px; margin-top: 6px;
-  color: var(--muted); font-size: var(--text-xs); line-height: 1.45;
-  font-variant-numeric: tabular-nums;
+  min-width: 0; margin-left: auto; margin-right: 10px;
+  overflow: hidden; color: var(--warn); font-size: var(--text-xs);
+  font-variant-numeric: tabular-nums; white-space: nowrap; text-overflow: ellipsis;
 }
-.win-forecast::before {
-  content: ''; flex: 0 0 auto; width: 4px; height: 4px;
-  border-radius: 50%; background: var(--accent-2);
-}
-.win-forecast.confidence-low { opacity: 0.78; }
-.win-forecast.confidence-low::before, .win-forecast.confidence-none::before { background: var(--muted); }
-.win-forecast.projected-bad { color: var(--danger); }
-.win-forecast.projected-bad::before { background: var(--danger); }
+.win-forecast.forecast-short { color: var(--danger); }
 .win-forecast[hidden] { display: none; }
 .win-foot { justify-content: space-between; gap: 10px; margin-top: 7px; font-size: var(--text-xs); }
 .win-reset { color: var(--muted); font-variant-numeric: tabular-nums; }
