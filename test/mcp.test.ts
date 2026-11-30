@@ -160,8 +160,10 @@ describe('mcp tools', () => {
     const server = createServer(store, scheduler as never, { port: 9291, plans: DEFAULT_PLANS });
     const text = await callTool(server, 'plan_quota_status', {});
     expect(text).toContain('forecast:');
-    expect(text).toContain('pp/h');
-    expect(text).toContain('estimated remaining at reset');
+    expect(text).toContain('🔴');
+    expect(text).toContain('Runs out in about 6h');
+    expect(text).not.toContain('pp/h');
+    expect(text).not.toContain('confidence');
   });
 
   test('usage_summary 汇总本地 token 记录', async () => {

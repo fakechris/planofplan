@@ -6,7 +6,7 @@
 
 两条产品线：**额度与消耗**（多 plan 配额 dashboard + macOS menubar，形态参考 CodexBar，架构参考 onWatch）是入口和钩子；**工作谱系**（session → 需求 → commit 的归因链）是主线。session 索引层设计参照 Obelisk 研究（[`docs/obelisk-session-research.md`](docs/obelisk-session-research.md)）。
 
-**当前版本：[v0.1.2](https://github.com/fakechris/planofplan/releases/tag/v0.1.2)**（2026-11-30，智能额度预测与完整 App Bundle 重建）
+**当前版本：[v0.1.3](https://github.com/fakechris/planofplan/releases/tag/v0.1.3)**（2026-11-30，简化额度预测为用户可读状态）
 
 | 里程碑 | 内容 | 状态 |
 |---|---|---|
@@ -23,7 +23,7 @@ session 索引只读 agent 原生日志（L0 不可变），索引库可随时�
 
 ### 额度预测（本地计算）
 
-每个额度窗口独立显示最近消耗速度、预计用尽时间、重置前预计剩余和置信度。预测只读取已有快照，不新增供应商请求，也不把 token 日志换算成订阅额度。样本不足、快照过期、窗口禁用或纯余额窗口会明确降级，不输出看似精确的预测；文案不包含加速、降速或切换模型建议。Droid Standard/Core 与 AGY Gemini/Claude-GPT 始终分开计算。
+每个额度窗口独立判断“快用完”和“可能剩很多”：🔴 显示预计用完时间，🟡 显示周期结束时预计剩余，🟢 表示按当前速度大致够用。用户面不显示百分点/小时或置信度文字；JSON API 仍保留完整技术字段，低置信度通过虚线标记表示。预测只读取已有快照，不新增供应商请求，也不把 token 日志换算成订阅额度。样本不足、快照过期、窗口禁用或纯余额窗口会明确降级。Droid Standard/Core 与 AGY Gemini/Claude-GPT 始终分开计算。
 
 ## 快速开始
 

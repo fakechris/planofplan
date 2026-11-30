@@ -703,6 +703,7 @@ a.attr-sha:hover { text-decoration: underline; }
 .forecast-marker.warn { border-color: var(--warn); }
 .forecast-marker.bad { border-color: var(--danger); }
 .forecast-marker.unknown { border-color: var(--muted); }
+.forecast-marker.confidence-low { border-left-style: dashed; opacity: 0.65; }
 .win-forecast {
   display: flex; align-items: baseline; gap: 6px; margin-top: 6px;
   color: var(--muted); font-size: var(--text-xs); line-height: 1.45;
@@ -712,6 +713,7 @@ a.attr-sha:hover { text-decoration: underline; }
   content: ''; flex: 0 0 auto; width: 4px; height: 4px;
   border-radius: 50%; background: var(--accent-2);
 }
+.win-forecast.confidence-low { opacity: 0.78; }
 .win-forecast.confidence-low::before, .win-forecast.confidence-none::before { background: var(--muted); }
 .win-forecast.projected-bad { color: var(--danger); }
 .win-forecast.projected-bad::before { background: var(--danger); }

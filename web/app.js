@@ -216,48 +216,40 @@ function forecastDuration(ms) {
   return restHours > 0 ? `${days} 天 ${restHours} 小时` : `${days} 天`;
 }
 
-/** 只描述按最近速度的预测，不生成加速、降速或切换建议。 */
+/** 用户面只显示“快用完/会剩很多”，技术字段留在 JSON 与 tooltip。 */
 function forecastText(forecast, now) {
   if (!forecast) return '';
-  const confidence = { high: '高', medium: '中', low: '低', none: '未知' }[forecast.confidence] ?? '未知';
   const fallback = {
-    insufficient_data: '趋势不足 · 暂不预测',
-    stale: '快照过期 · 预测暂停',
-    disabled: '不适用',
-    unknown: '数据不足 · 暂不预测',
-    reset_required: '等待重置后的新快照',
+    insufficient_data: '⚪ 再观察一会儿才能判断',
+    stale: '⚪ 数据还没更新，暂停判断',
+    disabled: '— 当前不适用',
+    unknown: '⚪ 暂时无法判断',
+    reset_required: '⚪ 等待重置后的新数据',
   };
-  if (forecast.status !== 'ok' && forecast.status !== 'no_consumption') return fallback[forecast.status] ?? '暂不预测';
+  if (forecast.status !== 'ok' && forecast.status !== 'no_consumption') return fallback[forecast.status] ?? '⚪ 暂时无法判断';
 
-  const parts = [];
-  if (forecast.status === 'no_consumption') {
-    parts.push('近期未观察到消耗');
-  } else if (Number.isFinite(forecast.ratePerHour)) {
-    parts.push(forecast.unit === 'percent'
-      ? `${forecastNumber(forecast.ratePerHour)} 个百分点/小时`
-      : `${forecastNumber(forecast.ratePerHour)} ${forecast.unit}/小时`);
+  if (Number.isFinite(forecast.used) && Number.isFinite(forecast.capacity) && forecast.used >= forecast.capacity) {
+    return '🔴 当前额度已用完';
   }
-  if (Number.isFinite(forecast.estimatedExhaustionAt)) {
-    if (Number.isFinite(forecast.used) && Number.isFinite(forecast.capacity) && forecast.used >= forecast.capacity) {
-      parts.push('当前窗口已用尽');
-    } else if (forecast.expectedToExhaustBeforeReset === false) {
-      parts.push('本次重置前预计不会用尽');
-    } else if (forecast.estimatedExhaustionAt <= now) {
-      parts.push('预计即将用尽');
-    } else if (forecast.resetAt == null) {
-      parts.push(`若不重置预计 ${forecastDuration(forecast.estimatedExhaustionAt - now)}后用尽`);
-    } else {
-      parts.push(`预计 ${forecastDuration(forecast.estimatedExhaustionAt - now)}后用尽`);
-    }
+  if (forecast.expectedToExhaustBeforeReset === true && Number.isFinite(forecast.estimatedExhaustionAt)) {
+    return forecast.estimatedExhaustionAt <= now
+      ? '🔴 即将用完'
+      : `🔴 约 ${forecastDuration(forecast.estimatedExhaustionAt - now)}后用完`;
   }
-  if (Number.isFinite(forecast.estimatedRemainingAtReset)) {
-    const remaining = forecast.unit === 'percent'
-      ? `${forecastNumber(forecast.estimatedRemainingAtReset)}%`
-      : `${forecastNumber(forecast.estimatedRemainingAtReset)} ${forecast.unit}`;
-    parts.push(`重置前预计剩 ${remaining}`);
+
+  const remainingPct = Number.isFinite(forecast.estimatedRemainingAtReset) && Number.isFinite(forecast.capacity) && forecast.capacity > 0
+    ? Math.max(0, Math.min(100, (forecast.estimatedRemainingAtReset / forecast.capacity) * 100))
+    : null;
+  if (remainingPct != null && remainingPct <= 0) return '🔴 本周期结束时预计用完';
+  if (forecast.status === 'no_consumption' && remainingPct != null && remainingPct < 5) {
+    return `🔴 当前只剩约 ${forecastNumber(remainingPct)}%，近期没有新增消耗`;
   }
-  parts.push(`置信度${confidence}`);
-  return parts.join(' · ');
+  if (remainingPct != null && remainingPct >= 20) {
+    return `🟡 按当前速度，本周期预计会剩约 ${forecastNumber(remainingPct)}%`;
+  }
+  if (remainingPct != null) return '🟢 按当前速度，本周期额度大致够用';
+  if (forecast.resetAt == null) return '⚪ 重置时间未知，暂时无法判断';
+  return '⚪ 暂时无法判断';
 }
 
 function forecastProjectedPercentage(forecast) {
@@ -3451,7 +3443,7 @@ function renderPlan(p, now) {
       if (forecastMarker) {
         if (hasPct && projectedPct != null && !isReset && (w.forecast.status === 'ok' || w.forecast.status === 'no_consumption')) {
           forecastMarker.style.left = `${projectedPct}%`;
-          forecastMarker.className = `forecast-marker ${levelClass(projectedPct)}`;
+          forecastMarker.className = `forecast-marker ${levelClass(projectedPct)} confidence-${w.forecast.confidence}`;
           forecastMarker.title = `预计重置前用量 ${Math.round(projectedPct)}%`;
           forecastMarker.hidden = false;
         } else {
