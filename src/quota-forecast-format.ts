@@ -1,5 +1,7 @@
 import type { QuotaForecast } from './types.ts';
 
+const MIN_DIVERGENCE_PCT = 10;
+
 export interface QuotaForecastFormatOptions {
   locale?: 'zh' | 'en';
 }
@@ -23,13 +25,18 @@ export function formatQuotaForecast(forecast: QuotaForecast, options: QuotaForec
   const usedPct = forecast.used != null && forecast.capacity != null && forecast.capacity > 0
     ? (forecast.used / forecast.capacity) * 100
     : null;
+  const projectedUsedPct = forecast.estimatedUsedAtReset != null && forecast.capacity != null && forecast.capacity > 0
+    ? (forecast.estimatedUsedAtReset / forecast.capacity) * 100
+    : null;
+  const divergencePct = usedPct != null && projectedUsedPct != null ? projectedUsedPct - usedPct : null;
   if (forecast.expectedToExhaustBeforeReset === true) {
     if (usedPct != null && usedPct >= 75) return '';
+    if (divergencePct == null || divergencePct < MIN_DIVERGENCE_PCT) return '';
     return locale === 'zh' ? '按此速度会不够' : 'Current pace will run short';
   }
 
   const remainingPct = remainingPercent(forecast);
-  if (remainingPct != null && remainingPct >= 20) {
+  if (remainingPct != null && remainingPct >= 20 && divergencePct != null && divergencePct >= MIN_DIVERGENCE_PCT) {
     return locale === 'zh'
       ? `预计剩约 ${fmtPercent(remainingPct)}%`
       : `About ${fmtPercent(remainingPct)}% may remain`;

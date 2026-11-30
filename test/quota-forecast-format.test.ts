@@ -27,14 +27,36 @@ describe('formatQuotaForecast', () => {
     expect(formatQuotaForecast(base, { locale: 'zh' })).toBe('');
   });
 
-  test('只有预计明显剩余时显示一句跨周期结论', () => {
+  test('只有预计明显剩余且与当前进度有明显差异时才显示', () => {
     const text = formatQuotaForecast({ ...base, estimatedRemainingAtReset: 35, estimatedUsedAtReset: 65 }, { locale: 'zh' });
     expect(text).toBe('预计剩约 35%');
+  });
+
+  test('预计剩余与当前进度几乎互补时不重复展示', () => {
+    const text = formatQuotaForecast({
+      ...base,
+      used: 18,
+      estimatedUsedAtReset: 18.3,
+      estimatedRemainingAtReset: 81.7,
+      expectedToExhaustBeforeReset: false,
+    }, { locale: 'zh' });
+    expect(text).toBe('');
   });
 
   test('当前还不紧张但按此速度会不够时显示短缺结论', () => {
     const text = formatQuotaForecast({ ...base, expectedToExhaustBeforeReset: true, estimatedExhaustionAt: 8 * 3_600_000 }, { locale: 'zh' });
     expect(text).toBe('按此速度会不够');
+  });
+
+  test('预测终点与当前进度差异不足 10 个百分点时不显示', () => {
+    const text = formatQuotaForecast({
+      ...base,
+      used: 70,
+      expectedToExhaustBeforeReset: true,
+      estimatedUsedAtReset: 75,
+      estimatedRemainingAtReset: 25,
+    }, { locale: 'zh' });
+    expect(text).toBe('');
   });
 
   test('已经快用完时不重复进度条颜色', () => {
