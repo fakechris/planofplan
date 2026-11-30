@@ -14,6 +14,39 @@ function app() {
   return createServer(store, scheduler as never, { port: 9291, plans: DEFAULT_PLANS });
 }
 
+describe('quota forecast API', () => {
+  test('overview 在每个窗口下返回本地预测且不改变 quota 字段', async () => {
+    const store = openMemoryDb();
+    for (const plan of DEFAULT_PLANS) store.syncPlan(plan);
+    const plan = DEFAULT_PLANS.find((item) => item.slug === 'antigravity')!;
+    const now = Date.now();
+    const t0 = now - 2 * 3_600_000;
+    for (let index = 0; index < 3; index += 1) {
+      store.insertWindows(plan.slug, [{
+        window: 'gemini_weekly',
+        label: 'Gemini Week',
+        used: 20 + index * 10,
+        total: 100,
+        unit: 'percent',
+        percentage: 20 + index * 10,
+        resetAt: now + 24 * 3_600_000,
+        note: null,
+      }], t0 + index * 3_600_000);
+    }
+
+    const response = await createServer(store, scheduler as never, { port: 9291, plans: DEFAULT_PLANS })
+      .request('http://localhost/api/overview');
+    expect(response.status).toBe(200);
+    const body = await response.json() as {
+      plans: Array<{ slug: string; windows: Array<{ percentage: number | null; forecast?: { ratePerHour: number | null; estimatedRemainingAtReset: number | null } }> }>;
+    };
+    const window = body.plans.find((item) => item.slug === plan.slug)!.windows[0]!;
+    expect(window.percentage).toBe(40);
+    expect(window.forecast?.ratePerHour).toBeCloseTo(10, 6);
+    expect(window.forecast?.estimatedRemainingAtReset).not.toBeNull();
+  });
+});
+
 describe('Kimi browser policy', () => {
   test('usage API returns token aggregates separately from quota overview', async () => {
     const store = openMemoryDb();

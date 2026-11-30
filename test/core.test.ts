@@ -300,10 +300,106 @@ describe('buildOverview window reset normalization', () => {
     const w5hAfter = afterReset.plans[0]!.windows.find((w) => w.window === 'rolling_5h')!;
     expect(w5hAfter.percentage).toBe(0);
     expect(w5hAfter.resetAt).toBe(resetTime5h);
+    expect(w5hAfter.forecast?.status).toBe('reset_required');
 
     // Week 窗口尚未到期，百分比保持不变
     const weekAfter = afterReset.plans[0]!.windows.find((w) => w.window === 'weekly')!;
     expect(weekAfter.percentage).toBe(14);
+  });
+});
+
+describe('buildOverview quota forecasts', () => {
+  test('AGY 的 Gemini 与 Claude/GPT 窗口分别预测，不合并速率', () => {
+    const store = openMemoryDb();
+    const plan = DEFAULT_PLANS.find((item) => item.slug === 'antigravity')!;
+    store.syncPlan(plan);
+    const t0 = Date.parse('2026-11-29T00:00:00Z');
+    const weekReset = t0 + 7 * 86_400_000;
+    const fiveHourReset = t0 + 5 * 3_600_000;
+    for (let index = 0; index < 3; index += 1) {
+      store.insertWindows(plan.slug, [
+        { window: 'gemini_weekly', label: 'Gemini Week', used: 10 + index * 10, total: 100, unit: 'percent', percentage: 10 + index * 10, resetAt: weekReset, note: null },
+        { window: 'claude_gpt_weekly', label: 'Claude/GPT Week', used: 60 + index * 5, total: 100, unit: 'percent', percentage: 60 + index * 5, resetAt: weekReset, note: null },
+        { window: 'gemini_rolling_5h', label: 'Gemini 5H', used: index * 20, total: 100, unit: 'percent', percentage: index * 20, resetAt: fiveHourReset, note: null },
+        { window: 'claude_gpt_rolling_5h', label: 'Claude/GPT 5H', used: 50 + index * 10, total: 100, unit: 'percent', percentage: 50 + index * 10, resetAt: fiveHourReset, note: null },
+      ], t0 + index * 3_600_000);
+    }
+
+    const overview = buildOverview(store, [plan], t0 + 2 * 3_600_000);
+    const windows = overview.plans[0]!.windows;
+    expect(windows).toHaveLength(4);
+    expect(windows.find((w) => w.window === 'gemini_weekly')?.forecast?.ratePerHour).toBeCloseTo(10, 6);
+    expect(windows.find((w) => w.window === 'claude_gpt_weekly')?.forecast?.ratePerHour).toBeCloseTo(5, 6);
+    expect(windows.find((w) => w.window === 'gemini_rolling_5h')?.forecast?.ratePerHour).toBeCloseTo(20, 6);
+    expect(windows.find((w) => w.window === 'claude_gpt_rolling_5h')?.forecast?.ratePerHour).toBeCloseTo(10, 6);
+  });
+
+  test('Droid Standard 与 Core 的六窗口各自独立预测', () => {
+    const store = openMemoryDb();
+    const plan = DEFAULT_PLANS.find((item) => item.slug === 'factory')!;
+    store.syncPlan(plan);
+    const t0 = Date.parse('2026-11-29T00:00:00Z');
+    for (let index = 0; index < 3; index += 1) {
+      const windows: QuotaWindow[] = [];
+      for (const [prefix, base, fiveHourStep, weekStep, monthStep] of [
+        ['standard', 10, 4, 2, 1],
+        ['core', 40, 7, 3, 4],
+      ] as const) {
+        windows.push(
+          { window: `${prefix}_5h`, label: `${prefix} 5H`, used: base + index * fiveHourStep, total: 100, unit: 'percent', percentage: base + index * fiveHourStep, resetAt: t0 + 5 * 3_600_000, note: null },
+          { window: `${prefix}_weekly`, label: `${prefix} Week`, used: base + index * weekStep, total: 100, unit: 'percent', percentage: base + index * weekStep, resetAt: t0 + 7 * 86_400_000, note: null },
+          { window: `${prefix}_monthly`, label: `${prefix} Month`, used: base + index * monthStep, total: 100, unit: 'percent', percentage: base + index * monthStep, resetAt: t0 + 30 * 86_400_000, note: null },
+        );
+      }
+      store.insertWindows(plan.slug, windows, t0 + index * 3_600_000);
+    }
+
+    const overview = buildOverview(store, [plan], t0 + 2 * 3_600_000);
+    const windows = overview.plans[0]!.windows;
+    expect(windows).toHaveLength(6);
+    expect(windows.find((w) => w.window === 'standard_5h')?.forecast?.ratePerHour).toBeCloseTo(4, 6);
+    expect(windows.find((w) => w.window === 'core_5h')?.forecast?.ratePerHour).toBeCloseTo(7, 6);
+    expect(windows.find((w) => w.window === 'standard_weekly')?.forecast?.ratePerHour).toBeCloseTo(2, 6);
+    expect(windows.find((w) => w.window === 'core_weekly')?.forecast?.ratePerHour).toBeCloseTo(3, 6);
+    expect(windows.find((w) => w.window === 'standard_monthly')?.forecast?.ratePerHour).toBeCloseTo(1, 6);
+    expect(windows.find((w) => w.window === 'core_monthly')?.forecast?.ratePerHour).toBeCloseTo(4, 6);
+    expect(windows.find((w) => w.window === 'standard_weekly')?.forecast?.resetSemantics).toBe('provider_reported_rolling_unverified');
+    expect(windows.find((w) => w.window === 'standard_weekly')?.forecast?.source).toBe('adapter_snapshot');
+  });
+
+  test('同一快照的重复 overview 调用复用预测历史', () => {
+    const store = openMemoryDb();
+    const plan = DEFAULT_PLANS.find((item) => item.slug === 'antigravity')!;
+    store.syncPlan(plan);
+    const now = Date.now();
+    store.insertWindows(plan.slug, [{
+      window: 'gemini_weekly', label: 'Gemini Week', used: 40, total: 100, unit: 'percent',
+      percentage: 40, resetAt: now + 86_400_000, note: null,
+    }], now);
+    const original = store.recentHistory.bind(store);
+    let calls = 0;
+    store.recentHistory = (...args) => {
+      calls += 1;
+      return original(...args);
+    };
+
+    buildOverview(store, [plan], now);
+    buildOverview(store, [plan], now);
+    expect(calls).toBe(1);
+  });
+
+  test('不需要预测的内部 overview 调用可以跳过历史查询', () => {
+    const store = openMemoryDb();
+    const plan = DEFAULT_PLANS.find((item) => item.slug === 'antigravity')!;
+    store.syncPlan(plan);
+    const now = Date.now();
+    store.insertWindows(plan.slug, [{
+      window: 'gemini_weekly', label: 'Gemini Week', used: 40, total: 100, unit: 'percent',
+      percentage: 40, resetAt: now + 86_400_000, note: null,
+    }], now);
+
+    const overview = buildOverview(store, [plan], now, { includeForecast: false });
+    expect(overview.plans[0]!.windows[0]!.forecast).toBeUndefined();
   });
 });
 

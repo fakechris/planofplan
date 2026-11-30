@@ -32,6 +32,47 @@ export interface QuotaWindow {
   tierNextChangeAt?: number | null;
   /** tier 规则使用的 IANA 时区，用于 tooltip 显示。 */
   tierTimezone?: string | null;
+  /** 本地历史快照推导的消耗预测；不存在时保持 undefined，兼容旧消费方。 */
+  forecast?: QuotaForecast;
+}
+
+export type QuotaForecastStatus =
+  | 'ok'
+  | 'no_consumption'
+  | 'insufficient_data'
+  | 'stale'
+  | 'disabled'
+  | 'unknown'
+  | 'reset_required';
+
+export type QuotaForecastConfidence = 'high' | 'medium' | 'low' | 'none';
+export type QuotaForecastSource = 'adapter_snapshot' | 'manual' | 'unknown';
+export type QuotaResetSemantics = 'fixed' | 'rolling' | 'provider_reported_rolling_unverified' | 'unknown';
+
+/** 单个额度窗口的点估计。所有时间字段均为 epoch ms。 */
+export interface QuotaForecast {
+  status: QuotaForecastStatus;
+  confidence: QuotaForecastConfidence;
+  /** 观测截止时间。 */
+  observedAt: number;
+  resetAt: number | null;
+  /** 预测使用的计量单位；百分比窗口固定为 percent。 */
+  unit: string;
+  used: number | null;
+  capacity: number | null;
+  /** 每小时消耗的额度单位或百分点。 */
+  ratePerHour: number | null;
+  estimatedExhaustionAt: number | null;
+  estimatedUsedAtReset: number | null;
+  estimatedRemainingAtReset: number | null;
+  /** 理论用尽时间是否早于本次重置；reset 未知时为 null。 */
+  expectedToExhaustBeforeReset: boolean | null;
+  source: QuotaForecastSource;
+  resetSemantics: QuotaResetSemantics;
+  sampleCount: number;
+  coverageMs: number;
+  /** 供 CLI/MCP/UI 直接展示的中文降级原因或方法说明。 */
+  reason: string;
 }
 
 /** 每 plan 的静态配置（config.json / db plans 表） */

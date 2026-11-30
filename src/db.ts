@@ -1588,6 +1588,23 @@ export class Store {
     return rows;
   }
 
+  /** 预测专用的有界历史；自定义窗口按 window+label 分区，与 latestByPlan 一致。 */
+  recentHistory(planId: string, window: string, label: string | null, since: number, limit = 2_000): QuotaWindow[] {
+    const stable = (STABLE_SNAPSHOT_WINDOWS as readonly string[]).includes(window);
+    const labelFilter = stable ? '' : label == null ? 'AND label IS NULL' : 'AND label = ?';
+    const params: Array<string | number> = [planId, window, since];
+    if (!stable && label != null) params.push(label);
+    params.push(Math.max(1, Math.floor(limit)));
+    const rows = this.db
+      .query(
+        `SELECT * FROM snapshots
+         WHERE plan_id = ? AND window = ? AND fetched_at >= ? ${labelFilter}
+         ORDER BY fetched_at DESC, id DESC LIMIT ?`,
+      )
+      .all(...params) as SnapshotRow[];
+    return rows.reverse().map(rowToWindow);
+  }
+
   getState(slug: string): PlanStateRow | null {
     const row = this.db.query(`SELECT * FROM plan_state WHERE plan_id = ?`).get(slug) as
       | PlanStateRow

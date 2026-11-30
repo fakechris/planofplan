@@ -254,7 +254,7 @@ export function createServer(store: Store, scheduler: Scheduler, cfg: AppConfig,
       notifier = { status: body.notifier, reportedAt: Date.now() };
     }
     const now = Date.now();
-    const plans = buildOverview(store, cfg.plans, now).plans;
+    const plans = buildOverview(store, cfg.plans, now, { includeForecast: false }).plans;
     return c.json({ pending: checkQuotaAlerts(store, plans, alertSettings(), now), settings: alertSettings() });
   });
 
@@ -1419,7 +1419,7 @@ export function createServer(store: Store, scheduler: Scheduler, cfg: AppConfig,
   // 展示与排序。不同订阅的额度单位不等价,只展示真实窗口与重置时间,不折算。
   // availability: ok(任一窗口 <80%) / tight(任一窗口 ≥80%) / unknown(无窗口数据)。
   const handoffProviderQuota = () => {
-    const overview = buildOverview(store, cfg.plans, Date.now());
+    const overview = buildOverview(store, cfg.plans, Date.now(), { includeForecast: false });
     return handoffProviders().map((provider) => {
       const adapters = provider === 'factory' ? ['factory', 'droid'] : [provider];
       const plans = overview.plans.filter((plan) => plan.enabled && adapters.includes(plan.adapter));
