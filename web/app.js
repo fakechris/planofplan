@@ -200,6 +200,8 @@ function timePacePercentage(w, now) {
   return Math.max(0, Math.min(100, pct));
 }
 
+const MIN_FORECAST_DIVERGENCE_PCT = 10;
+
 function forecastNumber(value) {
   if (Math.abs(value) >= 1_000) return Math.round(value).toLocaleString('en-US');
   return String(Math.round(value * 100) / 100);
@@ -211,8 +213,13 @@ function forecastText(forecast) {
   const usedPct = Number.isFinite(forecast.used) && Number.isFinite(forecast.capacity) && forecast.capacity > 0
     ? (forecast.used / forecast.capacity) * 100
     : null;
+  const projectedUsedPct = Number.isFinite(forecast.estimatedUsedAtReset) && Number.isFinite(forecast.capacity) && forecast.capacity > 0
+    ? (forecast.estimatedUsedAtReset / forecast.capacity) * 100
+    : null;
+  const divergencePct = usedPct != null && projectedUsedPct != null ? projectedUsedPct - usedPct : null;
+  if (divergencePct == null || divergencePct < MIN_FORECAST_DIVERGENCE_PCT) return '';
   if (forecast.expectedToExhaustBeforeReset === true) {
-    return usedPct != null && usedPct >= 75 ? '' : '按此速度会不够';
+    return usedPct >= 75 ? '' : '按此速度会不够';
   }
   const remainingPct = Number.isFinite(forecast.estimatedRemainingAtReset) && Number.isFinite(forecast.capacity) && forecast.capacity > 0
     ? Math.max(0, Math.min(100, (forecast.estimatedRemainingAtReset / forecast.capacity) * 100))
@@ -3411,7 +3418,7 @@ function renderPlan(p, now) {
       if (forecastMarker) {
         const meaningfulMarker = hasPct && projectedPct != null && !isReset
           && w.forecast?.status === 'ok'
-          && Math.abs(projectedPct - rawPct) >= 5;
+          && Math.abs(projectedPct - rawPct) >= MIN_FORECAST_DIVERGENCE_PCT;
         if (meaningfulMarker) {
           forecastMarker.style.left = `${projectedPct}%`;
           forecastMarker.className = `forecast-marker ${levelClass(projectedPct)} confidence-${w.forecast.confidence}`;
