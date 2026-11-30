@@ -23,44 +23,52 @@ const base: QuotaForecast = {
 };
 
 describe('formatQuotaForecast', () => {
-  test('中文输出只描述速度、用尽时间和预计剩余', () => {
+  test('中文只显示用户可判断的状态，不显示速率和置信度文字', () => {
     const text = formatQuotaForecast(base, { now: 0, locale: 'zh' });
-    expect(text).toContain('5 个百分点/小时');
-    expect(text).toContain('本次重置前预计不会用尽');
-    expect(text).toContain('重置前预计剩余 10%');
-    expect(text).toContain('置信度中');
+    expect(text).toBe('🟢 按当前速度，本周期额度大致够用');
+    expect(text).not.toContain('百分点');
+    expect(text).not.toContain('置信度');
     expect(text).not.toContain('应该');
   });
 
-  test('英文 MCP 输出使用相同预测字段', () => {
-    const text = formatQuotaForecast(base, { now: 0, locale: 'en' });
-    expect(text).toContain('5 pp/h');
-    expect(text).toContain('not expected to exhaust before reset');
-    expect(text).toContain('estimated remaining at reset 10%');
-    expect(text).toContain('confidence medium');
+  test('预计明显剩余时提示可能用不完', () => {
+    const text = formatQuotaForecast({ ...base, estimatedRemainingAtReset: 35, estimatedUsedAtReset: 65 }, { now: 0, locale: 'zh' });
+    expect(text).toBe('🟡 按当前速度，本周期预计会剩约 35%');
   });
 
-  test('预计在重置前用尽时展示用尽倒计时', () => {
+  test('预计在重置前用尽时只显示剩余时间', () => {
     const text = formatQuotaForecast({ ...base, expectedToExhaustBeforeReset: true, estimatedExhaustionAt: 8 * 3_600_000 }, { now: 0, locale: 'zh' });
-    expect(text).toContain('预计 8 小时后用尽');
-    expect(text).not.toContain('不会用尽');
+    expect(text).toBe('🔴 约 8 小时后用完');
   });
 
-  test('零消耗不输出无限用尽时间', () => {
-    const text = formatQuotaForecast({ ...base, status: 'no_consumption', ratePerHour: 0, estimatedExhaustionAt: null }, { now: 0, locale: 'zh' });
-    expect(text).toContain('近期未观察到消耗');
-    expect(text).toContain('重置前预计剩余 10%');
-    expect(text).not.toContain('Infinity');
+  test('近期没消耗但当前只剩极少额度时优先提示快用完', () => {
+    const text = formatQuotaForecast({
+      ...base,
+      status: 'no_consumption',
+      used: 99.89,
+      ratePerHour: 0,
+      estimatedExhaustionAt: null,
+      estimatedUsedAtReset: 99.89,
+      estimatedRemainingAtReset: 0.11,
+      expectedToExhaustBeforeReset: false,
+    }, { now: 0, locale: 'zh' });
+    expect(text).toBe('🔴 当前只剩约 0.11%，近期没有新增消耗');
   });
 
-  test('样本不足与过期状态有明确降级文案', () => {
-    expect(formatQuotaForecast({ ...base, status: 'insufficient_data', confidence: 'none' }, { locale: 'zh' })).toContain('趋势不足');
-    expect(formatQuotaForecast({ ...base, status: 'stale', confidence: 'none' }, { locale: 'zh' })).toContain('快照过期');
+  test('英文 MCP 输出同样简洁，不暴露技术术语', () => {
+    const text = formatQuotaForecast(base, { now: 0, locale: 'en' });
+    expect(text).toBe('🟢 Current pace should last this period');
+    expect(text).not.toContain('pp/h');
+    expect(text).not.toContain('confidence');
   });
 
-  test('reset 未知时省略重置前剩余', () => {
+  test('样本不足与过期状态使用中性降级文案', () => {
+    expect(formatQuotaForecast({ ...base, status: 'insufficient_data', confidence: 'none' }, { locale: 'zh' })).toBe('⚪ 再观察一会儿才能判断');
+    expect(formatQuotaForecast({ ...base, status: 'stale', confidence: 'none' }, { locale: 'zh' })).toBe('⚪ 数据还没更新，暂停判断');
+  });
+
+  test('reset 未知时不伪装成确定预测', () => {
     const text = formatQuotaForecast({ ...base, resetAt: null, estimatedRemainingAtReset: null, expectedToExhaustBeforeReset: null }, { now: 0, locale: 'zh' });
-    expect(text).toContain('若不重置预计 12 小时后用尽');
-    expect(text).not.toContain('重置前预计剩余');
+    expect(text).toBe('⚪ 重置时间未知，暂时无法判断');
   });
 });

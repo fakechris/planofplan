@@ -43,9 +43,9 @@ describe('CLI usage forecast', () => {
       expect(human.code).toBe(0);
       expect(human.stderr).toBe('');
       expect(human.stdout).toContain('预测：');
-      expect(human.stdout).toContain('2 个百分点/小时');
-      expect(human.stdout).toContain('本次重置前预计不会用尽');
-      expect(human.stdout).toContain('来源适配器快照');
+      expect(human.stdout).toContain('🟢 按当前速度，本周期额度大致够用');
+      expect(human.stdout).not.toContain('百分点');
+      expect(human.stdout).not.toContain('置信度');
 
       const json = await runUsage(home, ['--provider', plan.slug, '--json']);
       expect(json.code).toBe(0);
