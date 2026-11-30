@@ -190,16 +190,6 @@ function levelClass(percentage) {
   return 'bad';
 }
 
-/** 时间进度百分比：窗口已过去的时间占比。 */
-function timePacePercentage(w, now) {
-  if (w.startedAt == null || w.resetAt == null) return null;
-  const total = w.resetAt - w.startedAt;
-  if (total <= 0) return null;
-  const elapsed = now - w.startedAt;
-  const pct = Math.round((elapsed / total) * 100);
-  return Math.max(0, Math.min(100, pct));
-}
-
 const MIN_FORECAST_DIVERGENCE_PCT = 10;
 
 function forecastNumber(value) {
@@ -225,11 +215,6 @@ function forecastText(forecast) {
     ? Math.max(0, Math.min(100, (forecast.estimatedRemainingAtReset / forecast.capacity) * 100))
     : null;
   return remainingPct != null && remainingPct >= 20 ? `预计剩约 ${forecastNumber(remainingPct)}%` : '';
-}
-
-function forecastProjectedPercentage(forecast) {
-  if (!forecast || !Number.isFinite(forecast.estimatedUsedAtReset) || !Number.isFinite(forecast.capacity) || forecast.capacity <= 0) return null;
-  return Math.max(0, Math.min(100, (forecast.estimatedUsedAtReset / forecast.capacity) * 100));
 }
 
 function forecastMetaText(forecast) {
@@ -3401,33 +3386,6 @@ function renderPlan(p, now) {
       fill.className = `fill ${levelClass(rawPct)}`;
       // 余额型 provider 没有百分比刻度,进度条 0 宽、不抢戏。
       fill.style.width = hasPct ? `${rawPct}%` : '0';
-      // 时间进度参考线：按窗口时长估算当前时间应到的位置。已重置窗口不显示旧参考线。
-      const marker = node.querySelector('.pace-marker');
-      if (marker) {
-        const pace = timePacePercentage(w, now);
-        if (pace != null && hasPct && !isReset) {
-          marker.style.left = `${pace}%`;
-          marker.hidden = false;
-          marker.title = `时间进度 ${pace}%`;
-        } else {
-          marker.hidden = true;
-        }
-      }
-      const forecastMarker = node.querySelector('.forecast-marker');
-      const projectedPct = forecastProjectedPercentage(w.forecast);
-      if (forecastMarker) {
-        const meaningfulMarker = hasPct && projectedPct != null && !isReset
-          && w.forecast?.status === 'ok'
-          && Math.abs(projectedPct - rawPct) >= MIN_FORECAST_DIVERGENCE_PCT;
-        if (meaningfulMarker) {
-          forecastMarker.style.left = `${projectedPct}%`;
-          forecastMarker.className = `forecast-marker ${levelClass(projectedPct)} confidence-${w.forecast.confidence}`;
-          forecastMarker.title = `预计重置前用量 ${Math.round(projectedPct)}%`;
-          forecastMarker.hidden = false;
-        } else {
-          forecastMarker.hidden = true;
-        }
-      }
       const forecastLine = node.querySelector('.win-forecast');
       if (forecastLine) {
         const text = forecastText(w.forecast);

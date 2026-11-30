@@ -29,16 +29,17 @@ describe('dashboard shell', () => {
     }
   });
 
-  test('额度窗口展示预测终点与预计剩余，不生成行动建议', () => {
-    expect(html).toContain('class="forecast-marker"');
+  test('额度窗口只内联显示跨周期结论，不再绘制参考线或预测线', () => {
+    expect(html).not.toContain('pace-marker');
+    expect(html).not.toContain('forecast-marker');
     expect(html).toContain('class="win-forecast"');
     expect(appJs).toContain('function forecastText');
-    expect(appJs).toContain('forecastProjectedPercentage');
+    expect(appJs).not.toContain('timePacePercentage');
+    expect(appJs).not.toContain('forecastProjectedPercentage');
     expect(html).toMatch(/<div class="win-head">[\s\S]*?class="win-forecast"[\s\S]*?<span class="win-meta"/);
     expect(appJs).toContain('预计剩约');
     expect(appJs).toContain('按此速度会不够');
     expect(appJs).toContain('MIN_FORECAST_DIVERGENCE_PCT = 10');
-    expect(appJs).toContain('Math.abs(projectedPct - rawPct) >= MIN_FORECAST_DIVERGENCE_PCT');
     expect(appJs).not.toContain('🔴 约');
     expect(appJs).not.toContain('百分点/小时');
     expect(appJs).not.toContain('置信度');

@@ -687,23 +687,6 @@ a.attr-sha:hover { text-decoration: underline; }
 .fill.warn { background: var(--warn); }
 .fill.bad { background: var(--danger); }
 .fill.unknown { background: var(--muted); }
-/* 时间进度参考线：垂直虚线标记「按时间应到的位置」，显示在进度条上方。 */
-.pace-marker {
-  position: absolute; top: -4px; width: 0; height: 15px;
-  border-left: 2px dashed var(--text);
-  opacity: 0.7; pointer-events: none;
-  z-index: 2;
-}
-/* 预测终点：实线表示按最近速度推算的重置前用量，与时间进度虚线区分。 */
-.forecast-marker {
-  position: absolute; top: -3px; width: 0; height: 13px;
-  border-left: 2px solid var(--accent-2);
-  opacity: 0.95; pointer-events: none; z-index: 3;
-}
-.forecast-marker.warn { border-color: var(--warn); }
-.forecast-marker.bad { border-color: var(--danger); }
-.forecast-marker.unknown { border-color: var(--muted); }
-.forecast-marker.confidence-low { border-left-style: dashed; opacity: 0.65; }
 /* 跨周期结论与窗口标题、当前百分比同一行，不额外占高度。 */
 .win-forecast {
   min-width: 0; margin-left: auto; margin-right: 10px;

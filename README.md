@@ -6,7 +6,7 @@
 
 两条产品线：**额度与消耗**（多 plan 配额 dashboard + macOS menubar，形态参考 CodexBar，架构参考 onWatch）是入口和钩子；**工作谱系**（session → 需求 → commit 的归因链）是主线。session 索引层设计参照 Obelisk 研究（[`docs/obelisk-session-research.md`](docs/obelisk-session-research.md)）。
 
-**当前版本：[v0.1.5](https://github.com/fakechris/planofplan/releases/tag/v0.1.5)**（2026-11-30，隐藏与当前进度无明显差异的预测）
+**当前版本：[v0.1.6](https://github.com/fakechris/planofplan/releases/tag/v0.1.6)**（2026-11-30，移除重复参考线，仅保留跨周期结论）
 
 | 里程碑 | 内容 | 状态 |
 |---|---|---|
@@ -23,7 +23,7 @@ session 索引只读 agent 原生日志（L0 不可变），索引库可随时�
 
 ### 额度预测（本地计算）
 
-进度条和颜色已经表达当前进度；预测只在同一行补充跨周期结论：`预计剩约 35%` 或 `按此速度会不够`。预测终点与当前进度差异不足 10 个百分点时直接隐藏，避免“当前 18% + 预计剩 81.7%”这类同义重复。大致够用、已经快用完、数据不足和低置信度都不显示文字；预测终点仍可用虚线标记。JSON API 保留完整技术字段。预测只读取已有快照，不新增供应商请求，也不把 token 日志换算成订阅额度。Droid Standard/Core 与 AGY Gemini/Claude-GPT 始终分开计算。
+进度条和颜色已经表达当前进度；预测只在同一行补充跨周期结论：`预计剩约 35%` 或 `按此速度会不够`。预测终点与当前进度差异不足 10 个百分点时直接隐藏，避免“当前 18% + 预计剩 81.7%”这类同义重复。大致够用、已经快用完、数据不足和低置信度都不显示文字；不再绘制时间参考线或预测竖线。JSON API 保留完整技术字段。预测只读取已有快照，不新增供应商请求，也不把 token 日志换算成订阅额度。Droid Standard/Core 与 AGY Gemini/Claude-GPT 始终分开计算。
 
 ## 快速开始
 
