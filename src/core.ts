@@ -8,6 +8,7 @@ import type { AdapterContext, PlanConfig, QuotaWindow } from './types.ts';
 import { AdapterError, AUTH_STATUS } from './types.ts';
 import { redactSecrets } from './redact.ts';
 import { annotateWindowsWithTier, getTier, isTierPricingEnabled, planWantsTierPricing, type TierState } from './tier.ts';
+import { forecastHalfLife, forecastQuotaWindow, forecastWindowDuration } from './quota-forecast.ts';
 
 /** plan 出站代理三层解析（INV-2015）：plan.extra.proxy → config.json 顶层
  * proxy → env PLANOFPPLAN_HTTP_PROXY；都不配=直连。代理值可能内嵌用户名
@@ -125,7 +126,44 @@ export interface RefreshResult {
   auth?: boolean;
 }
 
-export function buildOverview(store: Store, configPlans: PlanConfig[], now: number): Overview {
+export interface OverviewOptions {
+  /** alerts/status/handoff 等内部调用不需要预测，可显式跳过历史查询。 */
+  includeForecast?: boolean;
+}
+
+interface ForecastHistoryCacheEntry {
+  cachedAt: number;
+  history: QuotaWindow[];
+}
+
+const forecastHistoryCache = new WeakMap<Store, Map<string, ForecastHistoryCacheEntry>>();
+
+function recentForecastHistory(store: Store, plan: PlanConfig, window: QuotaWindow, now: number): QuotaWindow[] {
+  const observedAt = window.fetchedAt ?? now;
+  const key = [
+    plan.slug,
+    window.window,
+    window.label ?? '',
+    observedAt,
+    window.resetAt ?? '',
+    window.percentage ?? '',
+    window.used ?? '',
+    window.total ?? '',
+  ].join('|');
+  let cache = forecastHistoryCache.get(store);
+  if (!cache) {
+    cache = new Map();
+    forecastHistoryCache.set(store, cache);
+  }
+  const cached = cache.get(key);
+  if (cached && Math.abs(now - cached.cachedAt) <= 60_000) return cached.history;
+  const history = store.recentHistory(plan.slug, window.window, window.label, observedAt - 35 * 86_400_000, 2_000);
+  if (cache.size > 2_048) cache.clear();
+  cache.set(key, { cachedAt: now, history });
+  return history;
+}
+
+export function buildOverview(store: Store, configPlans: PlanConfig[], now: number, options: OverviewOptions = {}): Overview {
   // plans 以 db 为准（启动时已 sync；运行时启停/授权写这里）。
   // configPlans 同时是过滤器：/api/plans/:slug 只传单个 plan，不应返回全量列表。
   const dbPlans = store.listPlans();
@@ -141,7 +179,7 @@ export function buildOverview(store: Store, configPlans: PlanConfig[], now: numb
         credRef: plan.credRef,
         extra: plan.extra,
       };
-      return buildPlanOverview(store, effective, now);
+      return buildPlanOverview(store, effective, now, options.includeForecast !== false);
     });
   const isConfigured = (p: OverviewPlan) => p.status !== 'not_configured' && p.status !== 'unavailable';
   const sortedPlans = [...plans].sort((a, b) => {
@@ -152,7 +190,7 @@ export function buildOverview(store: Store, configPlans: PlanConfig[], now: numb
   return { generatedAt: now, plans: sortedPlans };
 }
 
-function buildPlanOverview(store: Store, plan: PlanConfig, now: number): OverviewPlan {
+function buildPlanOverview(store: Store, plan: PlanConfig, now: number, includeForecast: boolean): OverviewPlan {
   const adapter = getAdapter(plan.adapter);
   const state = store.getState(plan.slug);
   // A successful provider poll is one snapshot batch. Do not merge a new
@@ -198,11 +236,22 @@ function buildPlanOverview(store: Store, plan: PlanConfig, now: number): Overvie
   // 若窗口已到达或超过 resetAt（已恢复），历史额度已失效，动态重置为 0%（防轮询间隔内旧额度倒挂）。
   const withStart = visibleWindows.map((window) => {
     const isReset = window.resetAt != null && window.resetAt <= now;
-    return {
+    const normalized: QuotaWindow = {
       ...window,
       percentage: isReset && window.percentage != null ? 0 : window.percentage,
       used: isReset && window.used != null ? 0 : window.used,
       startedAt: window.startedAt ?? estimateWindowStart(window.window, window.resetAt),
+    };
+    if (!includeForecast) return normalized;
+    const history = recentForecastHistory(store, plan, window, now);
+    return {
+      ...normalized,
+      forecast: forecastQuotaWindow(normalized, history, now, {
+        halfLifeMs: forecastHalfLife(window.window),
+        windowDurationMs: forecastWindowDuration(window.window),
+        source: 'adapter_snapshot',
+        resetSemantics: plan.adapter === 'factory' ? 'provider_reported_rolling_unverified' : 'unknown',
+      }),
     };
   });
 

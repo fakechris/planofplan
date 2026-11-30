@@ -6,7 +6,7 @@
 
 两条产品线：**额度与消耗**（多 plan 配额 dashboard + macOS menubar，形态参考 CodexBar，架构参考 onWatch）是入口和钩子；**工作谱系**（session → 需求 → commit 的归因链）是主线。session 索引层设计参照 Obelisk 研究（[`docs/obelisk-session-research.md`](docs/obelisk-session-research.md)）。
 
-**当前版本：[v0.1.0](https://github.com/fakechris/planofplan/releases/tag/v0.1.0)**（2026-11-24，首个公开 release，源码发布）
+**当前版本：[v0.1.2](https://github.com/fakechris/planofplan/releases/tag/v0.1.2)**（2026-11-30，智能额度预测与完整 App Bundle 重建）
 
 | 里程碑 | 内容 | 状态 |
 |---|---|---|
@@ -20,6 +20,10 @@
 session 索引只读 agent 原生日志（L0 不可变），索引库可随时删除重建。设计见 [`docs/work-graph-design.md`](docs/work-graph-design.md)。
 
 界面按 **Lumen Design System** 实现：Vault 深色默认、Atelier 浅色切换（`data-theme`），IBM Plex Sans/Mono 字体栈，4px 网格，额度阈值 75%/90% 染色。
+
+### 额度预测（本地计算）
+
+每个额度窗口独立显示最近消耗速度、预计用尽时间、重置前预计剩余和置信度。预测只读取已有快照，不新增供应商请求，也不把 token 日志换算成订阅额度。样本不足、快照过期、窗口禁用或纯余额窗口会明确降级，不输出看似精确的预测；文案不包含加速、降速或切换模型建议。Droid Standard/Core 与 AGY Gemini/Claude-GPT 始终分开计算。
 
 ## 快速开始
 
@@ -115,7 +119,7 @@ daemon 在 `POST http://localhost:<port>/mcp` 提供只读 MCP（streamable HTTP
 这里集成配额、谱系、技能库与跨项目上下文。十五个工具，全部带 `readOnlyHint`
 注解（受限客户端可自动放行）；列表类工具截断时尾部给出可执行改参建议：
 
-- `plan_quota_status` 各订阅的配额窗口与重置倒计时
+- `plan_quota_status` 各订阅的配额窗口、重置倒计时与本地消耗预测
 - `usage_summary` 本地日志的 token 用量/成本估算（按天/provider/模型）
 - `session_search` 跨全部 agent 会话的元数据 ∪ 消息正文 FTS 搜索
   （`exclude` 参数可排除调用者自己的 session id——agent 搜历史时不把当前会话误当证据）

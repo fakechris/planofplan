@@ -200,6 +200,83 @@ function timePacePercentage(w, now) {
   return Math.max(0, Math.min(100, pct));
 }
 
+function forecastNumber(value) {
+  if (Math.abs(value) >= 1_000) return Math.round(value).toLocaleString('en-US');
+  return String(Math.round(value * 100) / 100);
+}
+
+function forecastDuration(ms) {
+  const totalMinutes = Math.max(1, Math.ceil(ms / 60_000));
+  const hours = Math.floor(totalMinutes / 60);
+  const minutes = totalMinutes % 60;
+  if (hours === 0) return `${minutes} 分钟`;
+  if (hours < 24) return minutes > 0 ? `${hours} 小时 ${minutes} 分钟` : `${hours} 小时`;
+  const days = Math.floor(hours / 24);
+  const restHours = hours % 24;
+  return restHours > 0 ? `${days} 天 ${restHours} 小时` : `${days} 天`;
+}
+
+/** 只描述按最近速度的预测，不生成加速、降速或切换建议。 */
+function forecastText(forecast, now) {
+  if (!forecast) return '';
+  const confidence = { high: '高', medium: '中', low: '低', none: '未知' }[forecast.confidence] ?? '未知';
+  const fallback = {
+    insufficient_data: '趋势不足 · 暂不预测',
+    stale: '快照过期 · 预测暂停',
+    disabled: '不适用',
+    unknown: '数据不足 · 暂不预测',
+    reset_required: '等待重置后的新快照',
+  };
+  if (forecast.status !== 'ok' && forecast.status !== 'no_consumption') return fallback[forecast.status] ?? '暂不预测';
+
+  const parts = [];
+  if (forecast.status === 'no_consumption') {
+    parts.push('近期未观察到消耗');
+  } else if (Number.isFinite(forecast.ratePerHour)) {
+    parts.push(forecast.unit === 'percent'
+      ? `${forecastNumber(forecast.ratePerHour)} 个百分点/小时`
+      : `${forecastNumber(forecast.ratePerHour)} ${forecast.unit}/小时`);
+  }
+  if (Number.isFinite(forecast.estimatedExhaustionAt)) {
+    if (Number.isFinite(forecast.used) && Number.isFinite(forecast.capacity) && forecast.used >= forecast.capacity) {
+      parts.push('当前窗口已用尽');
+    } else if (forecast.expectedToExhaustBeforeReset === false) {
+      parts.push('本次重置前预计不会用尽');
+    } else if (forecast.estimatedExhaustionAt <= now) {
+      parts.push('预计即将用尽');
+    } else if (forecast.resetAt == null) {
+      parts.push(`若不重置预计 ${forecastDuration(forecast.estimatedExhaustionAt - now)}后用尽`);
+    } else {
+      parts.push(`预计 ${forecastDuration(forecast.estimatedExhaustionAt - now)}后用尽`);
+    }
+  }
+  if (Number.isFinite(forecast.estimatedRemainingAtReset)) {
+    const remaining = forecast.unit === 'percent'
+      ? `${forecastNumber(forecast.estimatedRemainingAtReset)}%`
+      : `${forecastNumber(forecast.estimatedRemainingAtReset)} ${forecast.unit}`;
+    parts.push(`重置前预计剩 ${remaining}`);
+  }
+  parts.push(`置信度${confidence}`);
+  return parts.join(' · ');
+}
+
+function forecastProjectedPercentage(forecast) {
+  if (!forecast || !Number.isFinite(forecast.estimatedUsedAtReset) || !Number.isFinite(forecast.capacity) || forecast.capacity <= 0) return null;
+  return Math.max(0, Math.min(100, (forecast.estimatedUsedAtReset / forecast.capacity) * 100));
+}
+
+function forecastMetaText(forecast) {
+  if (!forecast) return '';
+  const source = { adapter_snapshot: '适配器快照', manual: '手工快照', unknown: '未知' }[forecast.source] ?? '未知';
+  const reset = {
+    fixed: '固定窗口',
+    rolling: '滚动窗口',
+    provider_reported_rolling_unverified: '供应商滚动语义待验证',
+    unknown: '重置语义未知',
+  }[forecast.resetSemantics] ?? '重置语义未知';
+  return `来源${source} · ${reset}`;
+}
+
 function authLabel(status) {
   return {
     manual: '手动 key',
@@ -3368,6 +3445,26 @@ function renderPlan(p, now) {
         } else {
           marker.hidden = true;
         }
+      }
+      const forecastMarker = node.querySelector('.forecast-marker');
+      const projectedPct = forecastProjectedPercentage(w.forecast);
+      if (forecastMarker) {
+        if (hasPct && projectedPct != null && !isReset && (w.forecast.status === 'ok' || w.forecast.status === 'no_consumption')) {
+          forecastMarker.style.left = `${projectedPct}%`;
+          forecastMarker.className = `forecast-marker ${levelClass(projectedPct)}`;
+          forecastMarker.title = `预计重置前用量 ${Math.round(projectedPct)}%`;
+          forecastMarker.hidden = false;
+        } else {
+          forecastMarker.hidden = true;
+        }
+      }
+      const forecastLine = node.querySelector('.win-forecast');
+      if (forecastLine) {
+        const text = forecastText(w.forecast, now);
+        forecastLine.textContent = text;
+        forecastLine.hidden = !text;
+        forecastLine.className = `win-forecast confidence-${w.forecast?.confidence ?? 'none'}${projectedPct != null && projectedPct >= 90 ? ' projected-bad' : ''}`;
+        forecastLine.title = [w.forecast?.reason, forecastMetaText(w.forecast)].filter(Boolean).join(' · ');
       }
       const reset = node.querySelector('.win-reset');
       const countdown = node.querySelector('.win-countdown');

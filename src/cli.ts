@@ -24,6 +24,7 @@ import { analyzeRepoHistory, resolveRepoTarget } from './repo-history.ts';
 import { rotateServeLogIfNeeded } from './serve-log.ts';
 import { DEFAULT_ALERT_SETTINGS } from './quota-alerts.ts';
 import { synthesizeExperienceGraph, refineExperienceSummaries } from './experience-graph.ts';
+import { formatQuotaForecast } from './quota-forecast-format.ts';
 
 const argv = process.argv.slice(2);
 
@@ -334,6 +335,7 @@ const STATUS_BADGE: Record<string, string> = {
 };
 
 function printPlanHuman(p: OverviewPlan): void {
+  const now = Date.now();
   console.log(`${p.name} (${p.slug}) ${STATUS_BADGE[p.status] ?? '[' + p.status + ']'}`);
   if (p.windows.length === 0) {
     console.log(`  ${p.lastError ?? '暂无数据'}`);
@@ -341,10 +343,11 @@ function printPlanHuman(p: OverviewPlan): void {
     return;
   }
   for (const w of p.windows) {
-    const countdown = formatResetCountdown(w.resetAt, Date.now());
+    const countdown = formatResetCountdown(w.resetAt, now);
     const pct = w.percentage == null ? '--' : `${w.percentage}%`;
     const val = w.used != null && w.total != null ? `${w.used}/${w.total}` : w.used != null ? `${w.used}` : '--';
     console.log(`  ${w.label.padEnd(5)} ${pct.padStart(4)}  ${val.padStart(10)}  ${countdown ?? ''}${w.note ? '  (' + w.note + ')' : ''}`);
+    if (w.forecast) console.log(`    预测：${formatQuotaForecast(w.forecast, { now, locale: 'zh' })}`);
   }
   console.log('');
 }
@@ -354,7 +357,7 @@ function status(): void {
   const cfg = loadConfig();
   const store = openDb(join(ensureHome(), 'planofplan.db'));
   syncStore(store, cfg);
-  const ov = buildOverview(store, cfg.plans, Date.now());
+  const ov = buildOverview(store, cfg.plans, Date.now(), { includeForecast: false });
   console.log('plan             adapter      enabled  auth       lastSuccess        lastError');
   for (const p of ov.plans) {
     const last = p.lastFetchedAt ? new Date(p.lastFetchedAt).toISOString().slice(11, 19) : '--';

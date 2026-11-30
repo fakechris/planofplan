@@ -145,6 +145,25 @@ describe('mcp tools', () => {
     expect(text).toContain(DEFAULT_PLANS[0]!.slug);
   });
 
+  test('plan_quota_status 附带逐窗口预测', async () => {
+    const store = openMemoryDb();
+    for (const plan of DEFAULT_PLANS) store.syncPlan(plan);
+    const plan = DEFAULT_PLANS.find((item) => item.slug === 'antigravity')!;
+    const now = Date.now();
+    const t0 = now - 2 * 3_600_000;
+    for (let index = 0; index < 3; index += 1) {
+      store.insertWindows(plan.slug, [{
+        window: 'gemini_weekly', label: 'Gemini Week', used: 20 + index * 10, total: 100,
+        unit: 'percent', percentage: 20 + index * 10, resetAt: now + 24 * 3_600_000, note: null,
+      }], t0 + index * 3_600_000);
+    }
+    const server = createServer(store, scheduler as never, { port: 9291, plans: DEFAULT_PLANS });
+    const text = await callTool(server, 'plan_quota_status', {});
+    expect(text).toContain('forecast:');
+    expect(text).toContain('pp/h');
+    expect(text).toContain('estimated remaining at reset');
+  });
+
   test('usage_summary 汇总本地 token 记录', async () => {
     const text = await callTool(app(), 'usage_summary', { days: 7 });
     expect(text).toContain('1.5K');

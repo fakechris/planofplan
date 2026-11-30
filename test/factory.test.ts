@@ -36,6 +36,23 @@ describe('Factory usage', () => {
     expect(windows[0]!.resetAt).toBe(now + 3_600_000);
   });
 
+  test('keeps missing usedPercent unknown instead of fabricating zero usage', () => {
+    const now = Date.parse('2026-08-18T00:00:00Z');
+    const windows = normalizeFactoryBillingLimits({
+      usesTokenRateLimitsBilling: true,
+      limits: {
+        standard: {
+          fiveHour: { secondsRemaining: 3600 },
+        },
+      },
+    }, now);
+
+    expect(windows[0]!.percentage).toBeNull();
+    expect(windows[0]!.used).toBeNull();
+    expect(windows[0]!.total).toBeNull();
+    expect(windows[0]!.resetAt).toBe(now + 3_600_000);
+  });
+
   test('clears stale billing values after a window expires', () => {
     const windows = normalizeFactoryBillingLimits({
       usesTokenRateLimitsBilling: true,
@@ -48,6 +65,22 @@ describe('Factory usage', () => {
 
     expect(windows[0]!.percentage).toBe(0);
     expect(windows[0]!.resetAt).toBeNull();
+  });
+
+  test('marks zero-seconds expired windows instead of treating them as active unknown-reset usage', () => {
+    const now = Date.parse('2026-08-18T00:00:00Z');
+    const windows = normalizeFactoryBillingLimits({
+      usesTokenRateLimitsBilling: true,
+      limits: {
+        standard: {
+          fiveHour: { usedPercent: 99, secondsRemaining: 0, windowEnd: '2026-08-17T23:00:00Z' },
+        },
+      },
+    }, now);
+
+    expect(windows[0]!.percentage).toBe(0);
+    expect(windows[0]!.resetAt).toBeNull();
+    expect(windows[0]!.note).toContain('已结束');
   });
 
   test('normalizes legacy Standard and Premium token usage', () => {

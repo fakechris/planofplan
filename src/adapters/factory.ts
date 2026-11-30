@@ -111,17 +111,24 @@ function normalizeBillingWindow(
 ): QuotaWindow | null {
   if (!window) return null;
   const rawPercent = numberValue(window.usedPercent);
+  const seconds = numberValue(window.secondsRemaining);
+  const windowEnd = parseDateMs(window.windowEnd);
   const resetAt = resetAtForWindow(window, now);
-  const expired = window.windowEnd != null && resetAt == null && window.secondsRemaining == null;
+  const invalidEnd = window.windowEnd != null && windowEnd == null;
+  const expired = resetAt == null && (
+    (seconds != null && seconds <= 0)
+    || (windowEnd != null && windowEnd <= now)
+  );
+  const noActiveWindow = seconds == null && window.windowEnd == null;
   return {
     window: id,
     label,
     used: null,
     total: null,
     unit: 'percent',
-    percentage: clampPct(expired ? 0 : rawPercent ?? 0),
+    percentage: expired ? 0 : rawPercent == null ? null : clampPct(rawPercent),
     resetAt,
-    note: null,
+    note: expired ? '窗口已结束，等待新快照' : invalidEnd ? '窗口结束时间无效' : noActiveWindow ? '当前无活动窗口' : null,
   };
 }
 

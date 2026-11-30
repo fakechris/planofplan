@@ -29,6 +29,16 @@ describe('dashboard shell', () => {
     }
   });
 
+  test('额度窗口展示预测终点与预计剩余，不生成行动建议', () => {
+    expect(html).toContain('class="forecast-marker"');
+    expect(html).toContain('class="win-forecast"');
+    expect(appJs).toContain('function forecastText');
+    expect(appJs).toContain('forecastProjectedPercentage');
+    expect(appJs).toContain('重置前预计剩');
+    expect(appJs).not.toContain('应该加速');
+    expect(appJs).not.toContain('应该降速');
+  });
+
   test('设置入口由 adapter 能力驱动，不维护 provider 白名单', () => {
     // manualKey 来自后端 adapter 能力（默认支持）；一旦回退成硬编码
     // adapter 列表，新 provider 会再次出现「没有 key 配置入口」的遗漏。

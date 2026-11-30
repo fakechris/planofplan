@@ -15,6 +15,7 @@ import { existsSync } from 'node:fs';
 import { join } from 'node:path';
 import type { SessionCommit, SessionRecord, UsageRecord } from './types.ts';
 import { searchSkills, syncSkillsCatalog } from './skills.ts';
+import { formatQuotaForecast } from './quota-forecast-format.ts';
 
 // ── 只读 MCP server(streamable HTTP 子集) ───────────────────────────
 // 手写 JSON-RPC 2.0 的最小协议面而不引 SDK 依赖:initialize / ping /
@@ -97,7 +98,8 @@ function fmtReset(resetAt: number | null, now: number): string {
 }
 
 function toolPlanQuotaStatus(store: Store, cfg: AppConfig): string {
-  const overview = buildOverview(store, cfg.plans, Date.now());
+  const now = Date.now();
+  const overview = buildOverview(store, cfg.plans, now);
   const lines: string[] = ['Plans quota overview (fetched from local daemon):'];
   for (const plan of overview.plans) {
     const state = plan.enabled ? 'enabled' : 'disabled';
@@ -112,9 +114,10 @@ function toolPlanQuotaStatus(store: Store, cfg: AppConfig): string {
       const total = w.total != null ? `/${fmtCount(w.total)}` : '';
       const pct = w.percentage != null ? ` ${Math.round(w.percentage)}%` : '';
       const unit = w.unit && w.unit !== 'percent' ? ` ${w.unit}` : '';
-      const reset = w.resetAt != null ? `, ${fmtReset(w.resetAt, Date.now())}` : '';
+      const reset = w.resetAt != null ? `, ${fmtReset(w.resetAt, now)}` : '';
       const note = w.note ? ` (${w.note})` : '';
-      lines.push(`  ${w.label}: ${used}${total}${unit}${pct}${reset}${note}`);
+      const forecast = w.forecast ? ` · forecast: ${formatQuotaForecast(w.forecast, { now, locale: 'en' })}` : '';
+      lines.push(`  ${w.label}: ${used}${total}${unit}${pct}${reset}${note}${forecast}`);
     }
   }
   return lines.join('\n');
