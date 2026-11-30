@@ -11,9 +11,9 @@
   <key>CFBundleName</key>
   <string>planofplan</string>
   <key>CFBundleShortVersionString</key>
-  <string>0.1.5</string>
+  <string>0.1.6</string>
   <key>CFBundleVersion</key>
-  <string>0.1.5</string>
+  <string>0.1.6</string>
   <key>PlanofplanCommitSHA</key>
   <string>dev</string>
   <key>PlanofplanCommitShortSHA</key>

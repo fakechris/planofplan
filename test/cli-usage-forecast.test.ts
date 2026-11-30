@@ -23,7 +23,7 @@ async function runUsage(home: string, args: string[]): Promise<{ code: number; s
 }
 
 describe('CLI usage forecast', () => {
-  test('人类输出与 JSON 都包含逐窗口预测', async () => {
+  test('人类输出不渲染预测，JSON 仍保留逐窗口预测', async () => {
     const home = mkdtempSync(join(tmpdir(), 'planofplan-cli-forecast-'));
     try {
       const store = openDb(join(home, 'planofplan.db'));
@@ -42,8 +42,9 @@ describe('CLI usage forecast', () => {
       const human = await runUsage(home, ['--provider', plan.slug]);
       expect(human.code).toBe(0);
       expect(human.stderr).toBe('');
-      expect(human.stdout).toContain('预计剩约 65%');
-      expect(human.stdout).not.toContain('预测：');
+      expect(human.stdout).toContain('Gemini 5H');
+      expect(human.stdout).not.toContain('预计剩约');
+      expect(human.stdout).not.toContain('按此速度会不够');
       expect(human.stdout).not.toContain('百分点');
       expect(human.stdout).not.toContain('置信度');
 

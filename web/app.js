@@ -190,60 +190,6 @@ function levelClass(percentage) {
   return 'bad';
 }
 
-/** 时间进度百分比：窗口已过去的时间占比。 */
-function timePacePercentage(w, now) {
-  if (w.startedAt == null || w.resetAt == null) return null;
-  const total = w.resetAt - w.startedAt;
-  if (total <= 0) return null;
-  const elapsed = now - w.startedAt;
-  const pct = Math.round((elapsed / total) * 100);
-  return Math.max(0, Math.min(100, pct));
-}
-
-const MIN_FORECAST_DIVERGENCE_PCT = 10;
-
-function forecastNumber(value) {
-  if (Math.abs(value) >= 1_000) return Math.round(value).toLocaleString('en-US');
-  return String(Math.round(value * 100) / 100);
-}
-
-/** 只显示跨周期结论；当前进度和眼前的耗尽状态由原进度条表达。 */
-function forecastText(forecast) {
-  if (!forecast || forecast.status !== 'ok' || forecast.confidence === 'low' || forecast.confidence === 'none') return '';
-  const usedPct = Number.isFinite(forecast.used) && Number.isFinite(forecast.capacity) && forecast.capacity > 0
-    ? (forecast.used / forecast.capacity) * 100
-    : null;
-  const projectedUsedPct = Number.isFinite(forecast.estimatedUsedAtReset) && Number.isFinite(forecast.capacity) && forecast.capacity > 0
-    ? (forecast.estimatedUsedAtReset / forecast.capacity) * 100
-    : null;
-  const divergencePct = usedPct != null && projectedUsedPct != null ? projectedUsedPct - usedPct : null;
-  if (divergencePct == null || divergencePct < MIN_FORECAST_DIVERGENCE_PCT) return '';
-  if (forecast.expectedToExhaustBeforeReset === true) {
-    return usedPct >= 75 ? '' : '按此速度会不够';
-  }
-  const remainingPct = Number.isFinite(forecast.estimatedRemainingAtReset) && Number.isFinite(forecast.capacity) && forecast.capacity > 0
-    ? Math.max(0, Math.min(100, (forecast.estimatedRemainingAtReset / forecast.capacity) * 100))
-    : null;
-  return remainingPct != null && remainingPct >= 20 ? `预计剩约 ${forecastNumber(remainingPct)}%` : '';
-}
-
-function forecastProjectedPercentage(forecast) {
-  if (!forecast || !Number.isFinite(forecast.estimatedUsedAtReset) || !Number.isFinite(forecast.capacity) || forecast.capacity <= 0) return null;
-  return Math.max(0, Math.min(100, (forecast.estimatedUsedAtReset / forecast.capacity) * 100));
-}
-
-function forecastMetaText(forecast) {
-  if (!forecast) return '';
-  const source = { adapter_snapshot: '适配器快照', manual: '手工快照', unknown: '未知' }[forecast.source] ?? '未知';
-  const reset = {
-    fixed: '固定窗口',
-    rolling: '滚动窗口',
-    provider_reported_rolling_unverified: '供应商滚动语义待验证',
-    unknown: '重置语义未知',
-  }[forecast.resetSemantics] ?? '重置语义未知';
-  return `来源${source} · ${reset}`;
-}
-
 function authLabel(status) {
   return {
     manual: '手动 key',
@@ -3401,41 +3347,6 @@ function renderPlan(p, now) {
       fill.className = `fill ${levelClass(rawPct)}`;
       // 余额型 provider 没有百分比刻度,进度条 0 宽、不抢戏。
       fill.style.width = hasPct ? `${rawPct}%` : '0';
-      // 时间进度参考线：按窗口时长估算当前时间应到的位置。已重置窗口不显示旧参考线。
-      const marker = node.querySelector('.pace-marker');
-      if (marker) {
-        const pace = timePacePercentage(w, now);
-        if (pace != null && hasPct && !isReset) {
-          marker.style.left = `${pace}%`;
-          marker.hidden = false;
-          marker.title = `时间进度 ${pace}%`;
-        } else {
-          marker.hidden = true;
-        }
-      }
-      const forecastMarker = node.querySelector('.forecast-marker');
-      const projectedPct = forecastProjectedPercentage(w.forecast);
-      if (forecastMarker) {
-        const meaningfulMarker = hasPct && projectedPct != null && !isReset
-          && w.forecast?.status === 'ok'
-          && Math.abs(projectedPct - rawPct) >= MIN_FORECAST_DIVERGENCE_PCT;
-        if (meaningfulMarker) {
-          forecastMarker.style.left = `${projectedPct}%`;
-          forecastMarker.className = `forecast-marker ${levelClass(projectedPct)} confidence-${w.forecast.confidence}`;
-          forecastMarker.title = `预计重置前用量 ${Math.round(projectedPct)}%`;
-          forecastMarker.hidden = false;
-        } else {
-          forecastMarker.hidden = true;
-        }
-      }
-      const forecastLine = node.querySelector('.win-forecast');
-      if (forecastLine) {
-        const text = forecastText(w.forecast);
-        forecastLine.textContent = text;
-        forecastLine.hidden = !text;
-        forecastLine.className = `win-forecast${text ? (w.forecast.expectedToExhaustBeforeReset ? ' forecast-short' : ' forecast-left') : ''}`;
-        forecastLine.title = [w.forecast?.reason, forecastMetaText(w.forecast)].filter(Boolean).join(' · ');
-      }
       const reset = node.querySelector('.win-reset');
       const countdown = node.querySelector('.win-countdown');
       // 余额型 provider(无 percentage 概念)不存在"恢复"概念,把整行隐藏,只剩底部 note;

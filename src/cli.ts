@@ -24,7 +24,6 @@ import { analyzeRepoHistory, resolveRepoTarget } from './repo-history.ts';
 import { rotateServeLogIfNeeded } from './serve-log.ts';
 import { DEFAULT_ALERT_SETTINGS } from './quota-alerts.ts';
 import { synthesizeExperienceGraph, refineExperienceSummaries } from './experience-graph.ts';
-import { formatQuotaForecast } from './quota-forecast-format.ts';
 
 const argv = process.argv.slice(2);
 
@@ -347,8 +346,6 @@ function printPlanHuman(p: OverviewPlan): void {
     const pct = w.percentage == null ? '--' : `${w.percentage}%`;
     const val = w.used != null && w.total != null ? `${w.used}/${w.total}` : w.used != null ? `${w.used}` : '--';
     console.log(`  ${w.label.padEnd(5)} ${pct.padStart(4)}  ${val.padStart(10)}  ${countdown ?? ''}${w.note ? '  (' + w.note + ')' : ''}`);
-    const forecast = w.forecast ? formatQuotaForecast(w.forecast, { locale: 'zh' }) : '';
-    if (forecast) console.log(`    ${forecast}`);
   }
   console.log('');
 }
