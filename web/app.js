@@ -205,51 +205,19 @@ function forecastNumber(value) {
   return String(Math.round(value * 100) / 100);
 }
 
-function forecastDuration(ms) {
-  const totalMinutes = Math.max(1, Math.ceil(ms / 60_000));
-  const hours = Math.floor(totalMinutes / 60);
-  const minutes = totalMinutes % 60;
-  if (hours === 0) return `${minutes} 分钟`;
-  if (hours < 24) return minutes > 0 ? `${hours} 小时 ${minutes} 分钟` : `${hours} 小时`;
-  const days = Math.floor(hours / 24);
-  const restHours = hours % 24;
-  return restHours > 0 ? `${days} 天 ${restHours} 小时` : `${days} 天`;
-}
-
-/** 用户面只显示“快用完/会剩很多”，技术字段留在 JSON 与 tooltip。 */
-function forecastText(forecast, now) {
-  if (!forecast) return '';
-  const fallback = {
-    insufficient_data: '⚪ 再观察一会儿才能判断',
-    stale: '⚪ 数据还没更新，暂停判断',
-    disabled: '— 当前不适用',
-    unknown: '⚪ 暂时无法判断',
-    reset_required: '⚪ 等待重置后的新数据',
-  };
-  if (forecast.status !== 'ok' && forecast.status !== 'no_consumption') return fallback[forecast.status] ?? '⚪ 暂时无法判断';
-
-  if (Number.isFinite(forecast.used) && Number.isFinite(forecast.capacity) && forecast.used >= forecast.capacity) {
-    return '🔴 当前额度已用完';
+/** 只显示跨周期结论；当前进度和眼前的耗尽状态由原进度条表达。 */
+function forecastText(forecast) {
+  if (!forecast || forecast.status !== 'ok' || forecast.confidence === 'low' || forecast.confidence === 'none') return '';
+  const usedPct = Number.isFinite(forecast.used) && Number.isFinite(forecast.capacity) && forecast.capacity > 0
+    ? (forecast.used / forecast.capacity) * 100
+    : null;
+  if (forecast.expectedToExhaustBeforeReset === true) {
+    return usedPct != null && usedPct >= 75 ? '' : '按此速度会不够';
   }
-  if (forecast.expectedToExhaustBeforeReset === true && Number.isFinite(forecast.estimatedExhaustionAt)) {
-    return forecast.estimatedExhaustionAt <= now
-      ? '🔴 即将用完'
-      : `🔴 约 ${forecastDuration(forecast.estimatedExhaustionAt - now)}后用完`;
-  }
-
   const remainingPct = Number.isFinite(forecast.estimatedRemainingAtReset) && Number.isFinite(forecast.capacity) && forecast.capacity > 0
     ? Math.max(0, Math.min(100, (forecast.estimatedRemainingAtReset / forecast.capacity) * 100))
     : null;
-  if (remainingPct != null && remainingPct <= 0) return '🔴 本周期结束时预计用完';
-  if (forecast.status === 'no_consumption' && remainingPct != null && remainingPct < 5) {
-    return `🔴 当前只剩约 ${forecastNumber(remainingPct)}%，近期没有新增消耗`;
-  }
-  if (remainingPct != null && remainingPct >= 20) {
-    return `🟡 按当前速度，本周期预计会剩约 ${forecastNumber(remainingPct)}%`;
-  }
-  if (remainingPct != null) return '🟢 按当前速度，本周期额度大致够用';
-  if (forecast.resetAt == null) return '⚪ 重置时间未知，暂时无法判断';
-  return '⚪ 暂时无法判断';
+  return remainingPct != null && remainingPct >= 20 ? `预计剩约 ${forecastNumber(remainingPct)}%` : '';
 }
 
 function forecastProjectedPercentage(forecast) {
@@ -3441,7 +3409,10 @@ function renderPlan(p, now) {
       const forecastMarker = node.querySelector('.forecast-marker');
       const projectedPct = forecastProjectedPercentage(w.forecast);
       if (forecastMarker) {
-        if (hasPct && projectedPct != null && !isReset && (w.forecast.status === 'ok' || w.forecast.status === 'no_consumption')) {
+        const meaningfulMarker = hasPct && projectedPct != null && !isReset
+          && w.forecast?.status === 'ok'
+          && Math.abs(projectedPct - rawPct) >= 5;
+        if (meaningfulMarker) {
           forecastMarker.style.left = `${projectedPct}%`;
           forecastMarker.className = `forecast-marker ${levelClass(projectedPct)} confidence-${w.forecast.confidence}`;
           forecastMarker.title = `预计重置前用量 ${Math.round(projectedPct)}%`;
@@ -3452,10 +3423,10 @@ function renderPlan(p, now) {
       }
       const forecastLine = node.querySelector('.win-forecast');
       if (forecastLine) {
-        const text = forecastText(w.forecast, now);
+        const text = forecastText(w.forecast);
         forecastLine.textContent = text;
         forecastLine.hidden = !text;
-        forecastLine.className = `win-forecast confidence-${w.forecast?.confidence ?? 'none'}${projectedPct != null && projectedPct >= 90 ? ' projected-bad' : ''}`;
+        forecastLine.className = `win-forecast${text ? (w.forecast.expectedToExhaustBeforeReset ? ' forecast-short' : ' forecast-left') : ''}`;
         forecastLine.title = [w.forecast?.reason, forecastMetaText(w.forecast)].filter(Boolean).join(' · ');
       }
       const reset = node.querySelector('.win-reset');

@@ -1,6 +1,6 @@
 {
   "name": "planofplan",
-  "version": "0.1.3",
+  "version": "0.1.4",
   "private": true,
   "type": "module",
   "description": "Local insight hub for coding agents: multi-plan quota & token spend, cross-agent session index, session → requirement → commit lineage, read-only MCP",

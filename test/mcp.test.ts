@@ -150,18 +150,17 @@ describe('mcp tools', () => {
     for (const plan of DEFAULT_PLANS) store.syncPlan(plan);
     const plan = DEFAULT_PLANS.find((item) => item.slug === 'antigravity')!;
     const now = Date.now();
-    const t0 = now - 2 * 3_600_000;
-    for (let index = 0; index < 3; index += 1) {
+    const t0 = now - 2.5 * 3_600_000;
+    for (let index = 0; index < 6; index += 1) {
       store.insertWindows(plan.slug, [{
-        window: 'gemini_weekly', label: 'Gemini Week', used: 20 + index * 10, total: 100,
-        unit: 'percent', percentage: 20 + index * 10, resetAt: now + 24 * 3_600_000, note: null,
-      }], t0 + index * 3_600_000);
+        window: 'gemini_rolling_5h', label: 'Gemini 5H', used: 20 + index, total: 100,
+        unit: 'percent', percentage: 20 + index, resetAt: now + 5 * 3_600_000, note: null,
+      }], t0 + index * 30 * 60_000);
     }
     const server = createServer(store, scheduler as never, { port: 9291, plans: DEFAULT_PLANS });
     const text = await callTool(server, 'plan_quota_status', {});
-    expect(text).toContain('forecast:');
-    expect(text).toContain('🔴');
-    expect(text).toContain('Runs out in about 6h');
+    expect(text).toContain('About 65% may remain');
+    expect(text).not.toContain('forecast:');
     expect(text).not.toContain('pp/h');
     expect(text).not.toContain('confidence');
   });

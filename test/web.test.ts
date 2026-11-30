@@ -34,8 +34,10 @@ describe('dashboard shell', () => {
     expect(html).toContain('class="win-forecast"');
     expect(appJs).toContain('function forecastText');
     expect(appJs).toContain('forecastProjectedPercentage');
-    expect(appJs).toContain('本周期预计会剩约');
-    expect(appJs).toContain('🔴 约');
+    expect(html).toMatch(/<div class="win-head">[\s\S]*?class="win-forecast"[\s\S]*?<span class="win-meta"/);
+    expect(appJs).toContain('预计剩约');
+    expect(appJs).toContain('按此速度会不够');
+    expect(appJs).not.toContain('🔴 约');
     expect(appJs).not.toContain('百分点/小时');
     expect(appJs).not.toContain('置信度');
     expect(appJs).not.toContain('应该加速');

@@ -347,7 +347,8 @@ function printPlanHuman(p: OverviewPlan): void {
     const pct = w.percentage == null ? '--' : `${w.percentage}%`;
     const val = w.used != null && w.total != null ? `${w.used}/${w.total}` : w.used != null ? `${w.used}` : '--';
     console.log(`  ${w.label.padEnd(5)} ${pct.padStart(4)}  ${val.padStart(10)}  ${countdown ?? ''}${w.note ? '  (' + w.note + ')' : ''}`);
-    if (w.forecast) console.log(`    预测：${formatQuotaForecast(w.forecast, { now, locale: 'zh' })}`);
+    const forecast = w.forecast ? formatQuotaForecast(w.forecast, { locale: 'zh' }) : '';
+    if (forecast) console.log(`    ${forecast}`);
   }
   console.log('');
 }
