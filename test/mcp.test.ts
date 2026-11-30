@@ -145,7 +145,7 @@ describe('mcp tools', () => {
     expect(text).toContain(DEFAULT_PLANS[0]!.slug);
   });
 
-  test('plan_quota_status 附带逐窗口预测', async () => {
+  test('plan_quota_status 只渲染原始窗口，不渲染预测', async () => {
     const store = openMemoryDb();
     for (const plan of DEFAULT_PLANS) store.syncPlan(plan);
     const plan = DEFAULT_PLANS.find((item) => item.slug === 'antigravity')!;
@@ -159,7 +159,9 @@ describe('mcp tools', () => {
     }
     const server = createServer(store, scheduler as never, { port: 9291, plans: DEFAULT_PLANS });
     const text = await callTool(server, 'plan_quota_status', {});
-    expect(text).toContain('About 65% may remain');
+    expect(text).toContain('Gemini 5H');
+    expect(text).not.toContain('About 65% may remain');
+    expect(text).not.toContain('Current pace will run short');
     expect(text).not.toContain('forecast:');
     expect(text).not.toContain('pp/h');
     expect(text).not.toContain('confidence');

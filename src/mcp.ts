@@ -15,7 +15,6 @@ import { existsSync } from 'node:fs';
 import { join } from 'node:path';
 import type { SessionCommit, SessionRecord, UsageRecord } from './types.ts';
 import { searchSkills, syncSkillsCatalog } from './skills.ts';
-import { formatQuotaForecast } from './quota-forecast-format.ts';
 
 // ── 只读 MCP server(streamable HTTP 子集) ───────────────────────────
 // 手写 JSON-RPC 2.0 的最小协议面而不引 SDK 依赖:initialize / ping /
@@ -116,9 +115,7 @@ function toolPlanQuotaStatus(store: Store, cfg: AppConfig): string {
       const unit = w.unit && w.unit !== 'percent' ? ` ${w.unit}` : '';
       const reset = w.resetAt != null ? `, ${fmtReset(w.resetAt, now)}` : '';
       const note = w.note ? ` (${w.note})` : '';
-      const forecastText = w.forecast ? formatQuotaForecast(w.forecast, { locale: 'en' }) : '';
-      const forecast = forecastText ? ` · ${forecastText}` : '';
-      lines.push(`  ${w.label}: ${used}${total}${unit}${pct}${reset}${note}${forecast}`);
+      lines.push(`  ${w.label}: ${used}${total}${unit}${pct}${reset}${note}`);
     }
   }
   return lines.join('\n');
