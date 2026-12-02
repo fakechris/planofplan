@@ -1096,6 +1096,12 @@ function indexSessionFileMessages(
   const witnessPairing: WitnessPairing = new Map();
   // 整个文件的消息/touch 写入包在一个事务里:WAL 下每次 COMMIT 都是一次 fsync,
   // 按批提交会把活跃 session 的续扫拖慢一个数量级
+  // 大文件(>20MB)在批间插入 Bun.gc(true):batch callback 的局部数组
+  // (messages/touches/witnesses)每轮迭代后即不可达,但 JSC 在事务内的
+  // 紧循环里不触发自动回收,198MB 文件实测累积 300–500MB 瞬态;
+  // 显式 GC 每 8 批一次,不影响 fsync 语义(事务仍是一个)。
+  const isLargeFile = readSize > 20 * 1024 * 1024;
+  let batchesSinceGc = 0;
   store.withTransaction(() => {
     if (!canAppend) {
       store.deleteSessionMessages(session.id);
@@ -1127,6 +1133,15 @@ function indexSessionFileMessages(
         // 压缩路径现在也带累计字节偏移:头部截断对两种形态统一生效
         if (end > TOUCH_BYTES) continue;
         repoRecords.push(record);
+      }
+      // 大文件批间 GC:回收上一批 flatMap 产出的中间数组(messages/touches/
+      // witnesses 局部变量已不可达);事务仍是同一个,不多 fsync。
+      if (isLargeFile) {
+        batchesSinceGc += 1;
+        if (batchesSinceGc >= 8) {
+          Bun.gc(true);
+          batchesSinceGc = 0;
+        }
       }
     });
     store.upsertSessionIndexState({
@@ -1162,10 +1177,14 @@ export function pathPresence(path: string): 'present' | 'missing' | 'unknown' {
 }
 
 /** 只读打开一个外部 sqlite;不可读(权限/不存在/TCC)返回 null,调用方走
- *  抽取器自带的自开路径或跳过。zcode/opencode 的整库单连接复用入口(INV-1329)。 */
+ *  抽取器自带的自开路径或跳过。zcode/opencode 的整库单连接复用入口(INV-1329)。
+ *  cache_size 收紧到 256 页(≈1 MB):默认 2000 页在 960 MB 的 zcode 库上
+ *  白白多占缓存(页命中率由顺序扫描主导,不靠随机命中),降低扫描峰值 RSS。 */
 function openReadonlySqlite(path: string): Database | null {
   try {
-    return new Database(path, { readonly: true });
+    const db = new Database(path, { readonly: true });
+    db.exec('PRAGMA cache_size = 256');
+    return db;
   } catch {
     return null;
   }
@@ -1201,8 +1220,8 @@ export async function collectSessionCatalog(store: Store, options: SessionCollec
   // 目录行全程只加载这一次(INV-1329):此前的墓碑清理、cwd 回填各自再拉
   // 一次全表;现在三处共用同一快照——本轮新入库的行不在这份快照里,但它们
   // 既未被墓碑标记、源文件又刚被发现存在,清理语义不受影响。
-  const allRows = store.listSessionRows();
-  const existingByFile = new Map<string, SessionRecord[]>();
+  let allRows: SessionRecord[] | null = store.listSessionRows();
+  let existingByFile: Map<string, SessionRecord[]> | null = new Map<string, SessionRecord[]>();
   for (const row of allRows) {
     if (!row.sourceFile) continue;
     const list = existingByFile.get(row.sourceFile) ?? [];
@@ -1248,7 +1267,7 @@ export async function collectSessionCatalog(store: Store, options: SessionCollec
   let bytesSinceYield = 0;
   let scanned = 0;
   for (const file of discovered) {
-    const existingRows = existingByFile.get(file.path);
+    const existingRows = existingByFile!.get(file.path);
     const latestSeen = existingRows?.reduce((max, row) => Math.max(max, row.seenAt), 0) ?? 0;
     // 消息级水位:kimi/grok 的正文在重定向文件里,mtime 以实际读取路径为准
     const readPath = messageReadPath(file.provider, file.path);
@@ -1562,6 +1581,10 @@ export async function collectSessionCatalog(store: Store, options: SessionCollec
     }
   }
   scanTrace(`catalog-done scanned=${scanned}`);
+  // 扫描循环结束,existingByFile 不再使用(只在循环内查 file.path);
+  // 提前释放 Map 结构(Map 本身有 slot 数组开销),allRows 仍需保留到
+  // cleanup + cwd backfill 阶段。
+  existingByFile = null;
   flushRows();
   store.upsertSessions(
     sessionStubsFromUsage(store, since, until, seenIds)
@@ -1571,7 +1594,7 @@ export async function collectSessionCatalog(store: Store, options: SessionCollec
   // 连同消息索引和 repo 归属一起删;读不到(权限等)的保留。
   // 复用开头的 allRows 快照(INV-1329):本轮新入库的行源文件刚被发现存在,
   // 不存在"新行即失效"的清理场景。
-  for (const row of allRows) {
+  for (const row of allRows!) {
     if (tombstones.ids.has(row.id)) {
       store.deleteSession(row.id);
       continue;
@@ -1580,6 +1603,33 @@ export async function collectSessionCatalog(store: Store, options: SessionCollec
     if (!(CATALOG_PROVIDERS as readonly string[]).includes(row.provider)) continue;
     if (pathPresence(row.sourceFile) === 'missing') store.deleteSession(row.id);
   }
+  // 无 git cwd 的存量会话补目录身份(新扫描由 workRepoOf 兜底;这里覆盖
+  // 修复前的老行)。必须在 projects/requirements 物化之前跑。复用 allRows
+  // 快照(INV-1329):本轮新行已由 workRepoOf 兜底,快照只服务"老行"。
+  // 提前到此处:allRows 在此之后不再使用,尽早释放引用以降低后续阶段峰值。
+  try {
+    const home = homedir();
+    const withWork = store.sessionIdsWithWorkRepo();
+    const patches: Array<{ sessionId: string; role: 'work'; url: string; root: string; name: string; evidenceKind: 'observed' }> = [];
+    for (const row of allRows!) {
+      if (withWork.has(row.id)) continue;
+      if (!row.cwd || !row.cwd.startsWith('/') || row.cwd === home || row.cwd === '/' || row.cwd === '/tmp' || row.cwd === '/private/tmp' || row.cwd.startsWith('/var/folders/') || row.cwd.startsWith('/private/var/folders/')) continue;
+      patches.push({ sessionId: row.id, role: 'work', url: row.cwd, root: row.cwd, name: basename(row.cwd), evidenceKind: 'observed' });
+    }
+    for (const patch of patches) store.appendSessionRepo(patch);
+  } catch {
+    /* cwd backfill is best-effort */
+  }
+  // ── 释放扫描阶段的大体量中间变量 ───────────────────────────────
+  // allRows(2,861+ 行 × 15 字段)和 existingByFile(同一组对象的 Map 视图)
+  // 在扫描循环、清理循环和 cwd 回填三处使用后到此不再需要。显式置空让 GC
+  // 在后续 materialize/commit 归因等阶段有机会回收,否则它们作为闭包变量
+  // 被 async 函数的 generator frame 持有到函数返回(实测减 ~5–10 MB 峰值
+  // 叠加效应,更重要的是消除与 applySessionUsage 内部 listSessionRows 的重叠)。
+  allRows = null;
+  existingByFile = null;
+  Bun.gc(true);
+  scanTrace('release-scan-vars');
   // 库维护(有界,失败不拖垮扫描):磁盘上已不存在的孤儿水位(实测积累过
   // 359/1920 行)按存在性清理;消息按保留期裁剪,目录行永久保留。
   try {
@@ -1633,22 +1683,6 @@ export async function collectSessionCatalog(store: Store, options: SessionCollec
     applyHerdrOrigin(store);
   } catch {
     /* origin attribution is best-effort */
-  }
-  // 无 git cwd 的存量会话补目录身份(新扫描由 workRepoOf 兜底;这里覆盖
-  // 修复前的老行)。必须在 projects/requirements 物化之前跑。复用 allRows
-  // 快照(INV-1329):本轮新行已由 workRepoOf 兜底,快照只服务"老行"。
-  try {
-    const home = homedir();
-    const withWork = store.sessionIdsWithWorkRepo();
-    const patches: Array<{ sessionId: string; role: 'work'; url: string; root: string; name: string; evidenceKind: 'observed' }> = [];
-    for (const row of allRows) {
-      if (withWork.has(row.id)) continue;
-      if (!row.cwd || !row.cwd.startsWith('/') || row.cwd === home || row.cwd === '/' || row.cwd === '/tmp' || row.cwd === '/private/tmp' || row.cwd.startsWith('/var/folders/') || row.cwd.startsWith('/private/var/folders/')) continue;
-      patches.push({ sessionId: row.id, role: 'work', url: row.cwd, root: row.cwd, name: basename(row.cwd), evidenceKind: 'observed' });
-    }
-    for (const patch of patches) store.appendSessionRepo(patch);
-  } catch {
-    /* cwd backfill is best-effort */
   }
   // projects 实体物化(IA 第一步):从 session_repos 增量 upsert,幂等
   try {
@@ -1763,7 +1797,7 @@ function addAgg(map: Map<string, TokenAgg>, key: string, record: {
   map.set(key, cur);
 }
 
-function applySessionUsage(store: Store, since: number, until: number): void {
+function applySessionUsage(store: Store, since: number, until: number, sessions?: SessionRecord[]): void {
   const byId = new Map<string, TokenAgg>();
   const byFile = new Map<string, TokenAgg>();
   // 流式聚合(INV-1329):90 天窗口 ~10 万行不再物化成数组,聚合 map 的
@@ -1781,7 +1815,10 @@ function applySessionUsage(store: Store, since: number, until: number): void {
     totalTokens: number;
     estimatedCostUsd: number | null;
   }> = [];
-  for (const session of store.listSessionRows()) {
+  // 复用调用方已持有的 session 行,避免重复 listSessionRows() 全表加载
+  // (2,861+ 行 × 15 字段,与 allRows 同时活在堆上白白多占一份)
+  const rows = sessions ?? store.listSessionRows();
+  for (const session of rows) {
     const agg = byId.get(session.id)
       ?? (session.sourceFile ? byFile.get(session.sourceFile) : undefined);
     if (!agg) continue;
