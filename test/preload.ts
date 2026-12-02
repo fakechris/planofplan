@@ -2,12 +2,16 @@
 // 指到每进程一次的临时目录。两重目的:
 // 1. 定价快照等按 home 解析的数据文件不随开发机真实状态漂移;
 // 2. 任何意外写 home 的测试路径(config/凭据)不污染真实 ~/.planofplan。
-import { mkdtempSync } from 'node:fs';
+import { mkdtempSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 
 if (!process.env.PLANOFPPLAN_HOME) {
-  process.env.PLANOFPPLAN_HOME = mkdtempSync(join(tmpdir(), 'planofplan-test-home-'));
+  const home = mkdtempSync(join(tmpdir(), 'planofplan-test-home-'));
+  process.env.PLANOFPPLAN_HOME = home;
+  process.on('exit', () => {
+    try { rmSync(home, { recursive: true, force: true }); } catch {}
+  });
 }
 // provider 根隔离:不显式传 root 的发现路径不许碰真实 home(antigravity
 // 实测踩过——本机有数据导致测试多扫一个文件)。指向不存在的临时路径。
