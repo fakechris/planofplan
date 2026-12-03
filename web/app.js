@@ -190,6 +190,16 @@ function levelClass(percentage) {
   return 'bad';
 }
 
+/** 时间进度百分比：窗口已过去的时间占比。 */
+function timePacePercentage(w, now) {
+  if (w.startedAt == null || w.resetAt == null) return null;
+  const total = w.resetAt - w.startedAt;
+  if (total <= 0) return null;
+  const elapsed = now - w.startedAt;
+  const pct = Math.round((elapsed / total) * 100);
+  return Math.max(0, Math.min(100, pct));
+}
+
 function authLabel(status) {
   return {
     manual: '手动 key',
@@ -3347,6 +3357,18 @@ function renderPlan(p, now) {
       fill.className = `fill ${levelClass(rawPct)}`;
       // 余额型 provider 没有百分比刻度,进度条 0 宽、不抢戏。
       fill.style.width = hasPct ? `${rawPct}%` : '0';
+      // 时间进度参考线：按窗口时长估算当前时间应到的位置。已重置窗口不显示旧参考线。
+      const marker = node.querySelector('.pace-marker');
+      if (marker) {
+        const pace = timePacePercentage(w, now);
+        if (pace != null && hasPct && !isReset) {
+          marker.style.left = `${pace}%`;
+          marker.hidden = false;
+          marker.title = `时间进度 ${pace}%`;
+        } else {
+          marker.hidden = true;
+        }
+      }
       const reset = node.querySelector('.win-reset');
       const countdown = node.querySelector('.win-countdown');
       // 余额型 provider(无 percentage 概念)不存在"恢复"概念,把整行隐藏,只剩底部 note;
