@@ -29,10 +29,11 @@ describe('dashboard shell', () => {
     }
   });
 
-  test('预测只计算不渲染，Web 保持原有额度窗口', () => {
-    expect(html).not.toContain('pace-marker');
+  test('预测只计算不渲染，时间进度参考线保留', () => {
+    expect(html).toContain('pace-marker');
     expect(html).not.toContain('forecast-marker');
     expect(html).not.toContain('win-forecast');
+    expect(appJs).toContain('timePacePercentage');
     expect(appJs).not.toContain('forecastText');
     expect(appJs).not.toContain('forecastProjectedPercentage');
     expect(appJs).not.toContain('MIN_FORECAST_DIVERGENCE_PCT');
