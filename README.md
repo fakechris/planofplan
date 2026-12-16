@@ -219,6 +219,16 @@ open /Applications/planofplan.app
 commit 的完整 SHA、短 SHA、构建时间和版本写入 app，并原子替换
 `/Applications/planofplan.app`。不要从 `dist` 启动旧副本。
 
+总览行代表窗口的选取口径（周限额优先、耗尽窗口门控）有 Swift 单测：
+
+```bash
+swift test --package-path macos/PlanofplanMenuBar
+```
+
+对着本机 daemon 的真实数据复核时，把 `/api/overview` 存成文件并设置
+`PLANOFPPLAN_OVERVIEW_JSON=<文件路径>` 再跑：会打印每个 plan 新旧口径的代表窗口，
+并把总览页离屏渲染成图片（输出路径用 `PLANOFPPLAN_RENDER_OUT` 指定）。
+
 menubar app 会启动 bundle 内编译好的 daemon（`Contents/MacOS/planofplan-daemon`，运行时无需 Bun），并提供查看用量、刷新全部 plan、打开 Dashboard，以及**选择一个浏览器**读取 Kimi/Factory 网页会话。
 
 浏览器读取不会自动遍历所有浏览器：在 menubar 里选择 Safari / Chrome / Comet / Dia / Firefox
