@@ -50,6 +50,19 @@ struct Window: Decodable {
         guard let used else { return nil }
         return isReset ? 0 : used
     }
+
+    /// 额度耗尽:已用百分比到顶(adapter 侧 clampPct 已截到 100)且恢复时刻未到。
+    /// 耗尽的窗口卡住整个 plan——它复位之前其它窗口剩多少都用不上。
+    var isExhausted: Bool {
+        guard let pct = effectivePercentage else { return false }
+        return pct >= 100
+    }
+
+    /// 尚未到来的恢复时刻;已过或缺失返回 nil。
+    var pendingResetAt: Double? {
+        guard let resetAt, !isReset else { return nil }
+        return resetAt
+    }
 }
 
 /// /api/usage 的最小子集：menubar 面板展示 30 天总量、成本、top providers
@@ -877,70 +890,108 @@ final class PanelView: NSView {
     /// - agy (antigravity): 取 gemini_weekly (Gemini Week),兜底 gemini_rolling_5h
     /// - minimax: 排除 video_* 赠送车道,有限 weekly 优先,legacy 周无限时取 rolling_5h (5H)
     /// - claude: 取主 weekly (Week,排除 weekly_fable 等子模型车道),兜底 monthly → rolling_5h
-    /// - cursor / 通用兜底: 主 weekly → monthly / requests / credits_period → rolling_5h → 首个有限百分比窗口
+    /// - cursor: 主 weekly → requests → monthly (Plan) → rolling_5h
+    /// - 通用兜底: 主 weekly → monthly / requests / credits_period → rolling_5h → 首个有限百分比窗口
+    ///
+    /// 在这套顺序之上加一层耗尽门控:候选里有额度耗尽的窗口时,plan 最近的恢复时间由其中
+    /// 恢复最晚的那个决定(月额度耗尽时周额度剩多少都没有意义),改由它代表,见 gatingWindow。
     nonisolated static func representativeWindow(for plan: Plan) -> Window? {
-        let pctWindows = plan.windows.filter { $0.effectivePercentage != nil }
-        guard !pctWindows.isEmpty else { return nil }
+        let candidates = representativeCandidates(for: plan)
+        return gatingWindow(in: candidates) ?? candidates.first
+    }
 
-        func byId(_ ids: String...) -> Window? {
-            for id in ids {
-                if let match = pctWindows.first(where: { $0.window == id }) {
-                    return match
+    /// 代表窗口候选:主车道上并行的周期档,按周 → 月 → 5H 排列,首项即无耗尽时的代表窗口
+    /// (与 INV-2180 的选择顺序逐项一致)。每档由互为替代的 id 组成——同一限额的不同来源或
+    /// 写法,只有首个命中的窗口入选,所以主 weekly 在场时 Codex 的 extra_weekly 不会混进来。
+    /// 次级车道(MCP / 视频赠送 / 子模型周 / Factory core / Antigravity Claude-GPT 组)不在候选里。
+    nonisolated static func representativeCandidates(for plan: Plan) -> [Window] {
+        let pctWindows = plan.windows.filter { $0.effectivePercentage != nil }
+        guard let fallback = pctWindows.first else { return [] }
+
+        /// 一档内依次尝试的匹配条件
+        enum Match {
+            case id(String)
+            case suffix(String)
+
+            func matches(_ window: Window) -> Bool {
+                switch self {
+                case .id(let id): return window.window == id
+                case .suffix(let suffix): return (window.window ?? "").hasSuffix(suffix)
                 }
             }
-            return nil
         }
+        func ids(_ groups: [[String]]) -> [[Match]] { groups.map { $0.map { .id($0) } } }
+        /// 各档取首个命中的窗口;一档都没命中时返回 []
+        func ladder(_ pool: [Window], _ slots: [[Match]]) -> [Window] {
+            slots.compactMap { slot in
+                for match in slot {
+                    if let hit = pool.first(where: match.matches) { return hit }
+                }
+                return nil
+            }
+        }
+        func byLabel(_ label: String) -> Window? {
+            pctWindows.first { $0.label.caseInsensitiveCompare(label) == .orderedSame }
+        }
+        func wrap(_ window: Window?) -> [Window] { window.map { [$0] } ?? [] }
 
         switch plan.adapter ?? plan.slug {
         case "glm":
             let main = pctWindows.filter { $0.window != "mcp" && $0.label.uppercased() != "MCP" }
-            if let hit = main.first(where: { $0.window == "weekly" })
-                ?? main.first(where: { $0.window == "monthly" })
-                ?? main.first(where: { $0.window == "rolling_5h" })
-                ?? main.first
-            {
-                return hit
-            }
-            return pctWindows.first
+            let hits = ladder(main, ids([["weekly"], ["monthly"], ["rolling_5h"]]))
+            return hits.isEmpty ? wrap(main.first ?? fallback) : hits
 
         case "factory":
-            return byId("standard_weekly", "standard_monthly", "standard", "standard_5h")
-                ?? pctWindows.first(where: { $0.label.caseInsensitiveCompare("Standard Week") == .orderedSame })
-                ?? pctWindows.first
+            let hits = ladder(pctWindows, ids([["standard_weekly"], ["standard_monthly", "standard"], ["standard_5h"]]))
+            return hits.isEmpty ? wrap(byLabel("Standard Week") ?? fallback) : hits
 
         case "agy", "antigravity":
-            return byId("gemini_weekly", "gemini_rolling_5h")
-                ?? pctWindows.first(where: { $0.label.caseInsensitiveCompare("Gemini Week") == .orderedSame })
-                ?? byId("claude_gpt_weekly", "claude_gpt_rolling_5h")
-                ?? pctWindows.first
+            let gemini = ladder(pctWindows, ids([["gemini_weekly"], ["gemini_rolling_5h"]]))
+            if !gemini.isEmpty { return gemini }
+            if let hit = byLabel("Gemini Week") { return [hit] }
+            let claudeGPT = ladder(pctWindows, ids([["claude_gpt_weekly"], ["claude_gpt_rolling_5h"]]))
+            return claudeGPT.isEmpty ? wrap(fallback) : claudeGPT
 
         case "minimax":
             let main = pctWindows.filter { w in
                 guard let id = w.window else { return !w.label.hasPrefix("视频") }
                 return !id.hasPrefix("video_")
             }
-            return main.first(where: { $0.window == "weekly" })
-                ?? main.first(where: { $0.window == "monthly" })
-                ?? main.first(where: { $0.window == "rolling_5h" })
-                ?? main.first
-                ?? pctWindows.first
+            let hits = ladder(main, ids([["weekly"], ["monthly"], ["rolling_5h"]]))
+            return hits.isEmpty ? wrap(main.first ?? fallback) : hits
 
         case "claude":
-            return byId("weekly", "monthly", "rolling_5h")
-                ?? pctWindows.first(where: { $0.label.caseInsensitiveCompare("Week") == .orderedSame })
-                ?? pctWindows.first
+            let hits = ladder(pctWindows, ids([["weekly"], ["monthly"], ["rolling_5h"]]))
+            return hits.isEmpty ? wrap(byLabel("Week") ?? fallback) : hits
 
         case "cursor":
-            return byId("weekly", "requests", "monthly", "rolling_5h")
-                ?? pctWindows.first
+            let hits = ladder(pctWindows, ids([["weekly"], ["requests"], ["monthly"], ["rolling_5h"]]))
+            return hits.isEmpty ? wrap(fallback) : hits
 
         default:
-            return byId("weekly", "local_weekly", "extra_weekly", "monthly", "requests", "credits_period", "rolling_5h", "local_5h", "extra_5h")
-                ?? pctWindows.first(where: { ($0.window ?? "").hasSuffix("_weekly") })
-                ?? pctWindows.first(where: { ($0.window ?? "").hasSuffix("_monthly") })
-                ?? pctWindows.first(where: { ($0.window ?? "").hasSuffix("_5h") })
-                ?? pctWindows.first
+            let named = ladder(pctWindows, ids([
+                ["weekly", "local_weekly", "extra_weekly"],
+                ["monthly", "requests", "credits_period"],
+                ["rolling_5h", "local_5h", "extra_5h"],
+            ]))
+            if !named.isEmpty { return named }
+            let suffixed = ladder(pctWindows, [[.suffix("_weekly")], [.suffix("_monthly")], [.suffix("_5h")]])
+            return suffixed.isEmpty ? wrap(fallback) : suffixed
         }
+    }
+
+    /// 耗尽门控:候选里有额度耗尽的窗口时,plan 要等其中恢复最晚的那个复位才能用——在那之前
+    /// 其它窗口剩多少都没有意义(月额度耗尽时周额度就不用看了),所以由它代表。同时刻恢复
+    /// 取候选顺序靠前的(沿用周 → 月 → 5H 的既有口径)。没有恢复时刻的耗尽窗口不参与:
+    /// 谈不上「恢复窗口」,也不一定卡主车道(如 Claude extra usage 的月上限)。
+    nonisolated static func gatingWindow(in candidates: [Window]) -> Window? {
+        var gate: (window: Window, resetAt: Double)?
+        for window in candidates {
+            guard window.isExhausted, let resetAt = window.pendingResetAt else { continue }
+            if let current = gate, current.resetAt >= resetAt { continue }
+            gate = (window, resetAt)
+        }
+        return gate?.window
     }
 
     /// 总览页行排序:DeepSeek 固定最后;其余优先排有百分比代表窗口的 plan(按百分比降序),

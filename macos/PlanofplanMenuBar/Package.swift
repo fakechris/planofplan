@@ -20,5 +20,10 @@ let package = Package(
             ],
             path: "Sources/PlanofplanMenuBar"
         ),
+        .testTarget(
+            name: "PlanofplanMenuBarTests",
+            dependencies: ["PlanofplanMenuBar"],
+            path: "Tests/PlanofplanMenuBarTests"
+        ),
     ]
 )
