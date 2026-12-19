@@ -18,7 +18,14 @@ import { Database } from 'bun:sqlite';
 import { sessionKey, titleify } from './sessions.ts';
 import { textRow, toolRow } from './transcript.ts';
 import { filePathOfInput, normalizeTouchPath, opOfTool } from './file-touches.ts';
-import { isGitCommitCommand, shaFromOutput, type CommitWitness } from './commit-witness.ts';
+import {
+  isGitCommitCommand,
+  messageWitnessesOfCommand,
+  shaFromOutput,
+  type CommitMessageWitness,
+  type CommitWitness,
+  type CommitWitnesses,
+} from './commit-witness.ts';
 import type { SessionFileTouch, SessionMessageRow, SessionRecord, TranscriptTurn } from './types.ts';
 
 const OPENCODE_DEFAULT_TITLE_RE = /^(?:new session|child session)\s*-\s*\d{4}-\d{2}-\d{2}/i;
@@ -357,8 +364,10 @@ export function commitWitnessesFromOpencodeDb(
   nativeId: string,
   sessionId: string,
   shared?: Database,
-): CommitWitness[] {
-  const out: CommitWitness[] = [];
+): CommitWitnesses {
+  const sha: CommitWitness[] = [];
+  const message: CommitMessageWitness[] = [];
+  const out: CommitWitnesses = { sha, message };
   let db: Database | null = null;
   try {
     db = shared ?? new Database(path, { readonly: true });
@@ -385,16 +394,16 @@ export function commitWitnessesFromOpencodeDb(
         };
         const command = typeof part.state?.input?.command === 'string' ? part.state.input.command : '';
         if (!command || !isGitCommitCommand(command)) continue;
+        const ts = typeof part.state?.time === 'number'
+          ? part.state.time
+          : (typeof (part.state?.time as { start?: number })?.start === 'number'
+            ? (part.state?.time as { start?: number }).start!
+            : row.created);
         const rawOutput = typeof part.state?.output === 'string' ? part.state.output : '';
-        const sha = shaFromOutput(rawOutput);
-        if (sha) {
-          const ts = typeof part.state?.time === 'number'
-            ? part.state.time
-            : (typeof (part.state?.time as { start?: number })?.start === 'number'
-              ? (part.state?.time as { start?: number }).start!
-              : row.created);
-          out.push({ sessionId, sha, ts: ts ?? null });
-        }
+        const hit = shaFromOutput(rawOutput);
+        if (hit) sha.push({ sessionId, sha: hit, ts: ts ?? null });
+        // 消息目击不依赖输出:-q 提交没有 sha 时靠它(INV-3296)
+        message.push(...messageWitnessesOfCommand(sessionId, command, ts ?? null));
       } catch {
         /* skip */
       }

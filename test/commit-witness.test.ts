@@ -7,7 +7,10 @@ import { wholeMtimeMs } from '../src/mtime.ts';
 import { collectSessionCatalog, sessionKey } from '../src/sessions.ts';
 import { collectSessionCommits } from '../src/commit-attribution.ts';
 import {
+  commitMessagesFromCommand,
+  commitMessageWitnessesFromRecord,
   commitWitnessesFromRecord,
+  execCommandsFromScript,
   isGitCommitCommand,
   witnessMatchesSha,
   type WitnessPairing,
@@ -57,6 +60,156 @@ describe('isGitCommitCommand', () => {
     // 同一行开两个 heredoc:两段正文都跳过
     expect(isGitCommitCommand('cat <<A <<B\ngit commit -m first\nA\ngit commit -m second\nB\ngit commit -m third')).toBe(true);
     expect(isGitCommitCommand('cat <<A <<B\ngit commit -m first\nA\ngit commit -m second\nB\ngit status')).toBe(false);
+  });
+});
+
+describe('commitMessagesFromCommand(INV-3296:命令里的 commit message 全文)', () => {
+  const one = (subject: string, body = '') => [{ subject, body }];
+
+  test('-m 单段 / 多段 / 合并短 flag / 全局 flag / 与其它命令同在一行', () => {
+    expect(commitMessagesFromCommand('git commit -m "feat: x"')).toEqual(one('feat: x'));
+    expect(commitMessagesFromCommand("git commit -m 'chore: single'")).toEqual(one('chore: single'));
+    expect(commitMessagesFromCommand('git commit -m unquoted')).toEqual(one('unquoted'));
+    expect(commitMessagesFromCommand('git commit -qm "feat: x"')).toEqual(one('feat: x'));
+    expect(commitMessagesFromCommand('git commit -qam "feat: x"')).toEqual(one('feat: x'));
+    expect(commitMessagesFromCommand('git commit -q -m "feat: x"')).toEqual(one('feat: x'));
+    // 多个 -m / --message 之间是空行(git 把每段当独立段落)
+    expect(commitMessagesFromCommand('git commit -m "feat: x" -m "正文第一段" -m "正文第二段"')).toEqual(
+      one('feat: x', '正文第一段\n\n正文第二段'),
+    );
+    expect(commitMessagesFromCommand('git commit --message="feat: x"')).toEqual(one('feat: x'));
+    expect(commitMessagesFromCommand('git commit --message "feat: x"')).toEqual(one('feat: x'));
+    expect(commitMessagesFromCommand('git -C /repo commit -m "feat: x"')).toEqual(one('feat: x'));
+    expect(commitMessagesFromCommand('git add -A && git commit -m "feat: x" && git push')).toEqual(one('feat: x'));
+    expect(commitMessagesFromCommand('git commit -q -m "feat: x\n\n正文" -- path/to/file.ts')).toEqual(one('feat: x', '正文'));
+    expect(commitMessagesFromCommand('git commit --no-verify -m "feat: x" -o')).toEqual(one('feat: x'));
+  });
+
+  test('多行消息按 git 口径清理:首段并成 subject,空行之后是 body,尾部空白去掉,连续空行并一行', () => {
+    expect(commitMessagesFromCommand('git commit -m "feat: 标题很长\n换行继续\n\n正文一\n正文二"')).toEqual(
+      one('feat: 标题很长 换行继续', '正文一\n正文二'),
+    );
+    expect(commitMessagesFromCommand('git commit -m "feat: x\n\n\n正文  \n\n\n"')).toEqual(one('feat: x', '正文'));
+    expect(commitMessagesFromCommand('git commit -m "\n\nfeat: x\n"')).toEqual(one('feat: x'));
+    // 双引号里的 \n 不是转义(shell 保留反斜杠),原样进消息
+    expect(commitMessagesFromCommand('git commit -m "line\\nline"')).toEqual(one('line\\nline'));
+  });
+
+  test('-F - / heredoc 喂 stdin:正文就是消息', () => {
+    expect(commitMessagesFromCommand("git commit -q -F - <<'EOF'\nfeat: x\n\n正文一\n正文二\nEOF")).toEqual(
+      one('feat: x', '正文一\n正文二'),
+    );
+    expect(commitMessagesFromCommand("git commit -F- <<'EOF'\nfeat: dash glue\nEOF")).toEqual(one('feat: dash glue'));
+    expect(commitMessagesFromCommand("git commit -F - <<'MSG'\nfeat: x\nMSG\ngit push")).toEqual(one('feat: x'));
+    // <<- 形式:每行开头的 tab 不属于消息
+    expect(commitMessagesFromCommand("git commit -F - <<-'EOF'\n\tfeat: x\n\n\t正文\n\tEOF")).toEqual(one('feat: x', '正文'));
+    // 不带引号的定界符:正文里没有 $ / 反引号时同样是字面量;有则展开后不可知
+    expect(commitMessagesFromCommand('git commit -F - <<EOF\nfeat: plain\nEOF')).toEqual(one('feat: plain'));
+    expect(commitMessagesFromCommand('git commit -F - <<EOF\nfeat: $HOME\nEOF')).toEqual([]);
+  });
+
+  test('消息不确定的形态不产出', () => {
+    expect(commitMessagesFromCommand('git commit --amend --no-edit')).toEqual([]);
+    expect(commitMessagesFromCommand('git commit')).toEqual([]);
+    expect(commitMessagesFromCommand('git commit -q')).toEqual([]);
+    expect(commitMessagesFromCommand('git commit -m "feat: $(git rev-parse --short HEAD)"')).toEqual([]);
+    expect(commitMessagesFromCommand('git commit -m "fix $HOME path"')).toEqual([]);
+    expect(commitMessagesFromCommand('git commit -m `echo hi`')).toEqual([]);
+    expect(commitMessagesFromCommand('git commit -m $MSG')).toEqual([]);
+    expect(commitMessagesFromCommand('git commit -C HEAD')).toEqual([]);
+    expect(commitMessagesFromCommand('git commit --reuse-message=HEAD')).toEqual([]);
+    expect(commitMessagesFromCommand('git commit -c HEAD')).toEqual([]);
+    expect(commitMessagesFromCommand('git commit -t template.txt')).toEqual([]);
+    expect(commitMessagesFromCommand('git commit --fixup HEAD')).toEqual([]);
+    expect(commitMessagesFromCommand('git commit -F msg.txt')).toEqual([]);
+    expect(commitMessagesFromCommand('git commit -e -m "x"')).toEqual([]);
+    expect(commitMessagesFromCommand('git commit --edit')).toEqual([]);
+  });
+
+  test('引号里的分隔符不属于命令边界;单引号里的 $ 是字面量;双引号里的引号转义', () => {
+    expect(commitMessagesFromCommand('git commit -m "feat: a && b | c; d"')).toEqual(one('feat: a && b | c; d'));
+    expect(commitMessagesFromCommand('git commit -m "say \\"hi\\""')).toEqual(one('say "hi"'));
+    expect(commitMessagesFromCommand("git commit -m 'cost $5 and `tick`'")).toEqual(one('cost $5 and `tick`'));
+    expect(commitMessagesFromCommand('git commit -m "it\'s"')).toEqual(one("it's"));
+  });
+
+  test('-m "$(cat <<\'EOF\' … EOF)":命令替换里只有带引号定界符的 heredoc,是字面量', () => {
+    expect(commitMessagesFromCommand('git commit -q -m "$(cat <<\'EOF\'\nfeat: sub\n\n正文\nEOF\n)"')).toEqual(
+      one('feat: sub', '正文'),
+    );
+    // 定界符没加引号(正文会展开)、替换前后还有别的内容:不认
+    expect(commitMessagesFromCommand('git commit -m "$(cat <<EOF\nfeat: $HOME\nEOF\n)"')).toEqual([]);
+    expect(commitMessagesFromCommand('git commit -m "pre $(cat <<\'EOF\'\nx\nEOF\n) post"')).toEqual([]);
+  });
+
+  test('非提交命令、浏览型命令、heredoc 正文里的示例都不产出', () => {
+    expect(commitMessagesFromCommand('git log --oneline')).toEqual([]);
+    expect(commitMessagesFromCommand('git log --grep commit -5')).toEqual([]);
+    expect(commitMessagesFromCommand('git status')).toEqual([]);
+    expect(commitMessagesFromCommand('echo git commit -m "x"')).toEqual([]);
+    expect(commitMessagesFromCommand('')).toEqual([]);
+    expect(commitMessagesFromCommand("cat > docs/release.md <<'EOF'\n## 步骤\n\ngit commit -m \"chore: release\"\nEOF")).toEqual([]);
+    expect(commitMessagesFromCommand("python3 - <<'PY'\nprint('git commit -m x')\nPY")).toEqual([]);
+  });
+
+  test('一条命令里多次提交各自产出;包装前缀(bash -lc / sudo / env / rtk proxy)剥掉', () => {
+    expect(commitMessagesFromCommand('git commit -qm "a"\ngit commit -qm "b"')).toEqual([...one('a'), ...one('b')]);
+    expect(commitMessagesFromCommand(`bash -lc "git commit -q -m 'feat: wrapped'"`)).toEqual(one('feat: wrapped'));
+    expect(commitMessagesFromCommand(`bash -lc 'git commit -q -m "feat: wrapped"'`)).toEqual(one('feat: wrapped'));
+    expect(commitMessagesFromCommand('sudo git commit -q -m "feat: x"')).toEqual(one('feat: x'));
+    expect(commitMessagesFromCommand('env FOO=1 git commit -q -m "feat: x"')).toEqual(one('feat: x'));
+    expect(commitMessagesFromCommand('rtk proxy git commit -q -m "feat: x"')).toEqual(one('feat: x'));
+    expect(commitMessagesFromCommand('cd /repo && git commit -q -m "feat: x"')).toEqual(one('feat: x'));
+  });
+
+  test('codex 三种 cmd 形态:execCommandsFromScript 取出的命令照样还原', () => {
+    expect(
+      execCommandsFromScript('const r = await tools.exec_command({cmd:"git add . && git commit -q -m \\"feat: bare key\\""});')
+        .flatMap(commitMessagesFromCommand),
+    ).toEqual(one('feat: bare key'));
+    expect(
+      execCommandsFromScript(`tools.exec_command({cmd:'git commit -q -m "feat: single"'})`).flatMap(commitMessagesFromCommand),
+    ).toEqual(one('feat: single'));
+    expect(
+      execCommandsFromScript("tools.exec_command({workdir:load('w'),cmd:`git commit -q -F - <<'EOF'\nfeat: template\n\n正文\nEOF`})")
+        .flatMap(commitMessagesFromCommand),
+    ).toEqual(one('feat: template', '正文'));
+  });
+});
+
+describe('commit message 目击提取(INV-3296:与 sha 目击并列的独立通道)', () => {
+  const TS = '2026-12-18T10:00:00.000Z';
+
+  test('claude:Bash tool_use 的 command → 消息目击;-q 不影响,不需要配对输出', () => {
+    expect(commitMessageWitnessesFromRecord('claude', SESSION_ID, {
+      timestamp: TS,
+      message: { content: [{ type: 'tool_use', id: 'toolu_1', name: 'Bash', input: { command: 'git commit -q -m "feat: quiet" -m "正文"' } }] },
+    })).toEqual([{ sessionId: SESSION_ID, subject: 'feat: quiet', body: '正文', ts: Date.parse(TS) }]);
+  });
+
+  test('codex:exec 脚本与 function_call 都取;zcode 走同一段命令提取', () => {
+    expect(commitMessageWitnessesFromRecord('codex', 'codex:s1', {
+      type: 'response_item', timestamp: TS,
+      payload: { type: 'custom_tool_call', call_id: 'c1', name: 'exec', input: 'text(await tools.exec_command({cmd:"git commit -q -m \\"feat: bare\\""}))' },
+    })).toEqual([{ sessionId: 'codex:s1', subject: 'feat: bare', body: '', ts: Date.parse(TS) }]);
+    expect(commitMessageWitnessesFromRecord('codex', 'codex:s1', {
+      type: 'response_item', timestamp: TS,
+      payload: { type: 'function_call', call_id: 'c2', name: 'shell', arguments: JSON.stringify({ command: ['bash', '-lc', "git commit -q -F - <<'EOF'\nfeat: shell\nEOF"] }) },
+    })).toEqual([{ sessionId: 'codex:s1', subject: 'feat: shell', body: '', ts: Date.parse(TS) }]);
+  });
+
+  test('非提交命令、消息不确定、时间缺失的记录不产出', () => {
+    expect(commitMessageWitnessesFromRecord('claude', SESSION_ID, {
+      timestamp: TS,
+      message: { content: [{ type: 'tool_use', id: 'toolu_1', name: 'Bash', input: { command: 'git log --oneline' } }] },
+    })).toEqual([]);
+    expect(commitMessageWitnessesFromRecord('claude', SESSION_ID, {
+      timestamp: TS,
+      message: { content: [{ type: 'tool_use', id: 'toolu_1', name: 'Bash', input: { command: 'git commit --amend --no-edit' } }] },
+    })).toEqual([]);
+    expect(commitMessageWitnessesFromRecord('claude', SESSION_ID, {
+      message: { content: [{ type: 'tool_use', id: 'toolu_1', name: 'Bash', input: { command: 'git commit -q -m "no timestamp"' } }] },
+    })).toEqual([]);
   });
 });
 
@@ -211,6 +364,38 @@ describe('扫描集成:fixture 文件 → witness 落库', () => {
       rmSync(root, { recursive: true, force: true });
     }
   }, 25_000);
+
+  test('claude jsonl 里的 -q commit(输出没有 sha)产出消息目击行(INV-3296)', async () => {
+    const root = mkdtempSync(join(tmpdir(), 'pop-witness-msg-'));
+    try {
+      const dir = join(root, 'claude', 'projects', '-Users-test-demo');
+      mkdirSync(dir, { recursive: true });
+      writeFileSync(join(dir, `${UUID}.jsonl`), [
+        JSON.stringify({ type: 'user', uuid: 'u0', message: { content: '安静提交' } }),
+        JSON.stringify({
+          type: 'assistant', uuid: 'a1', timestamp: '2026-08-29T10:00:00.000Z',
+          message: { content: [{ type: 'tool_use', id: 'toolu_1', name: 'Bash', input: { command: 'git add -A && git commit -q -m "feat: quiet" -m "正文"' } }] },
+        }),
+        // -q:输出里没有 [branch sha],sha 目击拿不到
+        JSON.stringify({ type: 'user', uuid: 'u1', timestamp: '2026-08-29T10:00:02.000Z', message: { content: [{ type: 'tool_result', tool_use_id: 'toolu_1', content: '' }] } }),
+      ].join('\n') + '\n');
+      const store = openMemoryDb();
+      const path = (name: string) => join(root, name);
+      await collectSessionCatalog(store, {
+        claudeRoots: [path('claude/projects')], codexRoot: path('codex'), grokRoot: path('grok'), dshRoot: path('dsh'),
+        kimiRoot: path('kimi'), droidRoot: path('factory'), zcodeRoot: path('zcode'), antigravityRoot: path('antigravity'),
+        opencodeRoot: path('opencode'), ampRoot: path('amp'), workbuddyRoot: path('workbuddy'), doubaoRoot: path('doubao'),
+        minimaxCodeRoot: path('minimax-code'), devinRoot: path('devin'),
+        since: Date.now() - 86_400_000, until: Date.now() + 86_400_000,
+      });
+      expect(store.listCommitWitnesses()).toHaveLength(0);
+      expect(store.listCommitMessageWitnesses()).toEqual([
+        { sessionId: SESSION_ID, subject: 'feat: quiet', body: '正文', ts: Date.parse('2026-08-29T10:00:00.000Z') },
+      ]);
+    } finally {
+      rmSync(root, { recursive: true, force: true });
+    }
+  }, 25_000);
 });
 
 describe('归因窗口的活跃 session', () => {
@@ -344,7 +529,9 @@ describe('zcode witness(同 part 输入输出)', () => {
       db.close();
       const { commitWitnessesFromZcodeDb } = require('../src/commit-witness.ts');
       const witnesses = commitWitnessesFromZcodeDb(dbPath, 'sess_x', 'zcode:sess_x');
-      expect(witnesses).toEqual([{ sessionId: 'zcode:sess_x', sha: '9f8e7d6c5b', ts: 1788090000000 }]);
+      expect(witnesses.sha).toEqual([{ sessionId: 'zcode:sess_x', sha: '9f8e7d6c5b', ts: 1788090000000 }]);
+      // 同一趟顺带取出消息目击(INV-3296):-q 提交没有 sha 时靠它
+      expect(witnesses.message).toEqual([{ sessionId: 'zcode:sess_x', subject: 'feat: zcode', body: '', ts: 1788090000000 }]);
     } finally {
       rmSync(dir, { recursive: true, force: true });
     }

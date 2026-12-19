@@ -16,7 +16,14 @@ import { basename } from 'node:path';
 import { sessionKey, titleify } from './sessions.ts';
 import { textRow, toolRow } from './transcript.ts';
 import { normalizeTouchPath, opOfTool } from './file-touches.ts';
-import { isGitCommitCommand, shaFromOutput, type CommitWitness } from './commit-witness.ts';
+import {
+  isGitCommitCommand,
+  messageWitnessesOfCommand,
+  shaFromOutput,
+  type CommitMessageWitness,
+  type CommitWitness,
+  type CommitWitnesses,
+} from './commit-witness.ts';
 import type { SessionFileTouch, SessionMessageRow, SessionRecord, TranscriptTurn } from './types.ts';
 
 interface AmpContentBlock {
@@ -224,11 +231,12 @@ export function commitWitnessesFromAmpThread(
   path: string,
   _nativeId: string,
   sessionId: string,
-): CommitWitness[] {
+): CommitWitnesses {
+  const sha: CommitWitness[] = [];
+  const message: CommitMessageWitness[] = [];
   const doc = readAmpJson(path);
-  if (!doc || !Array.isArray(doc.messages)) return [];
+  if (!doc || !Array.isArray(doc.messages)) return { sha, message };
 
-  const witnesses: CommitWitness[] = [];
   const toolResults = new Map<string, string>();
 
   // First collect tool_results
@@ -256,18 +264,20 @@ export function commitWitnessesFromAmpThread(
 
         if (!cmd || !isGitCommitCommand(cmd)) continue;
 
+        // 消息目击不依赖输出:-q 提交没有 sha 时靠它(INV-3296)
+        message.push(...messageWitnessesOfCommand(sessionId, cmd, ts));
         const output = toolResults.get(block.id);
         if (output) {
-          const sha = shaFromOutput(output);
-          if (sha) {
-            witnesses.push({ sessionId, sha, ts });
+          const hit = shaFromOutput(output);
+          if (hit) {
+            sha.push({ sessionId, sha: hit, ts });
           }
         }
       }
     }
   }
 
-  return witnesses;
+  return { sha, message };
 }
 
 export function turnsFromAmpThread(path: string): TranscriptTurn[] {

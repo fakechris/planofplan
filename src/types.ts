@@ -383,8 +383,17 @@ export interface SessionCommit {
   /** repo url,与 session_repos.url 对齐。 */
   repo: string;
   sha: string;
-  /** declared = trailer 声明;witnessed = transcript 目击 git commit 输出 sha;candidate = 时间窗推断。 */
+  /**
+   * declared = trailer 声明;witnessed = transcript 目击 git commit 输出 sha,或命令里
+   * 写明的 commit message 与 git log 对上(INV-3296);candidate = 时间窗推断。
+   */
   kind: 'declared' | 'witnessed' | 'candidate';
+  /**
+   * 证据来路:trailer = commit message 里的声明;sha = 输出里目击到的 sha;
+   * message = 命令里的消息 + 时间窗 + 窗内唯一。message 比 sha 弱(不直接指认 sha),
+   * 比 candidate 强。candidate 没有来路。
+   */
+  evidence?: CommitEvidence;
   ts: number | null;
   summary: string;
   /** commit 触碰文件与 session_file_touches 有交集(candidate 里的强信号)。 */
@@ -395,6 +404,8 @@ export interface SessionCommit {
    */
   pushed?: boolean;
 }
+
+export type CommitEvidence = 'trailer' | 'sha' | 'message';
 
 /** projects 表行:一等项目实体,身份 = git remote URL(无 remote 退化为 root path)。 */
 export interface Project {

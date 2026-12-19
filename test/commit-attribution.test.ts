@@ -18,11 +18,16 @@ const SHA_A = 'a'.repeat(40);
 const SHA_B = 'b'.repeat(40);
 const SHA_C = 'c'.repeat(40);
 
-/** 按真实 `git log -z --format='%H%x00%cI%x00%s%x00%b%x00' --name-only` 输出拼 raw。 */
-function gitLogRaw(commits: Array<{ sha: string; iso: string; subject: string; body?: string; files?: string[] }>): string {
+/**
+ * 按真实 `git log -z --format='%H%x00%cI%x00%aI%x00%s%x00%b%x00' --name-only` 输出拼 raw;
+ * 不给 authorIso 时是 INV-3296 之前的四字段格式(存量测试夹具)。
+ */
+function gitLogRaw(commits: Array<{ sha: string; iso: string; authorIso?: string; subject: string; body?: string; files?: string[] }>): string {
   const fields: string[] = [];
   for (const commit of commits) {
-    fields.push(commit.sha, commit.iso, commit.subject, commit.body ?? '');
+    fields.push(commit.sha, commit.iso);
+    if (commit.authorIso != null) fields.push(commit.authorIso);
+    fields.push(commit.subject, commit.body ?? '');
     if (commit.files && commit.files.length > 0) {
       fields.push('', `\n${commit.files[0]}`, ...commit.files.slice(1));
     }
@@ -460,6 +465,177 @@ describe('INV-3297:归因行的保留不随调用方窗口收缩', () => {
     const n = await collectSessionCommits(store, { since: Date.parse('2026-08-20T00:00:00.000Z'), until: Date.parse('2026-08-21T00:00:00.000Z'), now: until, git });
     expect(n).toBe(120);
     expect(store.listSessionCommits('codex:s2').every((r) => r.kind === 'witnessed')).toBe(true);
+  });
+});
+
+describe('INV-3296:commit message 目击的消息通道', () => {
+  const T = Date.parse('2026-09-20T12:00:00.000Z'); // 命令时刻
+  const MIN = 60_000;
+  const iso = (at: number) => new Date(at).toISOString();
+  const SHA_F = 'f'.repeat(40);
+  const SHA_9 = '9'.repeat(40);
+  const SHA_8 = '8'.repeat(40);
+  const SUBJECT = 'feat: quiet commit';
+
+  const active = (id: string, provider = 'claude', updatedAt = T + 30 * MIN) => session({
+    id, nativeId: id, provider, startedAt: T - 30 * MIN, updatedAt,
+  });
+  const witness = (sessionId: string, subject: string, body = '', ts = T) => ({ sessionId, subject, body, ts });
+  const messageMap = (entries: Array<[string, Array<ReturnType<typeof witness>>]>) => new Map(entries);
+
+  test('parseGitLogFiles:五字段格式带作者时间;四字段(存量夹具)作者时间为 null', () => {
+    const five = parseGitLogFiles(gitLogRaw([
+      { sha: SHA_F, iso: iso(T + 20_000), authorIso: iso(T + 10_000), subject: SUBJECT, body: 'body', files: ['src/db.ts'] },
+    ]));
+    expect(five[0]).toMatchObject({ sha: SHA_F, subject: SUBJECT, body: 'body', committedAt: T + 20_000, authoredAt: T + 10_000 });
+    expect(five[0]?.files).toEqual(['src/db.ts']);
+    const four = parseGitLogFiles(gitLogRaw([{ sha: SHA_F, iso: iso(T), subject: SUBJECT, files: ['src/db.ts'] }]));
+    expect(four[0]).toMatchObject({ sha: SHA_F, subject: SUBJECT, committedAt: T, authoredAt: null });
+    expect(four[0]?.files).toEqual(['src/db.ts']);
+    // subject 恰好像日期:四字段格式不会被误判成带作者时间
+    expect(parseGitLogFiles(gitLogRaw([{ sha: SHA_F, iso: iso(T), subject: '2026-09-20' }]))[0])
+      .toMatchObject({ subject: '2026-09-20', authoredAt: null });
+  });
+
+  test('消息相同 + 时间窗内 + 窗内唯一 → witnessed,evidence=message(没有 sha 目击也能落)', () => {
+    const git = () => gitLogRaw([{ sha: SHA_F, iso: iso(T + 20_000), subject: SUBJECT, files: ['src/db.ts'] }]);
+    const rows = attributeRepoCommits({
+      repo, sessions: [active('claude:s1')], touchesBySession: touches,
+      messageWitnessesBySession: messageMap([['claude:s1', [witness('claude:s1', SUBJECT)]]]),
+      git,
+    });
+    expect(rows).toHaveLength(1);
+    expect(rows[0]).toMatchObject({ sessionId: 'claude:s1', sha: SHA_F, kind: 'witnessed', evidence: 'message', fileOverlap: true, summary: SUBJECT });
+    // 不给消息目击:同一条 commit 只是 candidate
+    const plain = attributeRepoCommits({ repo, sessions: [active('claude:s1')], touchesBySession: touches, git });
+    expect(plain[0]?.kind).toBe('candidate');
+    expect(plain[0]?.evidence).toBeUndefined();
+  });
+
+  test('窗内同消息多个 commit → 歧义,不落(退回 candidate);同消息的另一条在窗外则不算歧义', () => {
+    const two = (secondIso: string) => () => gitLogRaw([
+      { sha: SHA_F, iso: iso(T + 20_000), subject: SUBJECT, files: ['src/db.ts'] },
+      { sha: SHA_9, iso: secondIso, subject: SUBJECT, files: ['src/db.ts'] },
+    ]);
+    const map = messageMap([['claude:s1', [witness('claude:s1', SUBJECT)]]]);
+    const ambiguous = attributeRepoCommits({ repo, sessions: [active('claude:s1')], touchesBySession: touches, messageWitnessesBySession: map, git: two(iso(T + 40_000)) });
+    expect(ambiguous.map((r) => [r.sha, r.kind])).toEqual([[SHA_F, 'candidate'], [SHA_9, 'candidate']]);
+    // 会话一直活跃到 3 小时后,第二条同消息 commit 落在会话窗内、却在目击的 [−5min, +60min] 之外
+    const unique = attributeRepoCommits({
+      repo, sessions: [active('claude:s1', 'claude', T + 3 * 60 * MIN)], touchesBySession: touches,
+      messageWitnessesBySession: map, git: two(iso(T + 150 * MIN)),
+    });
+    expect(unique.map((r) => [r.sha, r.kind])).toEqual([[SHA_F, 'witnessed'], [SHA_9, 'candidate']]);
+    expect(unique[0]?.evidence).toBe('message');
+  });
+
+  test('不同会话相同消息 → 各自落 witnessed,互不压制', () => {
+    const git = () => gitLogRaw([{ sha: SHA_F, iso: iso(T + 20_000), subject: SUBJECT, files: ['src/db.ts'] }]);
+    const rows = attributeRepoCommits({
+      repo, sessions: [active('claude:s1'), active('codex:s2', 'codex')], touchesBySession: touches,
+      messageWitnessesBySession: messageMap([
+        ['claude:s1', [witness('claude:s1', SUBJECT)]],
+        ['codex:s2', [witness('codex:s2', SUBJECT, '', T + 30_000)]],
+      ]),
+      git,
+    });
+    expect(rows).toHaveLength(2);
+    expect(rows.find((r) => r.sessionId === 'claude:s1')).toMatchObject({ kind: 'witnessed', evidence: 'message' });
+    expect(rows.find((r) => r.sessionId === 'codex:s2')).toMatchObject({ kind: 'witnessed', evidence: 'message' });
+  });
+
+  test('目击带正文时比对正文前缀;subject 规范化后比对', () => {
+    const git = () => gitLogRaw([{
+      sha: SHA_F, iso: iso(T + 20_000), subject: 'feat:  spaced   subject',
+      body: 'line one\nline two\n\nSigned-off-by: someone\n', files: ['src/db.ts'],
+    }]);
+    const hit = (w: ReturnType<typeof witness>) => attributeRepoCommits({
+      repo, sessions: [active('claude:s1')], touchesBySession: touches,
+      messageWitnessesBySession: messageMap([['claude:s1', [w]]]), git,
+    })[0];
+    // subject 空白折叠后相等;正文是 commit 正文的前缀(hook 追加的 trailer 不影响)
+    expect(hit(witness('claude:s1', 'feat: spaced subject', 'line one\nline two'))).toMatchObject({ kind: 'witnessed', evidence: 'message' });
+    // 只知道 subject、不知道正文:不比正文
+    expect(hit(witness('claude:s1', 'feat: spaced subject'))).toMatchObject({ kind: 'witnessed' });
+    // 正文对不上 / subject 不同:不落
+    expect(hit(witness('claude:s1', 'feat: spaced subject', 'line one\nline THREE'))).toMatchObject({ kind: 'candidate' });
+    expect(hit(witness('claude:s1', 'feat: other subject', 'line one'))).toMatchObject({ kind: 'candidate' });
+  });
+
+  test('时间窗 [命令时刻 −5min, +60min]:作者时间或提交时间任一落在窗内即可', () => {
+    const run = (authorIso: string, commitIso: string) => attributeRepoCommits({
+      repo, sessions: [active('claude:s1', 'claude', T + 90 * MIN)], touchesBySession: touches,
+      messageWitnessesBySession: messageMap([['claude:s1', [witness('claude:s1', SUBJECT)]]]),
+      git: () => gitLogRaw([{ sha: SHA_F, iso: commitIso, authorIso, subject: SUBJECT, files: ['src/db.ts'] }]),
+    })[0]?.kind;
+    expect(run(iso(T + 20_000), iso(T + 20_000))).toBe('witnessed'); // 常规:提交紧跟命令
+    expect(run(iso(T + 59 * MIN), iso(T + 59 * MIN))).toBe('witnessed'); // 长 hook
+    expect(run(iso(T - 4 * MIN), iso(T + 30 * MIN))).toBe('witnessed'); // rebase / amend 保留的作者时间
+    expect(run(iso(T - 6 * MIN), iso(T - 6 * MIN))).toBe('candidate'); // 早于窗口
+    expect(run(iso(T + 61 * MIN), iso(T + 61 * MIN))).toBe('candidate'); // 晚于窗口
+  });
+
+  test('证据档位不变:trailer > sha 目击 > 消息目击;同一会话只取最高档,其它会话的多档并存', () => {
+    const git = () => gitLogRaw([{
+      sha: SHA_F, iso: iso(T + 20_000), subject: SUBJECT, body: 'x\n\nHarness-Session: claude:s1\n', files: ['src/db.ts'],
+    }]);
+    const options = {
+      repo, touchesBySession: touches, git,
+      witnessesBySession: new Map([['codex:s2', new Set([SHA_F.slice(0, 10)])]]),
+      messageWitnessesBySession: messageMap([
+        ['claude:s1', [witness('claude:s1', SUBJECT)]],
+        ['codex:s2', [witness('codex:s2', SUBJECT)]],
+        ['codex:s3', [witness('codex:s3', SUBJECT)]],
+      ]),
+    } as const;
+    // s1: trailer + 消息 → declared/trailer;s2: sha + 消息 → witnessed/sha;s3: 只有消息 → witnessed/message
+    const rows = attributeRepoCommits({ ...options, sessions: [active('claude:s1'), active('codex:s2', 'codex'), active('codex:s3', 'codex')] });
+    expect(rows).toHaveLength(3);
+    expect(rows.find((r) => r.sessionId === 'claude:s1')).toMatchObject({ kind: 'declared', evidence: 'trailer' });
+    expect(rows.find((r) => r.sessionId === 'codex:s2')).toMatchObject({ kind: 'witnessed', evidence: 'sha' });
+    expect(rows.find((r) => r.sessionId === 'codex:s3')).toMatchObject({ kind: 'witnessed', evidence: 'message' });
+    // 没有任何证据的旁观会话,不因这条已被认领的 commit 拿到 candidate
+    const withBystander = attributeRepoCommits({
+      ...options, sessions: [active('claude:s1'), active('codex:s2', 'codex'), active('codex:s3', 'codex'), active('codex:s4', 'codex')],
+    });
+    expect(withBystander).toHaveLength(3);
+    expect(withBystander.some((r) => r.sessionId === 'codex:s4')).toBe(false);
+  });
+
+  test('collectSessionCommits:消息目击落表为 witnessed + message,重跑幂等,随 session 级联删除', async () => {
+    const store = openMemoryDb();
+    store.upsertSessions([active('claude:s1')]);
+    store.replaceSessionRepos('claude:s1', [{
+      sessionId: 'claude:s1', role: 'work', url: repo.url, root: '/repo', name: 'repo', evidenceKind: 'observed',
+    }]);
+    store.upsertSessionCommitMessageWitnesses([
+      witness('claude:s1', SUBJECT), witness('claude:s1', 'chore: ambiguous'), witness('claude:s1', 'never committed'),
+    ]);
+    const git = () => gitLogRaw([
+      { sha: SHA_F, iso: iso(T + 20_000), subject: SUBJECT, files: ['src/db.ts'] },
+      { sha: SHA_9, iso: iso(T + 30_000), subject: 'chore: ambiguous', files: ['a.ts'] },
+      { sha: SHA_8, iso: iso(T + 50_000), subject: 'chore: ambiguous', files: ['b.ts'] },
+    ]);
+    const pass = { since: T - 60 * MIN, until: T + 60 * MIN, now: T + 60 * MIN, git };
+    await collectSessionCommits(store, pass);
+    const rows = store.listSessionCommits('claude:s1');
+    expect(rows).toHaveLength(3);
+    expect(rows.find((r) => r.sha === SHA_F)).toMatchObject({ kind: 'witnessed', evidence: 'message' });
+    // 同消息两条都在窗内:歧义,留在 candidate
+    expect(rows.filter((r) => r.kind === 'candidate').map((r) => r.sha).sort()).toEqual([SHA_8, SHA_9].sort());
+    expect(rows.every((r) => r.kind !== 'witnessed' || r.evidence === 'message')).toBe(true);
+    await collectSessionCommits(store, pass);
+    expect(store.listSessionCommits('claude:s1')).toHaveLength(3);
+    // 升级前落的行没有 evidence 列值:读出时按 kind 推(declared→trailer,witnessed→sha)
+    store.db.exec(`INSERT INTO session_commits (session_id, repo, sha, kind, ts, summary) VALUES
+      ('claude:old', '${repo.url}', '${SHA_9}', 'declared', ${T}, 'old declared'),
+      ('claude:old', '${repo.url}', '${SHA_8}', 'witnessed', ${T}, 'old witnessed')`);
+    expect(store.listSessionCommits('claude:old').map((r) => [r.kind, r.evidence] as const).sort()).toEqual([
+      ['declared', 'trailer'], ['witnessed', 'sha'],
+    ]);
+    store.deleteSession('claude:s1');
+    expect(store.listCommitMessageWitnesses()).toHaveLength(0);
+    expect(store.listSessionCommits('claude:s1')).toHaveLength(0);
   });
 });
 
