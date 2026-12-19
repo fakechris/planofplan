@@ -1255,11 +1255,16 @@ export async function collectSessionCatalog(store: Store, options: SessionCollec
     for (const row of pendingRows) store.replaceSessionRepos(row.id, row.repos ?? []);
     pendingRows = [];
   };
+  // flush 只在事务外执行(INV-3309):zcode 的分块事务里也会 pushRow。目录行攒满
+  // 256 条的点落进事务内时,此前直接撞上 replaceSessionRepos 原生 BEGIN 的嵌套报错,
+  // 整块消息索引回滚、pendingRows 没清、后面的批次连撞到底。事务内先攒着不 flush
+  //(否则这一批回滚时已清空的目录行就丢了),由分块事务的调用方在事务外 flush
+  //(zcode 每块之后),或等下一个事务外的 pushRow / 收尾。
   const pushRow = (row: SessionRecord): void => {
     applySupplementalTitles(row);
     seenIds.add(row.id);
     pendingRows.push(row);
-    if (pendingRows.length >= CATALOG_FLUSH_ROWS) flushRows();
+    if (pendingRows.length >= CATALOG_FLUSH_ROWS && !store.inTransaction) flushRows();
   };
 
   scanTrace(`catalog-scan files=${discovered.length}`);
@@ -1469,6 +1474,8 @@ export async function collectSessionCatalog(store: Store, options: SessionCollec
           } catch (error) {
             logIndexFailure(readPath, error);
           }
+          // 块内 pushRow 攒下的目录行在事务外落库(见 pushRow 的说明,INV-3309)
+          flushRows();
           // 原生 JSON 解析的海量临时对象在紧循环里不会触发 JSC 主动回收,
           // 实测把 RSS 推到 1.2GB;每块收尾强制回收,压住高水位(INV-1329)
           Bun.gc(true);
