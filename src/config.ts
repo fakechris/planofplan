@@ -7,6 +7,9 @@ import { DEFAULT_ALERT_SETTINGS, type AlertSettings } from './quota-alerts.ts';
 export interface AppConfig {
   port: number;
   plans: PlanConfig[];
+  /** 已补过默认 plan 的 adapter(type 层记录,INV-3293)。与 plans(instance)分开存:
+   *  删光某 adapter 的 plan,不会让它在下次启动被当成新 adapter 再补回。 */
+  backfilledAdapters?: string[];
   resume?: ResumeConfig;
   /** planofplan 自用的 LLM(handoff 摘要等);provider 必须是已配置 key 的。 */
   llm?: LlmConfig;
@@ -189,12 +192,15 @@ export function loadConfig(): AppConfig {
       user = {};
     }
   }
-  const plans: PlanConfig[] = backfillNewDefaults(normalizePlanSet(
-    Array.isArray(user.plans) && user.plans.length > 0 ? user.plans : DEFAULT_PLANS,
-  ));
+  // 没有 plans 键才回落默认 plan;显式的空数组是用户删光了 plan,保持为空
+  const seeded = backfillNewDefaults(
+    normalizePlanSet(Array.isArray(user.plans) ? user.plans : DEFAULT_PLANS),
+    Array.isArray(user.backfilledAdapters) ? user.backfilledAdapters : undefined,
+  );
   return {
     port: envPort() ?? user.port ?? 9288,
-    plans,
+    plans: seeded.plans,
+    backfilledAdapters: seeded.backfilledAdapters,
     resume: { ...DEFAULT_RESUME, ...(user.resume ?? {}) },
     llm: user.llm && typeof user.llm === 'object' ? user.llm : undefined,
     alerts: normalizeAlertSettings(user.alerts),
@@ -259,8 +265,11 @@ export function saveLlmConfig(partial: LlmConfig): void {
 /**
  * 持久化 plans 配置(整体替换 config.json 的 plans 段;用户显式配置后
  * 不再回退 DEFAULT_PLANS)。设置页写这里,daemon 重启后仍生效。
+ *
+ * plans 为空也落盘 `[]`:删光是用户的决定,删掉键会让下次启动回落到全部默认 plan。
+ * backfilledAdapters 是 type 层记录,传入才覆盖;漏传时保留磁盘上的旧记录。
  */
-export function savePlansConfig(plans: PlanConfig[]): void {
+export function savePlansConfig(plans: PlanConfig[], backfilledAdapters?: string[]): void {
   const file = configPath();
   let doc: Record<string, unknown> = {};
   if (existsSync(file)) {
@@ -270,23 +279,34 @@ export function savePlansConfig(plans: PlanConfig[]): void {
       doc = {};
     }
   }
-  if (plans.length === 0) delete doc.plans;
-  else doc.plans = plans;
+  doc.plans = plans;
+  if (backfilledAdapters) doc.backfilledAdapters = backfilledAdapters;
   mkdirSync(ensureHome(), { recursive: true });
   writeFileSync(file, JSON.stringify(doc, null, 2) + '\n', { mode: 0o600 });
   chmodSync(file, 0o600);
 }
 
 /**
- * 已有 config.json 的用户升级时,自动补入 DEFAULT_PLANS 里新增的 adapter。
- * 条件:用户 plans 里没有任何 plan 使用该 adapter——说明是新增的,不是用户
- * 主动删掉的(删掉的 adapter 不会再被补回,因为 config.json 保存时已落盘;
- * 要重新使用需去设置页手动添加)。
+ * 升级带来新 adapter 时,给已有 config.json 的用户补一次该 adapter 的默认 plan。
+ *
+ * adapter 是 type(能力,注册表里一直都在),plan 是 instance(设置页 / 菜单栏展示的
+ * 那一条,可增删)。「这个 type 给这位用户补过没有」是 type 层的事实,取调用方传入的
+ * 记录,不从 plans 推断:以前按「有没有 plan 在用这个 adapter」判断,用户删光某 adapter
+ * 的 plan 后,下次启动就被当成新 adapter 再补回来(INV-3293)。没有记录的老配置
+ * 按现有 plan 的 adapter 推断一次,升级自动补入的行为不变。
+ *
+ * 返回补全后的 plans 与更新后的记录(新补的 adapter 并入),由调用方随 plans 落盘。
  */
-function backfillNewDefaults(plans: PlanConfig[]): PlanConfig[] {
-  const userAdapters = new Set(plans.map((p) => p.adapter));
-  const missing = DEFAULT_PLANS.filter((def) => !userAdapters.has(def.adapter));
-  return missing.length > 0 ? [...plans, ...missing] : plans;
+function backfillNewDefaults(
+  plans: PlanConfig[],
+  recorded: string[] = [],
+): { plans: PlanConfig[]; backfilledAdapters: string[] } {
+  const backfilled = new Set([...recorded, ...plans.map((plan) => plan.adapter)]);
+  const missing = DEFAULT_PLANS.filter((def) => !backfilled.has(def.adapter));
+  return {
+    plans: missing.length > 0 ? [...plans, ...missing] : plans,
+    backfilledAdapters: [...backfilled, ...missing.map((def) => def.adapter)],
+  };
 }
 
 /** 将历史上的 GLM legacy/current 双 plan 收敛为一个 provider。 */

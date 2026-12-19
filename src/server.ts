@@ -1662,7 +1662,7 @@ export function createServer(store: Store, scheduler: Scheduler, cfg: AppConfig,
     cfg.plans = existing
       ? cfg.plans.map((plan) => (plan.slug === body.slug ? next : plan))
       : [...cfg.plans, next];
-    savePlansConfig(cfg.plans);
+    savePlansConfig(cfg.plans, cfg.backfilledAdapters);
     store.syncPlan(next);
     // enabled 是运行时字段(启动同步以库为准,syncPlan 不写):显式保存必须落库,
     // 否则调度器照旧轮询——设置页「停用」曾只改了 config.json(INV-3292)
@@ -1677,7 +1677,7 @@ export function createServer(store: Store, scheduler: Scheduler, cfg: AppConfig,
       return c.json({ ok: false, error: 'unknown plan' }, 404);
     }
     cfg.plans = cfg.plans.filter((plan) => plan.slug !== slug);
-    savePlansConfig(cfg.plans);
+    savePlansConfig(cfg.plans, cfg.backfilledAdapters);
     store.deletePlan(slug);
     scheduler.syncPlanEnabled(slug);
     return c.json({ ok: true, plans: cfg.plans });
@@ -1697,7 +1697,7 @@ export function createServer(store: Store, scheduler: Scheduler, cfg: AppConfig,
       deleteCredential(slug);
       plan.credRef = null;
     }
-    savePlansConfig(cfg.plans);
+    savePlansConfig(cfg.plans, cfg.backfilledAdapters);
     store.syncPlan(plan);
     return c.json({ ok: true, credRef: plan.credRef });
   });

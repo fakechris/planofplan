@@ -347,7 +347,7 @@ PLANOFPLAN_BIND=100.x.y.z PLANOFPLAN_TOKEN=<至少 16 字符> bun src/cli.ts ser
 
 运行时状态全部在 `~/.planofplan/`（可用 `PLANOFPPLAN_HOME` 改）：
 
-- `config.json` — 每 plan 配置（slug/name/adapter/enabled/poll_interval_sec/extra）
+- `config.json` — 每 plan 配置（slug/name/adapter/enabled/poll_interval_sec/extra）；`backfilledAdapters` 记录已补过默认 plan 的 adapter，升级新增 adapter 时每个只自动补一次，设置页删除的 plan 不会在重启后回来
 - `credentials.json` — 手动 API Key（0600）
 - `planofplan.db` — 用量快照与历史（SQLite）
 
