@@ -289,6 +289,8 @@ function buildPlanOverview(store: Store, plan: PlanConfig, now: number, includeF
 export class Scheduler {
   private timers = new Map<string, ReturnType<typeof setInterval>>();
   private resetTimers = new Map<string, ReturnType<typeof setTimeout>>();
+  /** 首轮抓取的一次性定时器(启动错峰 / 运行时启用);停用时要能撤掉。 */
+  private initialTimers = new Map<string, ReturnType<typeof setTimeout>>();
 
   constructor(
     private store: Store,
@@ -300,23 +302,45 @@ export class Scheduler {
     // 启动轮询错峰:全部 plan 立即齐射会在 daemon 重启/升级时对各家
     // API 形成瞬时并发打点(限流敏感的端点直接 429),按 500ms/plan 拉开
     plans.forEach((plan, index) => {
-      if (!plan.enabled) return;
-      const adapter = getAdapter(plan.adapter);
-      if (!adapter) return;
-      const intervalSec = plan.pollIntervalSec > 0 ? plan.pollIntervalSec : 60;
-      setTimeout(() => {
-        void this.safeRefresh(plan.slug);
-      }, index * 500);
-      const t = setInterval(() => {
-        void this.maybePoll(plan.slug);
-      }, intervalSec * 1000);
-      this.timers.set(plan.slug, t);
-
-      // 若库中已有未来重置时间，预约重置时刻抓取
-      const windows = this.store.latestByPlan(plan.slug, true);
-      this.scheduleNextResetPoll(plan.slug, windows);
+      if (plan.enabled) this.startPlan(plan, index * 500);
     });
     this.startHousekeeping();
+  }
+
+  /**
+   * plan 的启停在运行时变化后同步定时器(INV-3292):以库为准,停用或已删除的
+   * plan 立即撤掉全部定时器,启用的按启动同款拉起(首轮立即抓取)。调用方先落库。
+   */
+  syncPlanEnabled(slug: string): void {
+    this.stopPlan(slug);
+    const plan = this.store.getPlan(slug);
+    if (plan?.enabled) this.startPlan(plan, 0);
+  }
+
+  /** 拉起一个 plan 的轮询:错峰首轮抓取 + 周期轮询 + 重置时刻预约。 */
+  private startPlan(plan: PlanConfig, initialDelayMs: number): void {
+    if (!getAdapter(plan.adapter)) return;
+    const intervalSec = plan.pollIntervalSec > 0 ? plan.pollIntervalSec : 60;
+    this.initialTimers.set(plan.slug, setTimeout(() => {
+      this.initialTimers.delete(plan.slug);
+      void this.safeRefresh(plan.slug);
+    }, initialDelayMs));
+    this.timers.set(plan.slug, setInterval(() => {
+      void this.maybePoll(plan.slug);
+    }, intervalSec * 1000));
+
+    // 若库中已有未来重置时间，预约重置时刻抓取
+    const windows = this.store.latestByPlan(plan.slug, true);
+    this.scheduleNextResetPoll(plan.slug, windows);
+  }
+
+  private stopPlan(slug: string): void {
+    clearInterval(this.timers.get(slug));
+    this.timers.delete(slug);
+    clearTimeout(this.resetTimers.get(slug));
+    this.resetTimers.delete(slug);
+    clearTimeout(this.initialTimers.get(slug));
+    this.initialTimers.delete(slug);
   }
 
   /** 每日家务:过期配额快照清理 + FTS 死段合并。启动即跑一次(错峰 3s),
@@ -351,6 +375,8 @@ export class Scheduler {
     this.timers.clear();
     for (const t of this.resetTimers.values()) clearTimeout(t);
     this.resetTimers.clear();
+    for (const t of this.initialTimers.values()) clearTimeout(t);
+    this.initialTimers.clear();
   }
 
   private scheduleNextResetPoll(slug: string, windows: QuotaWindow[]): void {
@@ -379,6 +405,8 @@ export class Scheduler {
   private async maybePoll(slug: string): Promise<void> {
     const state = this.store.getState(slug);
     if (state?.paused_until != null && state.paused_until > Date.now()) return; // 退避中
+    // 停用瞬间在途的刷新完成后仍会重新预约重置抓取:已停用或已删除的 plan 不再自动抓取
+    if (!this.store.getPlan(slug)?.enabled) return;
     await this.safeRefresh(slug);
   }
 
