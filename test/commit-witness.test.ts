@@ -1,8 +1,9 @@
 import { describe, expect, test } from 'bun:test';
-import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
+import { mkdirSync, mkdtempSync, rmSync, statSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { openMemoryDb } from '../src/db.ts';
+import { wholeMtimeMs } from '../src/mtime.ts';
 import { collectSessionCatalog, sessionKey } from '../src/sessions.ts';
 import { collectSessionCommits } from '../src/commit-attribution.ts';
 import {
@@ -376,6 +377,61 @@ describe('witness 直查(log 截断外的 sha)', () => {
     expect(outside?.kind).toBe('witnessed');
     expect(outside?.summary).toBe('feat: outside log cap');
   });
+});
+
+describe('解析器版本升级后存量会话补齐目击(INV-3297 修复的落地前提)', () => {
+  test('已发布的 v14 水位算过期:codex exec 形态的 commit 重新解析后产出目击', async () => {
+    const root = mkdtempSync(join(tmpdir(), 'pop-witness-bump-'));
+    try {
+      const codexId = 'dddddddd-eeee-4fff-8888-999999999999';
+      mkdirSync(join(root, 'codex'), { recursive: true });
+      const file = join(root, 'codex', `rollout-2026-11-17T09-00-00-${codexId}.jsonl`);
+      writeFileSync(file, [
+        JSON.stringify({ type: 'session_meta', payload: { id: codexId, cwd: '/repo', timestamp: '2026-11-17T09:00:00.000Z' } }),
+        JSON.stringify({
+          timestamp: '2026-11-17T09:00:01.000Z', type: 'response_item',
+          payload: {
+            type: 'custom_tool_call', call_id: 'c1', name: 'exec',
+            input: 'text(await tools.exec_command({cmd:"git add . && git commit -m \\"feat: bare key\\""}))',
+          },
+        }),
+        JSON.stringify({
+          timestamp: '2026-11-17T09:00:02.000Z', type: 'response_item',
+          payload: { type: 'custom_tool_call_output', call_id: 'c1', output: [{ type: 'input_text', text: '[main 0a1b2c3d4e] feat: bare key' }] },
+        }),
+      ].join('\n') + '\n');
+      const store = openMemoryDb();
+      // 旧版本(v14)解析过这个文件的水位:mtime / size 都对得上,只是 parserVersion 落后。
+      // 版本号已追平 v14 → 必须把这个水位当作过期,存量会话的目击才会补齐。
+      const stat = statSync(file);
+      store.upsertSessionIndexState({
+        path: file, mtimeMs: wholeMtimeMs(stat), size: stat.size, parsedBytes: stat.size, lines: 3, parserVersion: 14,
+      });
+      await collectSessionCatalog(store, {
+        claudeRoots: [join(root, 'claude')],
+        codexRoot: join(root, 'codex'),
+        grokRoot: join(root, 'grok'),
+        dshRoot: join(root, 'dsh'),
+        kimiRoot: join(root, 'kimi'),
+        droidRoot: join(root, 'factory'),
+        zcodeRoot: join(root, 'zcode'),
+        antigravityRoot: join(root, 'antigravity'),
+        opencodeRoot: join(root, 'opencode'),
+        ampRoot: join(root, 'amp'),
+        workbuddyRoot: join(root, 'workbuddy'),
+        doubaoRoot: join(root, 'doubao'),
+        minimaxCodeRoot: join(root, 'minimax-code'),
+        devinRoot: join(root, 'missing-devin'),
+        since: Date.now() - 86_400_000,
+        until: Date.now() + 86_400_000,
+      });
+      expect(store.listCommitWitnesses()).toEqual([
+        expect.objectContaining({ sessionId: sessionKey('codex', codexId), sha: '0a1b2c3d4e' }),
+      ]);
+    } finally {
+      rmSync(root, { recursive: true, force: true });
+    }
+  }, 25_000);
 });
 
 describe('antigravity witness(CommandLine 配对 GENERIC 输出)', () => {

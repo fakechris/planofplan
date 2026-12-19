@@ -320,7 +320,10 @@ export const TOOL_INPUT_MAX = 2_000;
 // v12: OpenCode 2 的 session_message 按 seq 展开助手正文与工具调用(INV-921)
 // v13: workbuddy provider 入目录(INV-1789):message 正文(function_call 工具行),
 //      user 信封(<system-reminder …>)不进消息索引
-export const MESSAGE_PARSER_VERSION = 14;
+// v15: commit 目击提取修复(INV-3297):codex exec 的 cmd 键可不带引号 / 反引号模板串、
+//      换行分隔的命令、heredoc 正文不算命令。目击是消息解析的副产品,水位不升
+//      存量会话就不会重新解析,修复对新解析的字节才生效——全量重扫一次补齐
+export const MESSAGE_PARSER_VERSION = 15;
 
 function clipField(text: string, max = MESSAGE_TEXT_MAX): string {
   return text.length > max ? `${text.slice(0, max)}…` : text;
