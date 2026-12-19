@@ -90,6 +90,8 @@ export interface OverviewPlan {
   name: string;
   adapter: string;
   enabled: boolean;
+  /** 隐藏(仅展示态):首页卡片与菜单栏下拉都不显示,轮询照常(INV-3307)。 */
+  hidden: boolean;
   status: PlanStatus;
   authStatus: string;
   windows: QuotaWindow[];
@@ -268,6 +270,7 @@ function buildPlanOverview(store: Store, plan: PlanConfig, now: number, includeF
     name: plan.name,
     adapter: plan.adapter,
     enabled: plan.enabled,
+    hidden: plan.hidden === true,
     status,
     authStatus,
     windows: annotated,
