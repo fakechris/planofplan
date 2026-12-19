@@ -224,6 +224,77 @@ describe('四层归因、因果窗、接力拆解与只读分离', () => {
     expect(d.tier).toBe('declared');
     expect(d.primaryProvider).toBe('dependabot');
     expect(d.matchedDistLines).toBe(0);
+    // 没有 @@ 行号的 commit(存量夹具 / 旧缓存):不输出区间
+    expect(a.sessions.every((s) => s.hitRanges === undefined)).toBe(true);
+  });
+});
+
+describe('INV-3296:hunk 行号区间', () => {
+  const tCommit = Date.parse('2026-11-20T12:00:00Z');
+  const LINES = [
+    'export function claudeWrittenPipelineStepOne(input: string): string {',
+    '  const normalizedClaudePayload = sanitizePayloadStrictly(input);',
+    '  const claudeStageTwoResult = transformStageTwo(normalizedClaudePayload);',
+    '  const claudeStageThreeResult = verifyInvariantStageThree(claudeStageTwoResult);',
+    '  const claudeFinalOutput = serializeFinalStageOutput(claudeStageThreeResult);',
+    '  return claudeFinalOutput;',
+  ];
+
+  function run(lines: string[], lineNos: number[], written: string[]) {
+    const commits: RawCommitDiff[] = [{
+      sha: SHA_A, authorTs: tCommit, commitTs: tCommit, authorName: 'Chris',
+      subject: 'feat: ranges (#9)', body: '', trailers: [], prNumber: 9,
+      files: ['src/pipeline.ts'],
+      addedByFile: new Map([['src/pipeline.ts', lines]]),
+      addedLineNosByFile: new Map([['src/pipeline.ts', lineNos]]),
+      totalDistLines: lines.length,
+    }];
+    const ctx = createScanContext('demo', buildFileSuffixMatcher(['src/pipeline.ts']));
+    ctx.writesByFile.set('src/pipeline.ts', [{
+      provider: 'claude', sessionId: 'claude:s1', isSubagent: false, model: 'claude-opus-5-5',
+      ts: tCommit - 600_000, lines: new Set(written), tool: 'Write',
+    }]);
+    return attributeCommits(REPO_URL, commits, ctx, tCommit + 1_000_000)[0]!.sessions.find((s) => s.sessionId === 'claude:s1')!;
+  }
+
+  test('命中行的新文件行号按文件合并成 [start, end] 区间,写进 sessions[].hitRanges', () => {
+    // 会话写了第 1、2、5、6 条,落在 commit 的第 11、12、40、41 行;第 3 条(第 13 行)不是它写的
+    const hit = run(LINES, [11, 12, 13, 100, 40, 41], [LINES[0]!, LINES[1]!, LINES[4]!, LINES[5]!]);
+    expect(hit.lines).toBe(4);
+    expect(hit.hitRanges).toEqual([{ file: 'src/pipeline.ts', ranges: [[11, 12], [40, 41]], truncated: false }]);
+  });
+
+  test('区间数超过上限时截断并标记 truncated', () => {
+    const scattered = Array.from({ length: 20 }, (_, i) => `export const scatteredDistinctiveLineNumber${i} = ${i};`);
+    const hit = run(scattered, scattered.map((_line, i) => 1 + i * 2), scattered);
+    expect(hit.hitRanges).toHaveLength(1);
+    const ranges = hit.hitRanges![0]!;
+    expect(ranges.truncated).toBe(true);
+    expect(ranges.ranges).toHaveLength(12);
+    expect(ranges.ranges[0]).toEqual([1, 1]);
+    expect(ranges.ranges[11]).toEqual([23, 23]);
+  });
+
+  test('evidence_json 往返保留区间;analyzer_version 升级后旧版本的缓存行不再算命中', () => {
+    const store = openMemoryDb();
+    const record = {
+      repoUrl: REPO_URL, sha: SHA_A, prNumber: 9, committedAt: tCommit, authorName: 'Chris',
+      subject: 'feat: ranges (#9)', tier: 'hunk-matched' as const, primaryProvider: 'claude', primaryModel: 'claude-opus-5-5',
+      totalDistLines: 6, matchedDistLines: 4, relayKind: '' as const, filesCount: 1, files: ['src/pipeline.ts'],
+      authors: [], declared: [], witnessedAuthor: [], mergedBy: [], reviewers: [],
+      sessions: [{
+        provider: 'claude', sessionId: 'claude:s1', model: 'claude-opus-5-5', lines: 4, strongLines: 4,
+        files: ['src/pipeline.ts'], title: '',
+        hitRanges: [{ file: 'src/pipeline.ts', ranges: [[11, 12], [40, 41]] as Array<[number, number]>, truncated: false }],
+      }],
+      analyzedAt: 1,
+    };
+    store.upsertCommitProvenance([{ ...record, analyzerVersion: 1 }]);
+    const back = store.listCommitProvenance(REPO_URL)[0]!;
+    expect(back.sessions[0]?.hitRanges).toEqual([{ file: 'src/pipeline.ts', ranges: [[11, 12], [40, 41]], truncated: false }]);
+    // v1 的行没有行号区间:不算命中,会被重算
+    expect(REPO_HISTORY_ANALYZER_VERSION).toBe(2);
+    expect(store.getCachedProvenanceShas(REPO_URL, REPO_HISTORY_ANALYZER_VERSION).size).toBe(0);
   });
 });
 
@@ -377,6 +448,50 @@ describe('L0 文件扫描、增量缓存、HTTP API 与只读 MCP repo_history',
     expect(parsed[0]!.prNumber).toBe(1);
     expect(parsed[1]!.prNumber).toBe(2);
     expect(parsed[1]!.addedByFile.get('src/b.ts')).toEqual(['export const secondFeatureImplementationLine = 2;']);
+  });
+
+  test('parseGitLogWithDiffs:解析 @@ 头,新增行带新文件行号(INV-3296)', () => {
+    const head = (sha: string, day: string, subject: string) => (
+      `<<<POP_COMMIT>>>${sha}\x1f2026-11-${day}T10:00:00Z\x1f2026-11-${day}T10:00:00Z\x1fChris\x1f${subject}\x1f<<<POP_BODYEND>>>`
+    );
+    const sample = [
+      head(SHA_A, '20', 'feat: ranges (#7)'),
+      'diff --git a/src/a.ts b/src/a.ts',
+      '--- a/src/a.ts',
+      '+++ b/src/a.ts',
+      '@@ -10,7 +10,9 @@ export function foo() {',
+      '   context line that stays unchanged',
+      '-removed old distinctive implementation line number eleven',
+      '+export function addedFirstDistinctiveLineAlpha(): number {',
+      '+  const addedSecondDistinctiveLineBeta = computeAlphaValue();',
+      '   trailing context line',
+      // 单行 hunk:新侧行数省略(+41 而不是 +41,1)
+      '@@ -40,0 +41 @@',
+      '+export const addedThirdDistinctiveLineGamma = 42;',
+      'diff --git a/src/new.ts b/src/new.ts',
+      '--- /dev/null',
+      '+++ b/src/new.ts',
+      '@@ -0,0 +1,2 @@',
+      '+export function brandNewFileLineOneDistinctive(): void {}',
+      '+export function brandNewFileLineTwoDistinctive(): void {}',
+      '\\ No newline at end of file',
+      head(SHA_B, '21', 'chore: no hunks (#8)'),
+      '+++ b/src/b.ts',
+      '+export const secondFeatureImplementationLine = 2;',
+    ].join('\n');
+    const [a, b] = parseGitLogWithDiffs(sample);
+    expect(a!.addedByFile.get('src/a.ts')).toEqual([
+      'export function addedFirstDistinctiveLineAlpha(): number {',
+      'const addedSecondDistinctiveLineBeta = computeAlphaValue();',
+      'export const addedThirdDistinctiveLineGamma = 42;',
+    ]);
+    // 上下文行占新文件行号,删除行不占
+    expect(a!.addedLineNosByFile?.get('src/a.ts')).toEqual([11, 12, 41]);
+    expect(a!.addedByFile.get('src/new.ts')).toHaveLength(2);
+    expect(a!.addedLineNosByFile?.get('src/new.ts')).toEqual([1, 2]);
+    // 没有 @@ 头的 diff:只有行文本,没有行号
+    expect(b!.addedByFile.get('src/b.ts')).toHaveLength(1);
+    expect(b!.addedLineNosByFile?.size ?? 0).toBe(0);
   });
 
   test('scanSessionFileIntoContext: 覆盖 Codex custom_tool_call:exec 内嵌 patch 与 Factory Edit', () => {

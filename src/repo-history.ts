@@ -28,7 +28,14 @@ import type {
 import { canonicalRepoUrl, groupCanonicalProjects, nameOfUrl, repoRefOf } from './repos.ts';
 import { wholeMtimeMs } from './mtime.ts';
 
-export const REPO_HISTORY_ANALYZER_VERSION = 1;
+/**
+ * 分析器版本:决定缓存的 commit_provenance 行还能不能用(版本不同的重算)。
+ * v2:新增行带新文件行号,sessions[].hitRanges 输出命中区间(INV-3296)。
+ */
+export const REPO_HISTORY_ANALYZER_VERSION = 2;
+
+/** 每个文件输出的命中行号区间上限(相邻行已合并;再多的只保留最靠前的)。 */
+export const HIT_RANGES_PER_FILE_MAX = 12;
 
 const DAY_MS = 86_400_000;
 const GIT_MAX_BUFFER = 64 * 1024 * 1024;
@@ -240,11 +247,29 @@ export interface RawCommitDiff {
   prNumber: number | null;
   files: string[];
   addedByFile: Map<string, string[]>;
+  /** 与 addedByFile 同下标对齐的新文件行号;diff 没有 @@ 头时缺项。 */
+  addedLineNosByFile?: Map<string, number[]>;
   totalDistLines: number;
 }
 
 const COMMIT_DELIM = '<<<POP_COMMIT>>>';
 const BODY_DELIM = '<<<POP_BODYEND>>>';
+/** diff hunk 头:`@@ -a,b +c,d @@`,新侧行数可省略(单行 hunk 的 `+c`)。 */
+const HUNK_HEADER_RE = /^@@ -\d+(?:,\d+)? \+(\d+)(?:,\d+)? @@/;
+
+/**
+ * 行号合并成 [start, end] 区间:相邻(行号连续)的合成一个,按行号升序。
+ * 区间数超过 max 时截断并标记。
+ */
+export function mergeLineRanges(lineNos: number[], max = HIT_RANGES_PER_FILE_MAX): { ranges: Array<[number, number]>; truncated: boolean } {
+  const ranges: Array<[number, number]> = [];
+  for (const no of [...lineNos].sort((a, b) => a - b)) {
+    const last = ranges[ranges.length - 1];
+    if (last && no <= last[1] + 1) last[1] = Math.max(last[1], no);
+    else ranges.push([no, no]);
+  }
+  return ranges.length > max ? { ranges: ranges.slice(0, max), truncated: true } : { ranges, truncated: false };
+}
 
 export function parseGitLogWithDiffs(raw: string): RawCommitDiff[] {
   if (!raw) return [];
@@ -268,17 +293,27 @@ export function parseGitLogWithDiffs(raw: string): RawCommitDiff[] {
     const body = fields.slice(5).join('\x1f');
 
     const addedByFile = new Map<string, string[]>();
+    // 与 addedByFile 同下标对齐:每条新增特征行在新文件里的行号(evidence 回答「命中在哪几行」)
+    const addedLineNosByFile = new Map<string, number[]>();
     const touchedFiles = new Set<string>();
     let curFile: string | null = null;
+    let newLineNo: number | null = null;
     let totalDistLines = 0;
     for (const line of diffPart.split('\n')) {
       if (line.startsWith('+++ b/')) {
         curFile = line.slice(6).trim();
         touchedFiles.add(curFile);
+        newLineNo = null;
       } else if (line.startsWith('--- a/')) {
         const prev = line.slice(6).trim();
         if (prev && prev !== '/dev/null') touchedFiles.add(prev);
+      } else if (line.startsWith('@@')) {
+        const hunk = HUNK_HEADER_RE.exec(line);
+        newLineNo = hunk ? Number(hunk[1]) : null;
       } else if (line.startsWith('+') && !line.startsWith('+++') && curFile) {
+        // 新增行占新文件行号;删除行不占;上下文行(` ` 开头)占
+        const lineNo = newLineNo;
+        if (newLineNo != null) newLineNo += 1;
         const nl = normLine(line.slice(1));
         if (isDistinctiveLine(nl)) {
           let list = addedByFile.get(curFile);
@@ -287,8 +322,18 @@ export function parseGitLogWithDiffs(raw: string): RawCommitDiff[] {
             addedByFile.set(curFile, list);
           }
           list.push(nl);
+          if (lineNo != null) {
+            let nos = addedLineNosByFile.get(curFile);
+            if (!nos) {
+              nos = [];
+              addedLineNosByFile.set(curFile, nos);
+            }
+            nos.push(lineNo);
+          }
           totalDistLines += 1;
         }
+      } else if (newLineNo != null && line.startsWith(' ')) {
+        newLineNo += 1;
       }
     }
 
@@ -303,6 +348,7 @@ export function parseGitLogWithDiffs(raw: string): RawCommitDiff[] {
       prNumber: extractPrNumber(subject),
       files: [...touchedFiles].sort(),
       addedByFile,
+      addedLineNosByFile,
       totalDistLines,
     });
   }
@@ -1244,14 +1290,20 @@ export function attributeCommits(
     }
 
     // Layer 3: Pure-delta Hunk Line Matching
-    const sessionLineHits = new Map<string, { provider: string; sessionId: string; model: string; lines: number; strongLines: number; files: Set<string> }>();
+    const sessionLineHits = new Map<string, {
+      provider: string; sessionId: string; model: string; lines: number; strongLines: number; files: Set<string>;
+      /** 命中行的新文件行号,按文件(INV-3296:evidence 回答「命中在哪几行」)。 */
+      lineNosByFile: Map<string, number[]>;
+    }>();
     let matchedDist = 0;
     for (const [rel, distLines] of c.addedByFile.entries()) {
       const evs = (ctx.writesByFile.get(rel) ?? [])
         .filter((ev) => ev.ts == null || (ev.ts >= winLo && ev.ts <= winHi))
         .sort((a, b) => (a.ts ?? 0) - (b.ts ?? 0));
       if (evs.length === 0) continue;
-      for (const nl of distLines) {
+      const lineNos = c.addedLineNosByFile?.get(rel);
+      for (let index = 0; index < distLines.length; index += 1) {
+        const nl = distLines[index]!;
         let winner: WriteEvent | null = null;
         for (const ev of evs) {
           if (ev.lines.has(nl)) winner = ev;
@@ -1262,13 +1314,22 @@ export function attributeCommits(
         const key = `${winner.provider}|${winner.sessionId}|${model}`;
         let bucket = sessionLineHits.get(key);
         if (!bucket) {
-          bucket = { provider: winner.provider, sessionId: winner.sessionId, model, lines: 0, strongLines: 0, files: new Set() };
+          bucket = {
+            provider: winner.provider, sessionId: winner.sessionId, model, lines: 0, strongLines: 0,
+            files: new Set(), lineNosByFile: new Map(),
+          };
           sessionLineHits.set(key, bucket);
         }
         bucket.lines += 1;
         bucket.files.add(rel);
         if (nl.length >= 28 && (lineCommitFreq.get(nl) ?? 1) <= 2) {
           bucket.strongLines += 1;
+        }
+        const lineNo = lineNos?.[index];
+        if (lineNo) {
+          const nos = bucket.lineNosByFile.get(rel) ?? [];
+          nos.push(lineNo);
+          bucket.lineNosByFile.set(rel, nos);
         }
       }
     }
@@ -1389,15 +1450,22 @@ export function attributeCommits(
     const sessions: CommitProvenanceSessionHit[] = [...sessionLineHits.values()]
       .sort((a, b) => b.lines - a.lines)
       .slice(0, 6)
-      .map((s) => ({
-        provider: s.provider,
-        sessionId: s.sessionId,
-        model: s.model,
-        lines: s.lines,
-        strongLines: s.strongLines,
-        files: [...s.files].sort(),
-        title: ctx.sessionMeta.get(s.sessionId)?.title ?? '',
-      }));
+      .map((s) => {
+        // 命中行号区间:只列有行号的文件(diff 没解析出 @@ 头时不输出这个字段)
+        const hitRanges = [...s.lineNosByFile.entries()]
+          .sort(([a], [b]) => (a < b ? -1 : a > b ? 1 : 0))
+          .map(([file, nos]) => ({ file, ...mergeLineRanges(nos) }));
+        return {
+          provider: s.provider,
+          sessionId: s.sessionId,
+          model: s.model,
+          lines: s.lines,
+          strongLines: s.strongLines,
+          files: [...s.files].sort(),
+          title: ctx.sessionMeta.get(s.sessionId)?.title ?? '',
+          ...(hitRanges.length > 0 ? { hitRanges } : {}),
+        };
+      });
 
     out.push({
       repoUrl,

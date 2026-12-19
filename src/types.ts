@@ -839,6 +839,17 @@ export interface CommitProvenanceAuthor {
   source: string;
 }
 
+/**
+ * 该会话写过的行落在这条 commit 的位置(INV-3296):按文件给出 [start, end] 行号区间
+ * (新文件行号,1 起;相邻行合并成一个区间)。
+ */
+export interface CommitProvenanceHitRanges {
+  file: string;
+  ranges: Array<[number, number]>;
+  /** 区间数超过上限被截断,只保留最靠前的若干个。 */
+  truncated: boolean;
+}
+
 export interface CommitProvenanceSessionHit {
   provider: string;
   sessionId: string;
@@ -847,6 +858,8 @@ export interface CommitProvenanceSessionHit {
   strongLines: number;
   files: string[];
   title: string;
+  /** 命中的行号区间;commit 没有可解析的 @@ 头时不输出。 */
+  hitRanges?: CommitProvenanceHitRanges[];
 }
 
 export interface CommitProvenanceRecord {
