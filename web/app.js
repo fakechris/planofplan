@@ -74,8 +74,10 @@ function groupedNumber(n, digits) {
   return n.toLocaleString('en-US', { minimumFractionDigits: digits, maximumFractionDigits: digits });
 }
 
-// /plans 拖拽排序与卡片隐藏：localStorage 保存用户自定义顺序与已隐藏的 plan slug。
+// /plans 拖拽排序：localStorage 保存用户自定义顺序。
+// 卡片隐藏不存这里：那是 plan 的展示状态，由 daemon 保存，首页与菜单栏读同一份（INV-3307）。
 const ORDER_KEY = 'planofplan.planOrder.v1';
+// 旧版把隐藏列表存在当前浏览器的 localStorage；这个键只留给一次性迁移，迁完即删。
 const HIDE_KEY = 'planofplan.hiddenPlans.v1';
 
 function isPlanConfigured(p) {
@@ -106,7 +108,8 @@ function savePlanOrder(slugs) {
   }
 }
 
-function loadHiddenPlans() {
+/** 当前浏览器里还没迁移到 daemon 的旧隐藏列表（通常是空的）。 */
+function loadLegacyHiddenPlans() {
   try {
     const raw = localStorage.getItem(HIDE_KEY);
     if (!raw) return new Set();
@@ -117,40 +120,113 @@ function loadHiddenPlans() {
   }
 }
 
-function saveHiddenPlans(hiddenSet) {
-  try {
-    localStorage.setItem(HIDE_KEY, JSON.stringify([...hiddenSet]));
-  } catch {
-    /* localStorage 不可用（隐私模式）则静默丢弃 */
+// 在首页之外改了 plan 的展示状态(停用 / 隐藏 / 删除):回首页时重绘一次,
+// 否则要等下一轮 30s 轮询才看到卡片变化。
+let homeStale = false;
+function refreshHome() {
+  if (currentTab() === 'plans') {
+    if (typeof render === 'function') void render();
+  } else {
+    homeStale = true;
   }
 }
 
-function hidePlan(slug, name) {
-  const hidden = loadHiddenPlans();
-  hidden.add(slug);
-  saveHiddenPlans(hidden);
-  showToast(`已隐藏 ${name || slug}，可在「设置」中找回`);
-  if (typeof render === 'function') void render();
-  if (typeof renderSettings === 'function') renderSettings();
-  syncRestoreHiddenVisibility();
+/** daemon 下发的隐藏状态：只影响展示（首页卡片与菜单栏下拉），轮询照常。 */
+function hiddenPlanSlugs() {
+  return new Set((latestOverview?.plans || []).filter((p) => p.hidden).map((p) => p.slug));
 }
 
-function unhidePlan(slug, name) {
-  const hidden = loadHiddenPlans();
-  hidden.delete(slug);
-  saveHiddenPlans(hidden);
-  showToast(`已恢复显示 ${name || slug}`);
-  if (typeof render === 'function') void render();
-  if (typeof renderSettings === 'function') renderSettings();
-  syncRestoreHiddenVisibility();
+/** 首页显示的卡片：停用与隐藏的 plan 都不显示。迁移完成前把旧隐藏列表也算上，
+ *  避免升级后第一次渲染把卡片闪出来。 */
+function displayedPlans(plans) {
+  const hidden = hiddenPlanSlugs();
+  const legacy = loadLegacyHiddenPlans();
+  return plans.filter((p) => p.enabled !== false && !hidden.has(p.slug) && !legacy.has(p.slug));
 }
 
-function unhideAllPlans() {
-  saveHiddenPlans(new Set());
+async function setPlanHidden(plan, hidden) {
+  await request(`/api/plans/${encodeURIComponent(plan.slug)}/hidden`, {
+    method: 'PUT', body: JSON.stringify({ hidden }),
+  });
+}
+
+async function hidePlan(slug, name) {
+  try {
+    await setPlanHidden({ slug }, true);
+    showToast(`已隐藏 ${name || slug}（首页与菜单栏），可在「设置」中找回`);
+    refreshHome();
+    if (typeof refreshSettings === 'function') void refreshSettings();
+  } catch (error) {
+    showToast(`隐藏失败:${error.message}`, true);
+  }
+}
+
+async function unhidePlan(slug, name) {
+  try {
+    await setPlanHidden({ slug }, false);
+    showToast(`已恢复显示 ${name || slug}`);
+    refreshHome();
+    if (typeof refreshSettings === 'function') void refreshSettings();
+  } catch (error) {
+    showToast(`恢复显示失败:${error.message}`, true);
+  }
+}
+
+async function unhideAllPlans() {
+  // 现取最新状态:停在设置页时首页的 latestOverview 不刷新,拿它找「被隐藏的 plan」会漏掉刚隐藏的
+  let hiddenPlans;
+  try {
+    hiddenPlans = (await request('/api/overview')).plans.filter((p) => p.hidden);
+  } catch (error) {
+    showToast(`恢复显示失败:${error.message}`, true);
+    return;
+  }
+  for (const plan of hiddenPlans) {
+    try {
+      await setPlanHidden(plan, false);
+    } catch {
+      /* 单个失败不阻塞其余 */
+    }
+  }
   showToast('已恢复所有隐藏卡片');
-  if (typeof render === 'function') void render();
-  if (typeof renderSettings === 'function') renderSettings();
-  syncRestoreHiddenVisibility();
+  refreshHome();
+  if (typeof refreshSettings === 'function') void refreshSettings();
+}
+
+/** 一次性迁移：把旧版只存在当前浏览器的隐藏列表交给 daemon，然后删掉本地键。
+ *  迁移失败时保留本地键，下次加载再试。 */
+let legacyHiddenMigrated = false;
+async function migrateLegacyHiddenPlans() {
+  const legacy = loadLegacyHiddenPlans();
+  if (legacy.size === 0) {
+    try { localStorage.removeItem(HIDE_KEY); } catch { /* 静默 */ }
+    return;
+  }
+  for (const plan of (latestOverview?.plans || []).filter((p) => legacy.has(p.slug) && !p.hidden)) {
+    try {
+      await setPlanHidden(plan, true);
+    } catch {
+      return;
+    }
+  }
+  try { localStorage.removeItem(HIDE_KEY); } catch { /* 静默 */ }
+  refreshHome();
+}
+
+/** 停用 / 启用：与设置页走同一个接口（落库并立即作用于调度器）。
+ *  停用后首页卡片与菜单栏都不再显示，重新启用即恢复。 */
+async function setPlanEnabled(plan, enabled) {
+  try {
+    await request('/api/config/plans', {
+      method: 'PUT',
+      body: JSON.stringify({ slug: plan.slug, name: plan.name, adapter: plan.adapter, enabled }),
+    });
+    showToast(enabled ? `已启用 ${plan.name}` : `已停用 ${plan.name}，可在「设置」中重新启用`);
+    refreshHome();
+    if (typeof refreshSettings === 'function') void refreshSettings();
+  } catch (error) {
+    showToast(`失败:${error.message}`, true);
+  }
 }
 
 function applyOrder(plans) {
@@ -3264,7 +3340,8 @@ function renderPlan(p, now) {
         </div>
       </div>
       <div class="card-actions">
-        <button type="button" class="card-action-btn" data-hide-plan title="在首页隐藏此卡片">隐藏</button>
+        <button type="button" class="card-action-btn" data-disable-plan title="停止轮询，首页卡片与菜单栏都不再显示；可在「设置」中重新启用">停用</button>
+        <button type="button" class="card-action-btn" data-hide-plan title="在首页与菜单栏隐藏此卡片（轮询照常）；可在「设置」中恢复">隐藏</button>
         ${hasSettings ? '<button type="button" class="settings-trigger" data-open-settings>设置</button>' : ''}
       </div>
       <div class="badges">
@@ -3303,8 +3380,9 @@ function renderPlan(p, now) {
         </div>
         <div class="settings-section">
           <div class="settings-title">卡片展示</div>
-          <p class="settings-copy">若暂不使用此 provider，可在首页将其隐藏。隐藏后可在全局「设置」随时找回。</p>
-          <button type="button" class="secondary-btn" data-dialog-hide-plan>在首页隐藏此卡片</button>
+          <p class="settings-copy">暂不使用此 provider：<strong>停用</strong>会停止轮询，首页卡片与菜单栏都不显示；<strong>隐藏</strong>只收起卡片，轮询照常。两者都可在全局「设置」随时找回。</p>
+          <button type="button" class="secondary-btn" data-dialog-disable-plan>停用此 provider</button>
+          <button type="button" class="secondary-btn" data-dialog-hide-plan>仅隐藏卡片（轮询照常）</button>
         </div>
         </div>
       </dialog>
@@ -3468,9 +3546,17 @@ function bindPlanActions(card, p) {
     event.stopPropagation();
     hidePlan(p.slug, p.name);
   });
+  card.querySelector('[data-disable-plan]')?.addEventListener('click', (event) => {
+    event.stopPropagation();
+    void setPlanEnabled(p, false);
+  });
   card.querySelector('[data-dialog-hide-plan]')?.addEventListener('click', () => {
     settingsDialog?.close();
     hidePlan(p.slug, p.name);
+  });
+  card.querySelector('[data-dialog-disable-plan]')?.addEventListener('click', () => {
+    settingsDialog?.close();
+    void setPlanEnabled(p, false);
   });
   if (select) {
     select.addEventListener('change', async () => {
@@ -3637,6 +3723,10 @@ async function render(force = false) {
     if (generation !== renderGeneration) return;
     latestOverview = result.overview;
     latestBuildInfo = result.buildInfo;
+    if (!legacyHiddenMigrated) {
+      legacyHiddenMigrated = true;
+      void migrateLegacyHiddenPlans();
+    }
     if (result.usage) latestUsage = result.usage;
     const now = Date.now();
     document.getElementById('connectionState').className = 'connection connected';
@@ -3648,8 +3738,7 @@ async function render(force = false) {
       ? `${latestBuildInfo.commitSha} · ${latestBuildInfo.buildTimestamp}`
       : '当前运行构建';
     const orderedPlans = applyOrder(latestOverview.plans);
-    const hiddenPlans = loadHiddenPlans();
-    const visiblePlans = orderedPlans.filter((p) => !hiddenPlans.has(p.slug));
+    const visiblePlans = displayedPlans(orderedPlans);
 
     renderSummary(latestOverview, visiblePlans);
     // 仅刷新当前激活 Tab(INV-2208):避免停留在 #projects 时每 30s 重拉 1.7MB /api/sessions 或重绘隐藏 Tab DOM
@@ -3686,10 +3775,18 @@ async function render(force = false) {
     if (visiblePlans.length === 0 && orderedPlans.length > 0) {
       const empty = document.createElement('div');
       empty.className = 'empty-hidden-prompt';
-      empty.innerHTML = `<span>首页所有卡片均已被隐藏</span><button type="button" class="secondary-btn" id="emptyUnhideAllBtn">全部恢复显示</button>`;
+      const hiddenCount = orderedPlans.filter((p) => p.hidden).length;
+      empty.innerHTML = `<span>首页没有可显示的卡片：都已停用或隐藏</span>
+        <span class="empty-hidden-actions">
+          ${hiddenCount > 0 ? '<button type="button" class="secondary-btn" id="emptyUnhideAllBtn">全部恢复显示</button>' : ''}
+          <button type="button" class="secondary-btn" id="emptyOpenSettingsBtn">在设置里管理</button>
+        </span>`;
       nextGrid.appendChild(empty);
       empty.querySelector('#emptyUnhideAllBtn')?.addEventListener('click', () => {
         unhideAllPlans();
+      });
+      empty.querySelector('#emptyOpenSettingsBtn')?.addEventListener('click', () => {
+        navigate('settings');
       });
     } else {
       for (const p of visiblePlans) nextGrid.appendChild(renderPlan(p, now));
@@ -3733,7 +3830,7 @@ function syncResetOrderVisibility() {
 function syncRestoreHiddenVisibility() {
   const btn = document.getElementById('restoreHidden');
   if (!btn) return;
-  const count = loadHiddenPlans().size;
+  const count = new Set([...hiddenPlanSlugs(), ...loadLegacyHiddenPlans()]).size;
   btn.hidden = count === 0;
   const countEl = document.getElementById('hiddenCount');
   if (countEl) countEl.textContent = String(count);
@@ -3946,7 +4043,10 @@ function showTab(name) {
   document.querySelectorAll('.tab-panel').forEach((panel) => {
     panel.hidden = panel.getAttribute('data-panel') !== name;
   });
-  if (name === 'plans' && !document.getElementById('grid')?.children.length) void render(true);
+  if (name === 'plans' && (homeStale || !document.getElementById('grid')?.children.length)) {
+    homeStale = false;
+    void render(true);
+  }
   if (name === 'usage') void render(true);
   if (name === 'sessions') void loadSessionsBackground(undefined, false);
   if (name === 'graph') void refreshGraph();
@@ -4052,8 +4152,12 @@ function renderSettings() {
     return;
   }
   const { config, llm, overview } = latestSettings;
-  const hiddenPlans = loadHiddenPlans();
-  const hiddenCount = hiddenPlans.size;
+  // 隐藏状态以 daemon 下发为准(overview);配置里的 plan.hidden 是同一份状态的落盘形态
+  const hiddenSlugs = new Set([
+    ...(overview?.plans || []).filter((p) => p.hidden).map((p) => p.slug),
+    ...(config.plans || []).filter((plan) => plan.hidden === true).map((plan) => plan.slug),
+  ]);
+  const hiddenCount = hiddenSlugs.size;
   const bannerEl = document.getElementById('settingsHiddenBanner');
   if (bannerEl) {
     bannerEl.hidden = hiddenCount === 0;
@@ -4072,7 +4176,7 @@ function renderSettings() {
   const rows = (config.plans || []).map((plan) => {
     const rt = runtimeBySlug.get(plan.slug);
     const auth = rt?.authStatus ?? 'unknown';
-    const isHidden = hiddenPlans.has(plan.slug);
+    const isHidden = hiddenSlugs.has(plan.slug);
     void llm;
     const credBadge = plan.credRef
       ? '<i class="settings-cred settings-cred-set">✓ 专属凭据</i>'
@@ -4089,7 +4193,7 @@ function renderSettings() {
         ? `<i class="settings-cred settings-cred-set" title="${fmtTime(rt.lastFetchedAt, true)}">✓ ${fmtAgo(rt.lastFetchedAt, Date.now())}抓取</i>`
         : '<i class="settings-cred">未抓取</i>';
     const hiddenBadge = isHidden
-      ? '<i class="settings-cred settings-cred-off" title="已在首页隐藏">○ 首页隐藏</i>'
+      ? '<i class="settings-cred settings-cred-off" title="首页与菜单栏都不显示；轮询照常">○ 已隐藏</i>'
       : '';
     return `
     <div class="attr-row settings-plan-row" data-plan-slug="${escapeHtml(plan.slug)}">
@@ -4102,7 +4206,7 @@ function renderSettings() {
         ${fetchBadge}
       </span>
       <span class="settings-plan-actions">
-        <button type="button" class="secondary-btn" data-toggle-hide="${escapeHtml(plan.slug)}">${isHidden ? '恢复卡片' : '隐藏'}</button>
+        ${plan.enabled ? `<button type="button" class="secondary-btn" data-toggle-hide="${escapeHtml(plan.slug)}">${isHidden ? '恢复显示' : '隐藏'}</button>` : ''}
         <button type="button" class="secondary-btn" data-auth-plan="${escapeHtml(plan.slug)}">${plan.credRef ? '换 key' : '配 key'}</button>
         <button type="button" class="secondary-btn" data-toggle-plan="${escapeHtml(plan.slug)}" data-enabled="${plan.enabled ? '1' : '0'}">${plan.enabled ? '停用' : '启用'}</button>
         <button type="button" class="secondary-btn" data-del-plan="${escapeHtml(plan.slug)}">删除</button>
@@ -4116,7 +4220,7 @@ function renderSettings() {
       const slug = btn.getAttribute('data-toggle-hide');
       const plan = (config.plans || []).find((row) => row.slug === slug);
       if (!slug) return;
-      if (hiddenPlans.has(slug)) {
+      if (hiddenSlugs.has(slug)) {
         unhidePlan(slug, plan?.name);
       } else {
         hidePlan(slug, plan?.name);
@@ -4142,23 +4246,19 @@ function renderSettings() {
       const slug = btn.getAttribute('data-toggle-plan');
       const plan = (config.plans || []).find((row) => row.slug === slug);
       if (!plan) return;
-      try {
-        await request('/api/config/plans', {
-          method: 'PUT', headers: { 'content-type': 'application/json' },
-          body: JSON.stringify({ ...plan, enabled: !(plan.enabled) }),
-        });
-        void refreshSettings();
-      } catch (error) { result().textContent = `失败:${error.message}`; }
+      await setPlanEnabled(plan, !plan.enabled);
     });
   });
   listEl.querySelectorAll('[data-del-plan]').forEach((btn) => {
     btn.addEventListener('click', async () => {
       const slug = btn.getAttribute('data-del-plan');
-      if (!confirm(`删除 plan ${slug}?`)) return;
+      // 删除 = 整个项删除:首页、菜单栏、轮询、配置里都不再有
+      if (!confirm(`删除 plan ${slug}？会从首页、菜单栏和轮询里一并移除，之后可在本页重新添加。`)) return;
       try {
         await request(`/api/config/plans/${encodeURIComponent(slug)}`, { method: 'DELETE' });
         result().textContent = `${slug} 已删除`;
         void refreshSettings();
+        refreshHome();
       } catch (error) { result().textContent = `失败:${error.message}`; }
     });
   });

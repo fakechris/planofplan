@@ -347,11 +347,17 @@ PLANOFPLAN_BIND=100.x.y.z PLANOFPLAN_TOKEN=<至少 16 字符> bun src/cli.ts ser
 
 运行时状态全部在 `~/.planofplan/`（可用 `PLANOFPPLAN_HOME` 改）：
 
-- `config.json` — 每 plan 配置（slug/name/adapter/enabled/poll_interval_sec/extra）；`backfilledAdapters` 记录已补过默认 plan 的 adapter，升级新增 adapter 时每个只自动补一次，设置页删除的 plan 不会在重启后回来
+- `config.json` — 每 plan 配置（slug/name/adapter/enabled/hidden/poll_interval_sec/extra）；`backfilledAdapters` 记录已补过默认 plan 的 adapter，升级新增 adapter 时每个只自动补一次，设置页删除的 plan 不会在重启后回来
 - `credentials.json` — 手动 API Key（0600）
 - `planofplan.db` — 用量快照与历史（SQLite）
 
 默认配置注册 `minimax`（region=cn）。新增 plan = 在 `config.json` 加一条 + `src/adapters/` 加一个 adapter。
+
+plan 的三个操作（首页卡片与设置页都有入口；首页与菜单栏下拉读同一份状态）：
+
+- **停用**：停止轮询，首页卡片与菜单栏下拉都不显示；设置页可重新启用，启用即恢复显示。
+- **隐藏**：只影响展示（首页卡片与菜单栏下拉都不显示），轮询照常；设置页可恢复显示。
+- **删除**：整个项删除——首页、菜单栏、轮询、配置里都不再有，重启不复活；需要时在设置页重新添加。
 
 ## 架构
 

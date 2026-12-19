@@ -24,6 +24,12 @@ struct Plan: Decodable {
     let fableLastUsedAt: Double?
     /// 限流冷却截止 epoch ms；null/缺失=不在冷却（INV-466：限流是预期态不是故障）。
     let cooldownUntil: Double?
+    /// 运行时停用 / 隐藏，由 daemon 下发（INV-3307）；null/缺失=启用且未隐藏。
+    let enabled: Bool?
+    let hidden: Bool?
+
+    /// 菜单栏下拉是否展示这张卡片：停用与隐藏的 plan 都不展示。隐藏只影响展示，轮询照常。
+    var isShownInPanel: Bool { (enabled ?? true) && !(hidden ?? false) }
 }
 
 struct Window: Decodable {
@@ -1355,10 +1361,15 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         menu.addItem(build)
         menu.addItem(.separator())
 
-        if let overview, !overview.plans.isEmpty {
+        // 停用与隐藏的 plan 不进下拉（INV-3307），但留一行提示：免得 plan 悄悄消失，
+        // 不知道去哪里找回。
+        let allPlans = overview?.plans ?? []
+        let shownPlans = allPlans.filter(\.isShownInPanel)
+        let tuckedAway = allPlans.count - shownPlans.count
+        if !shownPlans.isEmpty {
             let item = NSMenuItem()
             item.view = PanelView(
-                plans: overview.plans,
+                plans: shownPlans,
                 usage: usageSummary,
                 startPage: selectedPlanIndex
             ) { [weak self] page in
@@ -1366,10 +1377,23 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             }
             item.isEnabled = false
             menu.addItem(item)
+        } else if !allPlans.isEmpty {
+            let item = NSMenuItem(title: "所有 plan 都已停用或隐藏", action: nil, keyEquivalent: "")
+            item.isEnabled = false
+            menu.addItem(item)
         } else {
             let item = NSMenuItem(title: "正在连接本地 daemon…", action: nil, keyEquivalent: "")
             item.isEnabled = false
             menu.addItem(item)
+        }
+        if tuckedAway > 0 {
+            let tucked = NSMenuItem(
+                title: "已停用 / 隐藏 \(tuckedAway) 个 plan · 在设置里管理",
+                action: #selector(openDashboardSettings),
+                keyEquivalent: ""
+            )
+            tucked.target = self
+            menu.addItem(tucked)
         }
 
         let refresh = NSMenuItem(title: "刷新全部", action: #selector(refreshAll), keyEquivalent: "r")
@@ -2138,6 +2162,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
 
     @objc private func openDashboard() {
         NSWorkspace.shared.open(URL(string: "http://127.0.0.1:\(port)")!)
+    }
+
+    /** 已停用 / 隐藏的 plan 只在 Dashboard 设置页列出:带回那里启用或恢复显示。 */
+    @objc private func openDashboardSettings() {
+        NSWorkspace.shared.open(URL(string: "http://127.0.0.1:\(port)/#settings")!)
     }
 
     @objc private func toggleLaunchAtLogin() {
