@@ -296,6 +296,173 @@ describe('collectSessionCommits', () => {
   });
 });
 
+describe('INV-3297:归因行的保留不随调用方窗口收缩', () => {
+  const DAY = 86_400_000;
+  const until = Date.parse('2026-09-20T12:00:00.000Z');
+  const RETENTION_STATE_KEY = 'commit_attribution.retention_v1';
+  const OLD_SHA = 'd'.repeat(40);
+  const NEW_SHA = 'e'.repeat(40);
+
+  function seed(store: ReturnType<typeof openMemoryDb>, id: string, updatedAt: number): void {
+    store.upsertSessions([session({ id, nativeId: id, cwd: '/repo', startedAt: updatedAt - 3_600_000, updatedAt, seenAt: until })]);
+    store.replaceSessionRepos(id, [{
+      sessionId: id, role: 'work', url: repo.url, root: '/repo', name: 'repo', evidenceKind: 'observed',
+    }]);
+  }
+  const commitAt = (sha: string, iso: string) => ({ sha, iso, subject: `subject ${sha[0]}`, files: ['src/x.ts'] });
+
+  test('窄窗口 pass 只重算窗口内的会话,窗口外会话已有的行保留', async () => {
+    const store = openMemoryDb();
+    seed(store, 'claude:old', until - 10 * DAY);
+    seed(store, 'claude:new', until - 2 * DAY);
+    // 宽窗口一趟(哨兵已写),旧行是会话活跃时算好的
+    await collectSessionCommits(store, { since: until - 30 * DAY, until, now: until, git: () => gitLogRaw([commitAt(OLD_SHA, new Date(until - 10 * DAY).toISOString())]) });
+    expect(store.getMaintenanceState(RETENTION_STATE_KEY)).toBe('done');
+    expect(store.listSessionCommits('claude:old').map((r) => r.sha)).toEqual([OLD_SHA]);
+    // usage 周期刷新的口径:3 天窗口
+    await collectSessionCommits(store, { since: until - 3 * DAY, until, now: until, git: () => gitLogRaw([commitAt(NEW_SHA, new Date(until - 2 * DAY).toISOString())]) });
+    expect(store.listSessionCommits('claude:old').map((r) => r.sha)).toEqual([OLD_SHA]);
+    expect(store.listSessionCommits('claude:new').map((r) => r.sha)).toEqual([NEW_SHA]);
+  });
+
+  test('升级后首趟按 30 天地平线回填一次,之后回到增量', async () => {
+    const store = openMemoryDb();
+    seed(store, 'claude:old', until - 10 * DAY);
+    seed(store, 'claude:new', until - 2 * DAY);
+    const git = () => gitLogRaw([
+      commitAt(OLD_SHA, new Date(until - 10 * DAY).toISOString()),
+      commitAt(NEW_SHA, new Date(until - 2 * DAY).toISOString()),
+    ]);
+    // 调用方只给 3 天窗口:哨兵未写,这一趟仍按 30 天地平线算
+    await collectSessionCommits(store, { since: until - 3 * DAY, until, now: until, git });
+    expect(store.getMaintenanceState(RETENTION_STATE_KEY)).toBe('done');
+    expect(store.listSessionCommits('claude:old').map((r) => r.sha)).toEqual([OLD_SHA]);
+    // 回填只有一次:之后窗口外会话不再被重算
+    store.deleteSessionCommitsFor(['claude:old']);
+    await collectSessionCommits(store, { since: until - 3 * DAY, until, now: until, git });
+    expect(store.listSessionCommits('claude:old')).toHaveLength(0);
+  });
+
+  test('窗口外会话的未落地目击:有界 git show 补落为 witnessed,落地后不再查', async () => {
+    const store = openMemoryDb();
+    // 40 天前更新:连 30 天地平线都在它身后
+    seed(store, 'claude:old', until - 40 * DAY);
+    const full = 'deadbeefdeadbeefdeadbeefdeadbeefdeadbeef';
+    store.upsertSessionCommitWitnesses([{ sessionId: 'claude:old', sha: full.slice(0, 12), ts: until - 40 * DAY }]);
+    let showCalls = 0;
+    let containsCalls = 0;
+    const git = (args: string[]): string => {
+      if (args.includes('show')) {
+        showCalls += 1;
+        return `${full}\n${new Date(until - 40 * DAY).toISOString()}\nfeat: witnessed long ago`;
+      }
+      if (args.includes('--contains')) {
+        containsCalls += 1;
+        return 'origin/main\n';
+      }
+      throw new Error(`unexpected git call: ${args.join(' ')}`);
+    };
+    const n = await collectSessionCommits(store, { since: until - 3 * DAY, until, now: until, git });
+    expect(n).toBe(1);
+    expect(store.listSessionCommits('claude:old')[0]).toMatchObject({
+      sessionId: 'claude:old', repo: repo.url, sha: full, kind: 'witnessed',
+      ts: until - 40 * DAY, summary: 'feat: witnessed long ago', pushed: true,
+    });
+    expect(showCalls).toBe(1);
+    expect(containsCalls).toBe(1);
+    // 下一趟:已落地,不再发起 git 调用
+    await collectSessionCommits(store, { since: until - 3 * DAY, until: until + DAY, now: until + DAY, git });
+    expect(showCalls).toBe(1);
+    expect(containsCalls).toBe(1);
+  });
+
+  test('解析不到的目击进负缓存:7 天内不再发起 git 调用,过期后重试', async () => {
+    const store = openMemoryDb();
+    seed(store, 'claude:old', until - 40 * DAY);
+    store.upsertSessionCommitWitnesses([{ sessionId: 'claude:old', sha: '1234567890ab', ts: until - 40 * DAY }]);
+    let showCalls = 0;
+    const git = (): string => {
+      showCalls += 1;
+      throw new Error('fatal: bad object 1234567890ab');
+    };
+    expect(await collectSessionCommits(store, { since: until - 3 * DAY, until, now: until, git })).toBe(0);
+    expect(showCalls).toBe(1);
+    // 第 6 天:仍不重试
+    await collectSessionCommits(store, { since: until - 3 * DAY + 6 * DAY, until: until + 6 * DAY, now: until + 6 * DAY, git });
+    expect(showCalls).toBe(1);
+    // 第 8 天:重试一次
+    await collectSessionCommits(store, { since: until - 3 * DAY + 8 * DAY, until: until + 8 * DAY, now: until + 8 * DAY, git });
+    expect(showCalls).toBe(2);
+  });
+
+  test('窗口外会话已有的 declared 行不被补落的 witnessed 覆盖;candidate 行则升到 witnessed', async () => {
+    const store = openMemoryDb();
+    seed(store, 'claude:old', until - 40 * DAY);
+    const declaredSha = 'abcde000abcde000abcde000abcde000abcde000';
+    const candidateSha = 'abcde111abcde111abcde111abcde111abcde111';
+    store.upsertSessionCommits([
+      { sessionId: 'claude:old', repo: repo.url, sha: declaredSha, kind: 'declared', ts: until - 41 * DAY, summary: 'declared long ago', fileOverlap: false },
+      { sessionId: 'claude:old', repo: repo.url, sha: candidateSha, kind: 'candidate', ts: until - 41 * DAY, summary: 'candidate long ago', fileOverlap: true },
+    ]);
+    store.upsertSessionCommitWitnesses([
+      { sessionId: 'claude:old', sha: declaredSha.slice(0, 8), ts: until - 40 * DAY },
+      { sessionId: 'claude:old', sha: candidateSha.slice(0, 8), ts: until - 40 * DAY },
+    ]);
+    const git = (args: string[]): string => {
+      if (args.includes('show')) {
+        const full = args.at(-1)!.startsWith('abcde111') ? candidateSha : declaredSha;
+        return `${full}\n${new Date(until - 41 * DAY).toISOString()}\nsubject`;
+      }
+      throw new Error(`unexpected git call: ${args.join(' ')}`);
+    };
+    await collectSessionCommits(store, { since: until - 3 * DAY, until, now: until, git });
+    const rows = store.listSessionCommits('claude:old');
+    expect(rows.find((r) => r.sha === declaredSha)?.kind).toBe('declared'); // 更高档的声明:视为已落地,不查也不覆盖
+    expect(rows.find((r) => r.sha === candidateSha)?.kind).toBe('witnessed');
+  });
+
+  test('本趟重算的会话仍走 attributeRepoCommits 的 witness 直查(不重复补落)', async () => {
+    const store = openMemoryDb();
+    seed(store, 'claude:live', until - DAY);
+    const full = 'cafebabecafebabecafebabecafebabecafebabe';
+    store.upsertSessionCommitWitnesses([{ sessionId: 'claude:live', sha: full.slice(0, 8), ts: until - DAY }]);
+    let showCalls = 0;
+    const git = (args: string[]): string => {
+      if (args.includes('show')) {
+        showCalls += 1;
+        return `${full}\n${new Date(until - DAY).toISOString()}\nfeat: in window`;
+      }
+      if (args.includes('log')) return ''; // log 没给出这条 commit,靠直查落地
+      throw new Error(`unexpected git call: ${args.join(' ')}`);
+    };
+    const n = await collectSessionCommits(store, { since: until - 3 * DAY, until, now: until, git });
+    expect(n).toBe(1);
+    expect(store.listSessionCommits('claude:live')[0]).toMatchObject({ sha: full, kind: 'witnessed' });
+    expect(showCalls).toBe(1);
+  });
+
+  test('witnessed 行与 declared 一样不受 candidate 封顶', async () => {
+    const store = openMemoryDb();
+    const updatedAt = Date.parse('2026-08-20T11:00:00.000Z');
+    store.upsertSessions([session({ id: 'codex:s2', nativeId: 's2', provider: 'codex', seenAt: until })]);
+    store.replaceSessionRepos('codex:s2', [{
+      sessionId: 'codex:s2', role: 'work', url: repo.url, root: '/repo', name: 'repo', evidenceKind: 'observed',
+    }]);
+    const commits = Array.from({ length: 120 }, (_, i) => commitAt(
+      (i + 1).toString(16).padStart(40, '0'),
+      new Date(Date.parse('2026-08-20T10:00:00.000Z') + i * 30_000).toISOString(),
+    ));
+    store.upsertSessionCommitWitnesses(commits.map((c, i) => ({ sessionId: 'codex:s2', sha: c.sha.slice(0, 8), ts: updatedAt + i })));
+    const git = (args: string[]): string => {
+      if (args.includes('--remotes')) throw new Error('no remote');
+      return gitLogRaw(commits);
+    };
+    const n = await collectSessionCommits(store, { since: Date.parse('2026-08-20T00:00:00.000Z'), until: Date.parse('2026-08-21T00:00:00.000Z'), now: until, git });
+    expect(n).toBe(120);
+    expect(store.listSessionCommits('codex:s2').every((r) => r.kind === 'witnessed')).toBe(true);
+  });
+});
+
 describe('commit endpoints', () => {
   test('GET commits / sha 反查', async () => {
     const store = openMemoryDb();

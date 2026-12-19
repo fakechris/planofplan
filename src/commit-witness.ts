@@ -10,8 +10,8 @@ import { Database } from 'bun:sqlite';
 // 两个防假阳性的关键设计:
 // 1. 配对制:只有与「git commit 命令的 tool_use」配对(同 call id)的
 //    tool_result 才算目击。git log 浏览输出的几十个 sha 一概不算。
-// 2. 命令分段判定:按 shell 分隔符切开逐段看是否 `git ... commit` 子命令,
-//    排除 `git log --grep commit` 这类浏览型命令。
+// 2. 命令分段判定:按 shell 分隔符与换行切开逐段看是否 `git ... commit` 子命令,
+//    排除 `git log --grep commit` 这类浏览型命令;heredoc 正文不参与切分。
 
 export interface CommitWitness {
   sessionId: string;
@@ -38,9 +38,32 @@ const GIT_VALUE_FLAGS = new Set(['-C', '-c', '--git-dir', '--work-tree', '--name
 /** shell 包装词:codex 的 command 数组 join 后形如 "bash -lc git commit -m x"。 */
 const SHELL_WRAPPER_RE = /^(?:(?:bash|sh|zsh|dash|ksh|env|exec|sudo|command|nohup|xargs|rtk|proxy)(?:\s+|$)|[-+][a-z]*c[a-z]*\s+)/;
 
+const HEREDOC_OPENER_RE = /<<-?\s*(['"]?)([A-Za-z_][A-Za-z0-9_]*)\1/g;
+
+/**
+ * 去掉 heredoc 正文,只留命令行:正文只是被写进文件 / 喂给 stdin 的文本,里面的
+ * `git commit …` 不是命令。按换行切分命令之前必须先做这一步,否则文档、脚本
+ * 模板里的示例行会被当成提交(INV-3297)。终止符按出现顺序逐个消费(同一行可以
+ * 开多个 heredoc),`<<-` 的终止符允许缩进。
+ */
+function stripHeredocBodies(command: string): string {
+  if (!command.includes('<<')) return command;
+  const out: string[] = [];
+  const pending: string[] = [];
+  for (const line of command.split('\n')) {
+    if (pending.length > 0) {
+      if (line.replace(/^\t+/, '') === pending[0]) pending.shift();
+      continue;
+    }
+    out.push(line);
+    for (const match of line.matchAll(HEREDOC_OPENER_RE)) pending.push(match[2]!);
+  }
+  return out.join('\n');
+}
+
 export function isGitCommitCommand(command: string): boolean {
   if (!command.includes('commit')) return false;
-  for (const rawSegment of command.split(/&&|\|\||;|\|/)) {
+  for (const rawSegment of stripHeredocBodies(command).split(/&&|\|\||;|\||\n/)) {
     // 剥掉 shell 包装前缀(可叠加:bash -lc / sudo env …),但普通词(echo)不剥
     let segment = rawSegment.trim();
     for (let i = 0; i < 4 && SHELL_WRAPPER_RE.test(segment); i += 1) {
@@ -61,11 +84,26 @@ export function isGitCommitCommand(command: string): boolean {
   return false;
 }
 
-/** 最小化反转义:cmd 从 JS/JSON 字符串里抠出来时带着 \" \\n 等转义。 */
-function unescapeJsonish(raw: string): string {
-  return raw.replace(/\\(["\\nrt])/g, (_, c: string) => (
+/** 最小化反转义:cmd 从 JS / JSON 字符串里抠出来时带着 \" \n \` 等转义。 */
+function unescapeJs(raw: string): string {
+  return raw.replace(/\\(["'\\`nrt$])/g, (_, c: string) => (
     c === 'n' ? '\n' : c === 'r' ? '\r' : c === 't' ? '\t' : c
   ));
+}
+
+/**
+ * exec 脚本(`custom_tool_call.input`)里的全部 `cmd:` 值。codex 的 exec 工具是 JS,
+ * 命令藏在 `tools.exec_command({… cmd: …})` 的字符串里:键可带可不带引号,值是
+ * 双引号串、单引号串或反引号模板串(2026-08 实测是 `{"cmd":"…"}` 的 JSON 写法,
+ * 2026-11 起主流是键不带引号的对象字面量与带真实换行的模板串);一个脚本可以跑
+ * 多次 exec_command,逐个取出。
+ */
+export function execCommandsFromScript(input: string): string[] {
+  const out: string[] = [];
+  for (const match of input.matchAll(/["']?cmd["']?\s*:\s*"((?:[^"\\]|\\.)*)"/g)) out.push(unescapeJs(match[1]!));
+  for (const match of input.matchAll(/["']?cmd["']?\s*:\s*'((?:[^'\\]|\\.)*)'/g)) out.push(unescapeJs(match[1]!));
+  for (const match of input.matchAll(/["']?cmd["']?\s*:\s*`((?:[^`\\]|\\.)*)`/g)) out.push(unescapeJs(match[1]!));
+  return out;
 }
 
 export function shaFromOutput(text: string): string | null {
@@ -134,12 +172,10 @@ export function commitWitnessesFromRecord(
       : null;
     if (!payload) return out;
     // custom_tool_call(exec 工具):input 是 JS 代码,cmd 藏在
-    // tools.exec_command({"cmd":"..."}) 的字符串里(2026-08 本机实证主形态)
+    // tools.exec_command({cmd:"…"}) 的字符串里;形态见 execCommandsFromScript
     if (payload.type === 'custom_tool_call' && typeof payload.call_id === 'string') {
       const input = typeof payload.input === 'string' ? payload.input : '';
-      const cmdMatch = /["']cmd["']\s*:\s*"((?:[^"\\]|\\.)*)"/.exec(input);
-      if (cmdMatch) {
-        const command = unescapeJsonish(cmdMatch[1]!);
+      for (const command of execCommandsFromScript(input)) {
         if (isGitCommitCommand(command)) pairing.set(payload.call_id, 1);
       }
       return out;
