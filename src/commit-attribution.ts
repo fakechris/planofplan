@@ -20,6 +20,10 @@
  *     "index on main:" 提交会混进候选)
  *   - spawnSync timeout(默认 5s),超时/失败跳过该 repo
  *   - repo 之间 yieldEventLoop;单个 repo 最坏阻塞 = timeout(5s),典型 <20ms
+ *
+ * 行的生命周期(INV-3297):调用方的 since 只决定「本趟重算哪些 session」;归因行
+ * 在会话活跃时算好后一直留着(级联删除随 session 走),不随窗口收缩而清——
+ * daemon 每 30 分钟的 `tokens --days 3` 曾把整张表清到只剩 3 天内活跃的会话。
  */
 import { spawnSync } from 'node:child_process';
 import { existsSync } from 'node:fs';
@@ -42,6 +46,16 @@ const GIT_TIMEOUT_MS = 5_000;
 const SHA_RE = /^[0-9a-f]{40}$/i;
 /** stash 类提交的 subject 模式(merge 在 git log 层用 --no-merges 挡,这里只挡 stash)。 */
 const STASH_SUBJECT_RE = /^(?:On|index on|untracked files on|WIP on) \S[^:]*:/;
+/** 归因地平线:常规 pass 至少覆盖最近这么多天的会话(默认窗口与一次性回填共用)。 */
+export const ATTRIBUTION_HORIZON_MS = 30 * 86_400_000;
+/** 一次性回填哨兵(maintenance_state):旧口径清掉的行不会自己回来,升级后首趟按地平线重算一遍。 */
+const RETENTION_BACKFILL_STATE_KEY = 'commit_attribution.retention_v1';
+/** 窗口外目击补落:sha 在已关联 repo 里解析不到时,隔这么久再试(被 rebase 掉 / repo 尚未关联 / 未 fetch)。 */
+const WITNESS_RETRY_MS = 7 * 86_400_000;
+/** 窗口外目击补落每趟的 git 调用预算,防止极端情况下拖长扫描。 */
+const WITNESS_BACKFILL_MAX = 200;
+/** 窗口外目击的负缓存(maintenance_state,JSON):`${session}\u0000${sha}` → 上次尝试时刻。 */
+const WITNESS_MISS_STATE_KEY = 'commit_attribution.witness_misses';
 
 /** 有界 git runner:timeout + maxBuffer,任何失败抛给调用方跳过。 */
 export function boundedGitRunner(timeoutMs = GIT_TIMEOUT_MS): GitRunner {
@@ -112,6 +126,36 @@ function relPathOf(filePath: string, root: string): string | null {
   const prefix = root.endsWith('/') ? root : `${root}/`;
   if (!filePath.startsWith(prefix)) return null;
   return filePath.slice(prefix.length);
+}
+
+interface CommitMeta {
+  sha: string;
+  committedAt: number;
+  subject: string;
+}
+
+/** `git show -s` 取一条 commit 的元数据;sha 不在该 repo / git 失败 / 与前缀对不上都返回 null。 */
+function showCommitMeta(git: GitRunner, root: string, prefix: string): CommitMeta | null {
+  try {
+    const raw = git(['-C', root, 'show', '-s', '--format=%H%n%cI%n%s', prefix]);
+    const [sha, iso, subject] = raw.trim().split('\n');
+    const committedAt = Date.parse(iso ?? '');
+    if (sha && SHA_RE.test(sha) && Number.isFinite(committedAt) && sha.startsWith(prefix)) {
+      return { sha, committedAt, subject: subject ?? '' };
+    }
+  } catch {
+    /* sha 不在本 repo / git 失败 */
+  }
+  return null;
+}
+
+/** 这条 commit 是否已在远端分支上:`git branch -r --contains` 精确判定,不受 -n 上限影响;git 失败按未知。 */
+function pushedOfSha(git: GitRunner, root: string, sha: string): boolean | undefined {
+  try {
+    return git(['-C', root, 'branch', '-r', '--contains', sha]).trim() !== '';
+  } catch {
+    return undefined;
+  }
 }
 
 export interface AttributeRepoOptions {
@@ -262,17 +306,7 @@ export function attributeRepoCommits(options: AttributeRepoOptions): SessionComm
       for (const prefix of set) {
         if (!witnessMatchesSha(prefix, prefix)) continue; // 自身长度合法性
         if ([...seenShas].some((sha) => sha.startsWith(prefix))) continue; // log 已覆盖
-        let meta: { sha: string; committedAt: number; subject: string } | null = null;
-        try {
-          const raw = git(['-C', repo.root, 'show', '-s', '--format=%H%n%cI%n%s', prefix]);
-          const [sha, iso, subject] = raw.trim().split('\n');
-          const committedAt = Date.parse(iso ?? '');
-          if (sha && /^[0-9a-f]{40}$/i.test(sha) && Number.isFinite(committedAt)) {
-            meta = { sha, committedAt, subject: subject ?? '' };
-          }
-        } catch {
-          continue; // sha 不在本 repo / git 失败:跳过
-        }
+        const meta = showCommitMeta(git, repo.root, prefix);
         if (meta) {
           seenShas.add(meta.sha);
           out.push({
@@ -298,23 +332,122 @@ function yieldEventLoop(): Promise<void> {
   return new Promise((resolve) => setImmediate(resolve));
 }
 
+/** 读目击负缓存;损坏的 JSON 当空处理(下一趟会重建)。 */
+function readWitnessMisses(store: Store): Map<string, number> {
+  const out = new Map<string, number>();
+  const raw = store.getMaintenanceState(WITNESS_MISS_STATE_KEY);
+  if (!raw) return out;
+  try {
+    for (const [key, at] of Object.entries(JSON.parse(raw) as Record<string, unknown>)) {
+      if (typeof at === 'number' && Number.isFinite(at)) out.set(key, at);
+    }
+  } catch {
+    /* 损坏的状态当空处理 */
+  }
+  return out;
+}
+
 /**
- * 归因 pass:挂在 collectSessionCatalog 末尾。只在 scan 窗口内、有
- * work/touch repo 的 session 上跑;先清后算,幂等可重放。
+ * 窗口外目击补落(INV-3297)。目击是 transcript 里的确定性证据,不该因为会话过了
+ * 增量窗口就永远等不到那次 git show(本机实测 125 条目击里 85 条属于 30 天前更新
+ * 的会话)。不在本趟重算集合里、却还挂着未落地 sha 目击的会话:每个未落地目击
+ * 一次有界 git show,按会话已关联的 repo 逐个试;都解析不到的记进负缓存,7 天
+ * 内不再重试。只补行,不动这些会话已有的行。
+ */
+function landOutOfWindowWitnesses(
+  store: Store,
+  git: GitRunner,
+  sessionsById: Map<string, SessionRecord>,
+  recomputedIds: Set<string>,
+  now: number,
+  checkPaths: boolean,
+): SessionCommit[] {
+  const witnesses = store.listCommitWitnesses();
+  if (witnesses.length === 0) return [];
+  const misses = readWitnessMisses(store);
+  const landedBySession = new Map<string, string[]>();
+  for (const row of store.listNonCandidateSessionCommitShas()) {
+    const list = landedBySession.get(row.sessionId) ?? [];
+    list.push(row.sha);
+    landedBySession.set(row.sessionId, list);
+  }
+  const out: SessionCommit[] = [];
+  let budget = WITNESS_BACKFILL_MAX;
+  let missesChanged = false;
+  const liveKeys = new Set<string>();
+  for (const witness of witnesses) {
+    const key = `${witness.sessionId}\u0000${witness.sha}`;
+    liveKeys.add(key);
+    if (recomputedIds.has(witness.sessionId)) continue; // 本趟重算的会话走 witness 直查
+    if (!witnessMatchesSha(witness.sha, witness.sha)) continue;
+    const landed = landedBySession.get(witness.sessionId) ?? [];
+    if (landed.some((sha) => witnessMatchesSha(witness.sha, sha))) continue;
+    const lastTried = misses.get(key);
+    if (lastTried != null && now - lastTried < WITNESS_RETRY_MS) continue;
+    const session = sessionsById.get(witness.sessionId);
+    let resolved: SessionCommit | null = null;
+    let tried = false;
+    for (const repo of session?.repos ?? []) {
+      if (repo.role === 'commit' || !repo.root) continue;
+      if (checkPaths && !existsSync(join(repo.root, '.git'))) continue;
+      if (budget <= 0) break;
+      budget -= 1;
+      tried = true;
+      const meta = showCommitMeta(git, repo.root, witness.sha);
+      if (meta) {
+        resolved = {
+          sessionId: witness.sessionId, repo: repo.url, sha: meta.sha, kind: 'witnessed',
+          ts: meta.committedAt, summary: meta.subject, fileOverlap: false,
+          pushed: pushedOfSha(git, repo.root, meta.sha),
+        };
+        break;
+      }
+    }
+    if (resolved) {
+      out.push(resolved);
+      if (misses.delete(key)) missesChanged = true;
+    } else if (tried) {
+      misses.set(key, now);
+      missesChanged = true;
+    }
+  }
+  // 目击行已不存在的键一并清掉(被保留期清理或随 session 级联删除)
+  for (const key of misses.keys()) {
+    if (!liveKeys.has(key)) {
+      misses.delete(key);
+      missesChanged = true;
+    }
+  }
+  if (missesChanged) store.setMaintenanceState(WITNESS_MISS_STATE_KEY, JSON.stringify(Object.fromEntries(misses)));
+  return out;
+}
+
+/**
+ * 归因 pass:挂在 collectSessionCatalog 末尾。调用方的 since 只决定「本趟重算
+ * 哪些 session」(daemon 的 watch / startup 扫描给 30 / 90 天,每 30 分钟的用量
+ * 刷新只给 3 天);归因行不随窗口收缩而删——窗口外会话的行是它活跃时算好的,
+ * 留着。重算集合内的会话先清后算,幂等可重放;升级后首趟按
+ * ATTRIBUTION_HORIZON_MS 回填一次(旧口径清掉的行不会自己回来);窗口外会话的
+ * 未落地目击另行补落。
  */
 export async function collectSessionCommits(
   store: Store,
-  options: { since?: number; until?: number; git?: GitRunner | null } = {},
+  options: { since?: number; until?: number; git?: GitRunner | null; now?: number } = {},
 ): Promise<number> {
   const git = options.git === undefined ? boundedGitRunner() : options.git;
   if (!git) return 0;
-  const since = options.since ?? Date.now() - 30 * 86_400_000;
-  const until = options.until ?? Date.now();
+  const now = options.now ?? Date.now();
+  const until = options.until ?? now;
+  const horizon = until - ATTRIBUTION_HORIZON_MS;
+  let since = options.since ?? horizon;
+  const firstPass = store.getMaintenanceState(RETENTION_BACKFILL_STATE_KEY) !== 'done';
+  if (firstPass) since = Math.min(since, horizon);
 
   // until 是扫描开始时刻的快照;扫描期间仍在活跃的 session(恰恰是最可能
   // 在提交的)updatedAt 会越过它——按宽限期放行,否则 trailer/witness 每次
   // 都和活跃 session 擦肩而过(实测 declared 反复得而复失的根因)
-  const sessions = store.listSessionRows().filter((session) => (
+  const allSessions = store.listSessionRows();
+  const sessions = allSessions.filter((session) => (
     session.updatedAt >= since && session.updatedAt < until + SESSION_GRACE_MS
   ));
   const byRepo = new Map<string, { repo: SessionRepo; sessions: SessionRecord[] }>();
@@ -327,12 +460,11 @@ export async function collectSessionCommits(
       byRepo.set(repo.url, group);
     }
   }
-  if (byRepo.size === 0) return 0;
 
-  // 重算前先清掉本次覆盖的 session 的旧归因;滚出窗口的 session 的行也一并清掉
-  //(它们不会再被重算,留着只会带着旧口径腐烂)
+  // 重算前先清掉本次重算的 session 的旧归因。只清这些:此前还按调用方的 since
+  // 清窗口外会话的行,而用量刷新给的 since 只有 3 天,整张表每 30 分钟被清到只剩
+  // 3 天内活跃的会话(INV-3297;本机 676 个会话只剩 20 个有行)
   store.deleteSessionCommitsFor(sessions.map((s) => s.id));
-  store.deleteSessionCommitsBefore(since);
 
   const touchedSessionIds = store.listTouchedSessionIds();
   // transcript 目击(全表量级小,一次读入):session → sha 集合
@@ -378,11 +510,12 @@ export async function collectSessionCommits(
   }
 
   // 无 touch 数据的 session:candidate 每 session 封顶(跨 repo 全局,ts 近者优先);
-  // declared 和有文件交集的 candidate 不受限
-  const uncapped = all.filter((row) => row.kind === 'declared' || touchedSessionIds.has(row.sessionId));
+  // declared、witnessed 和有文件交集的 candidate 不受限(witnessed 此前被一起封顶,
+  // INV-3297)
+  const uncapped = all.filter((row) => row.kind !== 'candidate' || touchedSessionIds.has(row.sessionId));
   const cappedBySession = new Map<string, SessionCommit[]>();
   for (const row of all) {
-    if (row.kind === 'declared' || touchedSessionIds.has(row.sessionId)) continue;
+    if (row.kind !== 'candidate' || touchedSessionIds.has(row.sessionId)) continue;
     const list = cappedBySession.get(row.sessionId) ?? [];
     list.push(row);
     cappedBySession.set(row.sessionId, list);
@@ -393,6 +526,9 @@ export async function collectSessionCommits(
     capped.push(...rows.slice(0, CANDIDATE_PER_SESSION_MAX));
   }
   const rows = [...uncapped, ...capped];
+  const sessionsById = new Map(allSessions.map((session) => [session.id, session] as const));
+  rows.push(...landOutOfWindowWitnesses(store, git, sessionsById, new Set(sessions.map((s) => s.id)), now, options.git === undefined));
   store.upsertSessionCommits(rows);
+  if (firstPass) store.setMaintenanceState(RETENTION_BACKFILL_STATE_KEY, 'done');
   return rows.length;
 }

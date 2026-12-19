@@ -4003,11 +4003,14 @@ export class Store {
     }
   }
 
-  /** 清掉已滚出扫描窗口的 session 的归因行(它们不会再被重算,留着只会腐烂)。 */
-  deleteSessionCommitsBefore(since: number): void {
-    this.db.query(
-      'DELETE FROM session_commits WHERE session_id IN (SELECT id FROM sessions WHERE updated_at < ?)',
-    ).run(since);
+  /**
+   * 已落表的 declared / witnessed 行(session, sha):窗口外目击补落据此判断哪些目击
+   * 还没落地(INV-3297)。declared 也算已落地——补落写的是 witnessed,不能把更高档的
+   * 声明覆盖掉;candidate 不算,补落会把它们升到 witnessed。
+   */
+  listNonCandidateSessionCommitShas(): Array<{ sessionId: string; sha: string }> {
+    return this.db.query("SELECT session_id AS sessionId, sha FROM session_commits WHERE kind <> 'candidate'")
+      .all() as Array<{ sessionId: string; sha: string }>;
   }
 
   listSessionCommits(sessionId?: string): SessionCommit[] {

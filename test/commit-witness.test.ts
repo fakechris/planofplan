@@ -35,6 +35,28 @@ describe('isGitCommitCommand', () => {
     expect(isGitCommitCommand('git show HEAD~1')).toBe(false);
     expect(isGitCommitCommand('echo git commit')).toBe(false);
   });
+
+  test('换行分隔的命令逐行判定(INV-3297)', () => {
+    expect(isGitCommitCommand('set -e\ngit add .\ngit commit -m "feat: x"\ngit push')).toBe(true);
+    expect(isGitCommitCommand('cd /repo\ngit commit -am "feat: y"')).toBe(true);
+    expect(isGitCommitCommand('set -e\ngit add .\ngit push')).toBe(false);
+    expect(isGitCommitCommand('git log --oneline\ngit status\ngit push')).toBe(false);
+  });
+
+  test('heredoc 正文里的 git commit 只是被写入的文本,不算命令', () => {
+    expect(isGitCommitCommand('cat > docs/release.md <<\'EOF\'\n## 发版步骤\n\ngit commit -m "chore: release"\ngit push\nEOF')).toBe(false);
+    expect(isGitCommitCommand('cat > notes.md <<EOF\ngit commit -m x && git push\nEOF')).toBe(false);
+    expect(isGitCommitCommand('tee deploy.sh <<"SH"\nset -e\ngit commit -am release\nSH')).toBe(false);
+  });
+
+  test('heredoc 之外的命令照常判定:commit message heredoc、缩进终止符、正文之后还有 commit', () => {
+    expect(isGitCommitCommand('git commit -F - <<\'EOF\'\nfeat: x\n\nbody\nEOF')).toBe(true);
+    expect(isGitCommitCommand('cat > a.txt <<-EOF\n\tgit commit -m doc\n\tEOF\ngit commit -m real')).toBe(true);
+    expect(isGitCommitCommand('python3 - <<\'PY\'\nprint("git commit -m x")\nPY\ngit status')).toBe(false);
+    // 同一行开两个 heredoc:两段正文都跳过
+    expect(isGitCommitCommand('cat <<A <<B\ngit commit -m first\nA\ngit commit -m second\nB\ngit commit -m third')).toBe(true);
+    expect(isGitCommitCommand('cat <<A <<B\ngit commit -m first\nA\ngit commit -m second\nB\ngit status')).toBe(false);
+  });
 });
 
 describe('claude 目击提取(配对制)', () => {
@@ -232,6 +254,70 @@ describe('codex custom_tool_call(exec)形态', () => {
       },
     }, p);
     expect(result[0]?.sha).toBe('1a2b3c4d5e');
+  });
+});
+
+describe('codex exec 脚本的 cmd 形态(INV-3297:键不带引号 / 模板串 / 多次 exec)', () => {
+  const call = (callId: string, input: string) => ({
+    type: 'response_item', timestamp: '2026-11-17T09:00:01.000Z',
+    payload: { type: 'custom_tool_call', call_id: callId, name: 'exec', input },
+  });
+  const outputOf = (callId: string, text: string) => ({
+    type: 'response_item', timestamp: '2026-11-17T09:00:02.000Z',
+    payload: { type: 'custom_tool_call_output', call_id: callId, output: [{ type: 'input_text', text }] },
+  });
+
+  test('对象字面量的键不带引号:cmd:"…"(2026-11 实测主形态)', () => {
+    const p = pairing();
+    commitWitnessesFromRecord('codex', 'codex:s3', call('c1', 'text(await tools.exec_command({cmd:"git add a.ts; git commit -m \\"feat: bare key\\""}))'), p);
+    expect(p.get('c1')).toBe(1);
+    const result = commitWitnessesFromRecord('codex', 'codex:s3', outputOf('c1', '[main 0a1b2c3d4e] feat: bare key\n 1 file changed'), p);
+    expect(result).toEqual([{ sessionId: 'codex:s3', sha: '0a1b2c3d4e', ts: Date.parse('2026-11-17T09:00:02.000Z') }]);
+  });
+
+  test('反引号模板串:真实换行、heredoc、workdir 前缀;分块 JSON 输出里取 sha', () => {
+    const p = pairing();
+    commitWitnessesFromRecord('codex', 'codex:s3', call('c2', `text(await tools.exec_command({workdir:load('w'),cmd:\`git add -- backend/app/models.py frontend/src/App.vue && git commit -m 'Keep lead account navigation consistent'
+git status --short --branch
+tail -6 /tmp/acdim-vitest-final.log\`}))
+`), p);
+    expect(p.get('c2')).toBe(1);
+    const result = commitWitnessesFromRecord('codex', 'codex:s3', outputOf('c2', JSON.stringify([
+      { type: 'input_text', text: 'Script completed\nWall time 0.4 seconds\nOutput:\n' },
+      { type: 'input_text', text: JSON.stringify({ chunk_id: '26aad6', exit_code: 0, output: '[fix/account-analysis-dimensions 7c9be668] Keep lead account navigation consistent and verify revenue report grouping\n 7 files changed, 185 insertions(+), 108 deletions(-)\n' }) },
+    ])), p);
+    expect(result).toEqual([{ sessionId: 'codex:s3', sha: '7c9be668', ts: Date.parse('2026-11-17T09:00:02.000Z') }]);
+  });
+
+  test('多行脚本首段不是 git;set -e\\ngit add\\ngit commit 也能认', () => {
+    const p = pairing();
+    commitWitnessesFromRecord('codex', 'codex:s3', call('c3', 'text(await tools.exec_command({cmd:`set -e\ngit add .\ngit commit -qm "fix(bash): quiet commit"\n/opt/homebrew/bin/python3.11 scripts/gitlab_mr.py create --push`}))'), p);
+    expect(p.get('c3')).toBe(1);
+  });
+
+  test('模板串里的 \\n 转义解成换行;单引号形态;一个脚本多次 exec_command 全部检查', () => {
+    const p = pairing();
+    commitWitnessesFromRecord('codex', 'codex:s3', call('c4', 'text(await tools.exec_command({cmd:`git add .\\ngit commit -m "tpl escape"`}))'), p);
+    expect(p.get('c4')).toBe(1);
+    p.clear();
+    commitWitnessesFromRecord('codex', 'codex:s3', call('c5', "text(await tools.exec_command({cmd:'git commit -m \\'single\\''}))"), p);
+    expect(p.get('c5')).toBe(1);
+    p.clear();
+    // 第一次 exec 不是 commit,第二次才是
+    commitWitnessesFromRecord('codex', 'codex:s3', call('c6', 'const a = await tools.exec_command({cmd:"git status"});\nconst b = await tools.exec_command({cmd:"git add . && git commit -m \\"second\\""});\ntext(a);'), p);
+    expect(p.get('c6')).toBe(1);
+    p.clear();
+    commitWitnessesFromRecord('codex', 'codex:s3', call('c7', 'const a = await tools.exec_command({cmd:"git status"});\nconst b = await tools.exec_command({cmd:"git diff --stat"});'), p);
+    expect(p.size).toBe(0);
+  });
+
+  test('模板串里 heredoc 正文的 git commit 不登记', () => {
+    const p = pairing();
+    commitWitnessesFromRecord('codex', 'codex:s3', call('c8', `text(await tools.exec_command({cmd:\`cat > docs/commit.md <<'EOF'
+git commit -m "example"
+EOF\`}))
+`), p);
+    expect(p.size).toBe(0);
   });
 });
 
