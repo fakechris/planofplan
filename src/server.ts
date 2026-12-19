@@ -1664,6 +1664,10 @@ export function createServer(store: Store, scheduler: Scheduler, cfg: AppConfig,
       : [...cfg.plans, next];
     savePlansConfig(cfg.plans);
     store.syncPlan(next);
+    // enabled 是运行时字段(启动同步以库为准,syncPlan 不写):显式保存必须落库,
+    // 否则调度器照旧轮询——设置页「停用」曾只改了 config.json(INV-3292)
+    store.updatePlanRuntime(next.slug, { enabled: next.enabled });
+    scheduler.syncPlanEnabled(next.slug);
     return c.json({ ok: true, plans: cfg.plans });
   });
 
@@ -1675,6 +1679,7 @@ export function createServer(store: Store, scheduler: Scheduler, cfg: AppConfig,
     cfg.plans = cfg.plans.filter((plan) => plan.slug !== slug);
     savePlansConfig(cfg.plans);
     store.deletePlan(slug);
+    scheduler.syncPlanEnabled(slug);
     return c.json({ ok: true, plans: cfg.plans });
   });
 
@@ -2015,6 +2020,7 @@ export function createServer(store: Store, scheduler: Scheduler, cfg: AppConfig,
       return c.json({ ok: false, error: 'enabled 必须是 boolean' }, 400);
     }
     store.updatePlanRuntime(slug, { enabled: body.enabled });
+    scheduler.syncPlanEnabled(slug);
     return c.json({ ok: true, enabled: body.enabled });
   });
 
