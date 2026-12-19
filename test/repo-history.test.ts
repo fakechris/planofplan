@@ -540,6 +540,92 @@ describe('L0 文件扫描、增量缓存、HTTP API 与只读 MCP repo_history',
     }
   });
 
+  test('heredoc 写文件成为带文本的写事件,进入 hunk 匹配(INV-3296)', () => {
+    const tmp = mkdtempSync(join(tmpdir(), 'pop-scan-heredoc-'));
+    try {
+      const claudeLines = [
+        'export function claudeWrittenPipelineStepOne(input: string): string {',
+        '  const normalizedClaudePayload = sanitizePayloadStrictly(input);',
+        '  const claudeStageTwoResult = transformStageTwo(normalizedClaudePayload);',
+        '  const claudeStageThreeResult = verifyInvariantStageThree(claudeStageTwoResult);',
+        '  const claudeFinalOutput = serializeFinalStageOutput(claudeStageThreeResult);',
+        '  return claudeFinalOutput;',
+      ];
+      const bash = (id: string, at: string, command: string) => JSON.stringify({
+        type: 'assistant', uuid: id, timestamp: at,
+        message: { model: 'claude-opus-5-5', content: [{ type: 'tool_use', id, name: 'Bash', input: { command } }] },
+      });
+      const claudeFile = join(tmp, 'claude-heredoc.jsonl');
+      writeFileSync(claudeFile, [
+        JSON.stringify({ type: 'user', uuid: 'u0', message: { content: '用 heredoc 写一个 pipeline 模块并提交' } }),
+        bash('t1', '2026-11-20T10:00:00Z', `cat > src/pipeline.ts <<'EOF'\n${claudeLines.join('\n')}\nEOF`),
+        // commit message 的 heredoc、喂给解释器的 heredoc:不是写文件
+        bash('t2', '2026-11-20T10:01:00Z', "git add -A && git commit -q -F - <<'EOF'\nfeat: heredoc module\n\nWrites the pipeline through a heredoc.\nEOF"),
+        bash('t3', '2026-11-20T10:02:00Z', "python3 - <<'PY'\nprint('generated helper line of code')\nPY"),
+        bash('t4', '2026-11-20T10:03:00Z', "tee docs/pipeline.md <<'EOF'\n# Pipeline documentation written through tee\nEOF"),
+      ].join('\n') + '\n');
+      const codexFile = join(tmp, 'rollout-heredoc.jsonl');
+      writeFileSync(codexFile, [
+        JSON.stringify({ type: 'turn_context', timestamp: '2026-11-20T10:05:00Z', payload: { model: 'gpt-6.1-sol' } }),
+        JSON.stringify({
+          type: 'response_item', timestamp: '2026-11-20T10:06:00Z',
+          payload: {
+            type: 'custom_tool_call', name: 'exec', call_id: 'c1',
+            input: "text(await tools.exec_command({cmd:`cat > src/validator.ts <<'EOF'\nexport function codexHeredocValidatorLineOne(): boolean {\n  return verifyCodexHeredocWrittenBlock();\n}\nEOF`}))",
+          },
+        }),
+        JSON.stringify({
+          type: 'response_item', timestamp: '2026-11-20T10:07:00Z',
+          payload: {
+            type: 'function_call', name: 'shell', call_id: 'c2',
+            arguments: JSON.stringify({ command: ['bash', '-lc', "cat <<'EOF' > src/cfg.json\n{\"heredocKey\": \"writtenByCodexShell\"}\nEOF"] }),
+          },
+        }),
+      ].join('\n') + '\n');
+
+      const byBase = buildFileSuffixMatcher(['src/pipeline.ts', 'docs/pipeline.md', 'src/validator.ts', 'src/cfg.json']);
+      const ctx = createScanContext('repo', byBase);
+      scanSessionFileIntoContext('claude', claudeFile, false, ctx);
+      scanSessionFileIntoContext('codex', codexFile, false, ctx);
+
+      const allWrites = [...ctx.writesByFile.values()].flat();
+      // 只有 4 次真正的文件写入;commit message 与 python 的 heredoc 没有产生写事件
+      expect(allWrites.map((w) => [w.provider, w.tool]).sort()).toEqual([
+        ['claude', 'heredoc'], ['claude', 'heredoc'], ['codex', 'heredoc'], ['codex', 'heredoc'],
+      ]);
+      const claudeWrite = ctx.writesByFile.get('src/pipeline.ts')!;
+      expect(claudeWrite).toHaveLength(1);
+      expect([...claudeWrite[0]!.lines]).toEqual(claudeLines.map((line) => line.trim().replace(/\s+/g, ' ')));
+      expect(ctx.writesByFile.get('docs/pipeline.md')?.[0]?.lines.has('# Pipeline documentation written through tee')).toBe(true);
+      const codexWrite = ctx.writesByFile.get('src/validator.ts')![0]!;
+      expect(codexWrite.model).toBe('gpt-6.1-sol');
+      expect(codexWrite.lines.has('export function codexHeredocValidatorLineOne(): boolean {')).toBe(true);
+      expect(codexWrite.lines.has('return verifyCodexHeredocWrittenBlock();')).toBe(true);
+      expect(ctx.writesByFile.get('src/cfg.json')?.[0]?.lines.has('{"heredocKey": "writtenByCodexShell"}')).toBe(true);
+
+      // 这些行出现在 commit 里:此前只有 bash-write 提示级线索(tier = bash-write),
+      // 现在按行对上,升到 hunk-matched
+      const tCommit = Date.parse('2026-11-20T12:00:00Z');
+      const commits: RawCommitDiff[] = [{
+        sha: SHA_A, authorTs: tCommit, commitTs: tCommit, authorName: 'Chris',
+        subject: 'feat: heredoc module (#11)', body: '', trailers: [], prNumber: 11,
+        files: ['src/pipeline.ts', 'src/cfg.json'],
+        addedByFile: new Map([
+          ['src/pipeline.ts', [...claudeWrite[0]!.lines]],
+          ['src/cfg.json', ['{"heredocKey": "writtenByCodexShell"}']],
+        ]),
+        totalDistLines: 7,
+      }];
+      const res = attributeCommits(REPO_URL, commits, ctx, tCommit + 1_000_000)[0]!;
+      expect(res.tier).toBe('hunk-matched');
+      expect(res.matchedDistLines).toBe(7);
+      expect(res.authors.map((a) => a.provider).sort()).toEqual(['claude', 'codex']);
+      expect(res.sessions.map((s) => s.provider).sort()).toEqual(['claude', 'codex']);
+    } finally {
+      rmSync(tmp, { recursive: true, force: true });
+    }
+  });
+
   test('HTTP POST /api/projects/:id/history/scan: 文件库走单飞子进程派发,不阻塞主线程', async () => {
     const tmp = mkdtempSync(join(tmpdir(), 'pop-rh-sub-'));
     try {

@@ -163,6 +163,8 @@ interface ShellSegment {
   words: string[];
   /** 本段里的 heredoc 在 splitHeredocs().heredocs 里的下标。 */
   heredocs: number[];
+  /** 本段由单个 `|`(或 `|&`)接在前一段后面:前一段的输出是本段的输入。 */
+  pipedFrom: boolean;
 }
 
 /**
@@ -171,11 +173,16 @@ interface ShellSegment {
  */
 function shellSegments(skeleton: string): ShellSegment[] {
   const out: ShellSegment[] = [];
-  let current: ShellSegment = { words: [], heredocs: [] };
+  let current: ShellSegment = { words: [], heredocs: [], pipedFrom: false };
+  let piped = false;
   let heredocCount = 0;
   const flush = (): void => {
-    if (current.words.length > 0) out.push(current);
-    current = { words: [], heredocs: [] };
+    // 没有词的空段不产出,也不吞掉「下一段接在管道后面」这个事实(`|&` 会触发两次)
+    if (current.words.length > 0) {
+      out.push(current);
+      current = { words: [], heredocs: [], pipedFrom: piped };
+    }
+    piped = false;
   };
   let i = 0;
   while (i < skeleton.length) {
@@ -190,6 +197,8 @@ function shellSegments(skeleton: string): ShellSegment[] {
       continue;
     }
     if (ch === '&' || ch === '|') {
+      // 单个 |(或 |&)是管道;|| 与 && 是命令列表
+      piped = ch === '|' && skeleton[i + 1] !== '|';
       flush();
       i += skeleton[i + 1] === ch ? 2 : 1;
       continue;
@@ -510,6 +519,103 @@ export function commitMessagesFromCommand(command: string): CommitMessage[] {
   const { skeleton, heredocs } = splitHeredocs(command);
   const out: CommitMessage[] = [];
   for (const segment of shellSegments(skeleton)) out.push(...messagesOfSegment(segment, heredocs));
+  return out;
+}
+
+/** segment 里去掉 heredoc 定界符、去了引号的词;引号没闭合的词丢弃。 */
+function plainWordsOf(segment: ShellSegment): string[] {
+  const out: string[] = [];
+  for (const raw of segment.words) {
+    if (raw.startsWith('<<')) continue;
+    const word = unquoteWord(raw);
+    if (word) out.push(word.value);
+  }
+  return out;
+}
+
+/** 跳过包装前缀:sudo / env FOO=1 / bash -lc / rtk …,返回第一个真正的命令词的下标。 */
+function skipShellWrappers(words: string[], from: number): number {
+  let k = from;
+  while (k < words.length) {
+    const head = words[k]!;
+    if (SHELL_WRAPPER_WORDS.has(head) || /^[A-Za-z_][A-Za-z0-9_]*=/.test(head)) {
+      k += 1;
+    } else if (/^(?:ba|da|k|z)?sh$/.test(head) && words[k + 1]?.startsWith('-')) {
+      k += 2;
+    } else {
+      break;
+    }
+  }
+  return k;
+}
+
+/** tee 的文件操作数(flag 不算;`--` 之后全是操作数)。 */
+function teeTargets(words: string[], from: number): string[] {
+  const out: string[] = [];
+  let operandsOnly = false;
+  for (let j = from; j < words.length; j += 1) {
+    const word = words[j]!;
+    if (word === '--') {
+      operandsOnly = true;
+    } else if (operandsOnly || !word.startsWith('-')) {
+      out.push(word);
+    }
+  }
+  return out;
+}
+
+/**
+ * 命令里「heredoc 正文被写进文件」的写入:cat > f / cat >> f / tee f / tee -a f,含
+ * cat <<'EOF' > f 与 cat <<'EOF' | tee f。喂给解释器的 heredoc(python3 - <<'PY')、
+ * 作为 commit message 的 heredoc(git commit -F -)、只打印到 stdout 的、写到 /dev/
+ * 下的都不算;经管道交给别的命令改写后再落盘的(sed / sort > f)也不算——文件里的
+ * 已不是 heredoc 原文。正文按原文返回,算不算特征行由调用方决定。
+ */
+export function extractHeredocWrites(command: string): Array<{ filePath: string; body: string }> {
+  if (!command.includes('<<')) return [];
+  const { skeleton, heredocs } = splitHeredocs(command);
+  if (heredocs.length === 0) return [];
+  const out: Array<{ filePath: string; body: string }> = [];
+  const segments = shellSegments(skeleton);
+  for (let index = 0; index < segments.length; index += 1) {
+    const segment = segments[index];
+    if (segment.heredocs.length === 0) continue;
+    const words = plainWordsOf(segment);
+    const headAt = skipShellWrappers(words, 0);
+    const head = words[headAt];
+    if (head !== 'cat' && head !== 'tee') continue;
+    let targets: string[] = [];
+    if (head === 'tee') {
+      targets = teeTargets(words, headAt + 1);
+    } else {
+      for (let j = headAt + 1; j < words.length; j += 1) {
+        const redirect = /^(>{1,2})(.*)$/.exec(words[j]!);
+        if (!redirect) continue;
+        // `> f` 与 `>f` 两种写法;`>&2` 是文件描述符,不是文件
+        if (redirect[2]) {
+          if (!redirect[2].startsWith('&')) targets.push(redirect[2]);
+        } else {
+          const target = words[j + 1];
+          j += 1;
+          if (target && !target.startsWith('&')) targets.push(target);
+        }
+      }
+      // cat <<'EOF' | tee f:正文经管道交给 tee,文件在下一 segment
+      if (targets.length === 0) {
+        const next = segments[index + 1];
+        if (next?.pipedFrom && next.heredocs.length === 0) {
+          const nextWords = plainWordsOf(next);
+          const nextHeadAt = skipShellWrappers(nextWords, 0);
+          if (nextWords[nextHeadAt] === 'tee') targets = teeTargets(nextWords, nextHeadAt + 1);
+        }
+      }
+    }
+    const body = segment.heredocs.map((at) => heredocs[at]!.body).join('\n');
+    for (const target of targets) {
+      if (target.startsWith('/dev/')) continue;
+      out.push({ filePath: target, body });
+    }
+  }
   return out;
 }
 

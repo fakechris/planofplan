@@ -27,6 +27,7 @@ import type {
 } from './types.ts';
 import { canonicalRepoUrl, groupCanonicalProjects, nameOfUrl, repoRefOf } from './repos.ts';
 import { wholeMtimeMs } from './mtime.ts';
+import { extractHeredocWrites, shellCommandsFromRecord } from './commit-witness.ts';
 
 /**
  * 分析器版本:决定缓存的 commit_provenance 行还能不能用(版本不同的重算)。
@@ -46,7 +47,7 @@ const COMMIT_OUT_RE = /\[[^\s\]]+ (?:(?:\(root-commit\)|\(amend\)) )?([0-9a-f]{7
 const TRAILER_RE = /^(Co-authored-by|Harness-Session|Amp-Thread|Generated-By|Assisted-by|Entire-Checkpoint):\s*(.+)$/gim;
 const GH_PR_URL_RE = /github\.com\/[^/\s]+\/([^/\s]+)\/pull\/(\d+)/gi;
 const GH_PR_MERGE_RE = /gh\s+pr\s+merge\s+(\d+)/g;
-const BASH_WRITE_HINT_RE = /(?:sed\s+-i|python3|cat\s+<<|git\s+add|tee\s+)/;
+const BASH_WRITE_HINT_RE = /(?:sed\s+-i|python3|cat\s+(?:<<|>{1,2})|git\s+add|tee\s+)/;
 const FILE_TOKEN_RE = /[A-Za-z0-9_./-]+\.[A-Za-z0-9]{1,8}/g;
 
 const STOP_LINES = new Set([
@@ -571,6 +572,24 @@ function pushBashWriteHint(
   }
 }
 
+/**
+ * heredoc 写文件(cat > f / tee f):正文作为带文本的写事件进入 hunk 匹配(INV-3296)。
+ * 此前这类写入只留 bash-write 提示级线索;Write 工具与 apply_patch 的全文早就参与匹配。
+ */
+function pushHeredocWrites(
+  ctx: ScanContext,
+  provider: string,
+  sessionId: string,
+  isSubagent: boolean,
+  model: string | null,
+  ts: number | null,
+  command: string,
+): void {
+  for (const write of extractHeredocWrites(command)) {
+    pushWrite(ctx, provider, sessionId, isSubagent, model, ts, write.filePath, extractDeltaLines(write.body), 'heredoc');
+  }
+}
+
 function pushPrWitness(ctx: ScanContext, ev: PrWitnessEvent): void {
   let list = ctx.witnessesPr.get(ev.prNumber);
   if (!list) {
@@ -764,6 +783,7 @@ export function scanSessionFileIntoContext(
           } else if (name === 'Bash' && typeof inp.command === 'string') {
             const cmd = inp.command;
             pushBashWriteHint(ctx, 'claude', sid, curModel, ts, cmd);
+            pushHeredocWrites(ctx, 'claude', sid, isSubagent, curModel, ts, cmd);
             if (cmd.includes('git') && cmd.includes('commit') && cid) pendingCommit.add(cid);
             if (cmd.includes('gh pr create') && cid) pendingPr.set(cid, 'pr-create');
             else if (cmd.includes('gh pr merge')) {
@@ -815,7 +835,8 @@ export function scanSessionFileIntoContext(
         || line.includes('gh pr ')
         || (line.includes('_output') && (pendingCommit.size > 0 || pendingPr.size > 0))
         || (!title && i < 40 && line.includes('"user"'))
-        || (line.includes('exec') && BASH_WRITE_HINT_RE.test(line));
+        // 工具调用里的写文件线索(含 heredoc 写文件):调用行才解析,输出行不解析
+        || (line.includes('_call') && !line.includes('_output') && BASH_WRITE_HINT_RE.test(line));
       if (!need) return;
       let obj: Record<string, unknown>;
       try {
@@ -857,6 +878,10 @@ export function scanSessionFileIntoContext(
           }
         }
         pushBashWriteHint(ctx, 'codex', sid, curModel, ts, rawStr);
+        // exec 脚本里的 cmd / shell 的 command 数组:解出命令本身再看 heredoc 写文件
+        for (const { command } of shellCommandsFromRecord('codex', obj)) {
+          pushHeredocWrites(ctx, 'codex', sid, false, curModel, ts, command);
+        }
         if (rawStr.includes('git') && rawStr.includes('commit') && cid) pendingCommit.add(cid);
         if (rawStr.includes('gh pr create') && cid) pendingPr.set(cid, 'pr-create');
         else if (rawStr.includes('gh pr merge')) {
@@ -975,6 +1000,7 @@ export function scanSessionFileIntoContext(
           } else if (nm === 'run_command') {
             const cmd = unq(args.CommandLine);
             if (cmd.includes('git') && cmd.includes('commit')) pendingCommits += 1;
+            pushHeredocWrites(ctx, 'antigravity', sid, false, null, ts, cmd);
           }
         }
       } else if (obj.type === 'GENERIC' && obj.source === 'MODEL' && pendingCommits > 0) {
@@ -1027,6 +1053,7 @@ function scanZcodeSqlite(zcodeDbPath: string, sinceMs: number, ctx: ScanContext)
         if (cmd.includes('git') && cmd.includes('commit') && out) {
           collectShaWitnessesFromText(ctx, out, 'zcode', sid, model, ts);
         }
+        pushHeredocWrites(ctx, 'zcode', sid, false, model, ts, cmd);
       }
       const meta = ctx.sessionMeta.get(sid) ?? { provider: 'zcode', models: new Map(), title: '', isSubagent: false };
       bumpModel(meta.models, model);

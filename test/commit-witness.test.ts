@@ -11,6 +11,7 @@ import {
   commitMessageWitnessesFromRecord,
   commitWitnessesFromRecord,
   execCommandsFromScript,
+  extractHeredocWrites,
   isGitCommitCommand,
   witnessMatchesSha,
   type WitnessPairing,
@@ -174,6 +175,59 @@ describe('commitMessagesFromCommand(INV-3296:命令里的 commit message 全文)
       execCommandsFromScript("tools.exec_command({workdir:load('w'),cmd:`git commit -q -F - <<'EOF'\nfeat: template\n\n正文\nEOF`})")
         .flatMap(commitMessagesFromCommand),
     ).toEqual(one('feat: template', '正文'));
+  });
+});
+
+describe('extractHeredocWrites(INV-3296:heredoc 正文被写进文件)', () => {
+  test('cat > f / cat >> f / cat <<EOF > f / tee f / tee -a f / cat <<EOF | tee f', () => {
+    expect(extractHeredocWrites("cat > docs/release.md <<'EOF'\n# Release v1\n\nSteps here\nEOF")).toEqual([
+      { filePath: 'docs/release.md', body: '# Release v1\n\nSteps here' },
+    ]);
+    expect(extractHeredocWrites("cat <<'EOF' >> src/notes.txt\nappended line\nEOF")).toEqual([
+      { filePath: 'src/notes.txt', body: 'appended line' },
+    ]);
+    expect(extractHeredocWrites("cat >src/glued.txt <<'EOF'\nglued redirect\nEOF")).toEqual([
+      { filePath: 'src/glued.txt', body: 'glued redirect' },
+    ]);
+    expect(extractHeredocWrites("tee src/config.json <<'EOF'\n{\"a\": 1}\nEOF")).toEqual([
+      { filePath: 'src/config.json', body: '{"a": 1}' },
+    ]);
+    expect(extractHeredocWrites("tee -a docs/log.md <<'EOF'\nentry\nEOF")).toEqual([
+      { filePath: 'docs/log.md', body: 'entry' },
+    ]);
+    expect(extractHeredocWrites("cat <<'EOF' | tee docs/piped.md\npiped body\nEOF")).toEqual([
+      { filePath: 'docs/piped.md', body: 'piped body' },
+    ]);
+    // <<- 形式:每行开头的 tab 不属于正文;包装前缀照常剥掉
+    expect(extractHeredocWrites("sudo tee docs/indented.md <<-'EOF'\n\tindented body line\n\tEOF")).toEqual([
+      { filePath: 'docs/indented.md', body: 'indented body line' },
+    ]);
+    expect(extractHeredocWrites("bash -lc cat <<'EOF' > src/joined.txt\njoined words\nEOF")).toEqual([
+      { filePath: 'src/joined.txt', body: 'joined words' },
+    ]);
+  });
+
+  test('一条命令里多次写入各自产出', () => {
+    expect(extractHeredocWrites(
+      "cat > docs/a.md <<'EOF'\nfirst body\nEOF\ncat >> docs/b.md <<'EOF'\nsecond body\nEOF",
+    )).toEqual([
+      { filePath: 'docs/a.md', body: 'first body' },
+      { filePath: 'docs/b.md', body: 'second body' },
+    ]);
+  });
+
+  test('不是写文件的 heredoc:commit message、喂给解释器、只打印、/dev/null、经管道被别的命令改写', () => {
+    expect(extractHeredocWrites("git commit -q -F - <<'EOF'\nfeat: x\nEOF")).toEqual([]);
+    expect(extractHeredocWrites("python3 - <<'PY'\nprint('hi')\nPY")).toEqual([]);
+    expect(extractHeredocWrites("bash <<'EOF'\necho hi\nEOF")).toEqual([]);
+    expect(extractHeredocWrites("cat <<'EOF'\njust prints\nEOF")).toEqual([]);
+    expect(extractHeredocWrites("cat <<'EOF' > /dev/null\nnothing\nEOF")).toEqual([]);
+    expect(extractHeredocWrites("cat <<'EOF' | sed 's/a/b/' > docs/changed.md\nwill be rewritten\nEOF")).toEqual([]);
+    expect(extractHeredocWrites('git add docs/a.md && git status')).toEqual([]);
+    // 同一条命令里的 commit message heredoc 不产出,写文件的 heredoc 产出
+    expect(extractHeredocWrites(
+      "cat > docs/a.md <<'EOF'\nwritten\nEOF\ngit add docs/a.md && git commit -q -F - <<'EOF'\nfeat: a\nEOF",
+    )).toEqual([{ filePath: 'docs/a.md', body: 'written' }]);
   });
 });
 
@@ -614,6 +668,51 @@ describe('解析器版本升级后存量会话补齐目击(INV-3297 修复的落
       });
       expect(store.listCommitWitnesses()).toEqual([
         expect.objectContaining({ sessionId: sessionKey('codex', codexId), sha: '0a1b2c3d4e' }),
+      ]);
+    } finally {
+      rmSync(root, { recursive: true, force: true });
+    }
+  }, 25_000);
+
+  test('已发布的 v15 水位同样算过期:存量会话重新解析后补出 commit message 目击(INV-3296)', async () => {
+    const root = mkdtempSync(join(tmpdir(), 'pop-witness-msg-bump-'));
+    try {
+      const dir = join(root, 'claude', 'projects', '-repo');
+      mkdirSync(dir, { recursive: true });
+      const file = join(dir, `${UUID}.jsonl`);
+      writeFileSync(file, [
+        JSON.stringify({
+          type: 'assistant', uuid: 'a1', timestamp: '2026-11-17T09:00:00.000Z',
+          message: { content: [{ type: 'tool_use', id: 'toolu_1', name: 'Bash', input: { command: 'git commit -q -m "feat: quiet before bump"' } }] },
+        }),
+      ].join('\n') + '\n');
+      const store = openMemoryDb();
+      // v15 已经解析过这个文件(那时还没有消息目击):水位其它字段都对得上
+      const stat = statSync(file);
+      store.upsertSessionIndexState({
+        path: file, mtimeMs: wholeMtimeMs(stat), size: stat.size, parsedBytes: stat.size, lines: 1, parserVersion: 15,
+      });
+      expect(store.listCommitMessageWitnesses()).toHaveLength(0);
+      await collectSessionCatalog(store, {
+        claudeRoots: [join(root, 'claude', 'projects')],
+        codexRoot: join(root, 'codex'),
+        grokRoot: join(root, 'grok'),
+        dshRoot: join(root, 'dsh'),
+        kimiRoot: join(root, 'kimi'),
+        droidRoot: join(root, 'factory'),
+        zcodeRoot: join(root, 'zcode'),
+        antigravityRoot: join(root, 'antigravity'),
+        opencodeRoot: join(root, 'opencode'),
+        ampRoot: join(root, 'amp'),
+        workbuddyRoot: join(root, 'workbuddy'),
+        doubaoRoot: join(root, 'doubao'),
+        minimaxCodeRoot: join(root, 'minimax-code'),
+        devinRoot: join(root, 'missing-devin'),
+        since: Date.now() - 86_400_000,
+        until: Date.now() + 86_400_000,
+      });
+      expect(store.listCommitMessageWitnesses()).toEqual([
+        { sessionId: SESSION_ID, subject: 'feat: quiet before bump', body: '', ts: Date.parse('2026-11-17T09:00:00.000Z') },
       ]);
     } finally {
       rmSync(root, { recursive: true, force: true });
