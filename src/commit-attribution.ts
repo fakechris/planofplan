@@ -588,7 +588,7 @@ function landOutOfWindowWitnesses(
       missesChanged = true;
     }
   }
-  // 目击行已不存在的键一并清掉(被保留期清理或随 session 级联删除)
+  // 目击行已不存在的键一并清掉(随 session 级联删除;目击不随消息保留期裁剪,INV-3331)
   for (const key of misses.keys()) {
     if (!liveKeys.has(key)) {
       misses.delete(key);

@@ -226,6 +226,68 @@ describe('库维护:孤儿水位与保留期', () => {
       rmSync(root, { recursive: true, force: true });
     }
   });
+
+  test('保留期外的 commit 目击不被裁剪:目击随目录行保留,deleteSession 才级联删除(INV-3331)', async () => {
+    const root = mkdtempSync(join(tmpdir(), 'pop-prune-witness-'));
+    try {
+      const { store } = seed(root);
+      await collectSessionCatalog(store, makeRoots(root));
+      const at = Date.now() - 100 * 86_400_000;
+      store.upsertSessionCommitWitnesses([{ sessionId: SESSION_ID, sha: 'ab'.repeat(4), ts: at }]);
+      store.upsertSessionCommitMessageWitnesses([{ sessionId: SESSION_ID, subject: 'feat: old work', body: '', ts: at }]);
+      store.db.exec('UPDATE sessions SET updated_at = ? WHERE id = ?', [at, SESSION_ID]);
+      await collectSessionCatalog(store, makeRoots(root, { messageRetentionDays: 30 }));
+      expect(store.countSessionMessages(SESSION_ID)).toBe(0); // 消息照旧按保留期裁
+      expect(store.listCommitWitnesses().filter((w) => w.sessionId === SESSION_ID)).toHaveLength(1);
+      expect(store.listCommitMessageWitnesses().filter((w) => w.sessionId === SESSION_ID)).toHaveLength(1);
+      store.deleteSession(SESSION_ID);
+      expect(store.listCommitWitnesses().filter((w) => w.sessionId === SESSION_ID)).toHaveLength(0);
+      expect(store.listCommitMessageWitnesses().filter((w) => w.sessionId === SESSION_ID)).toHaveLength(0);
+    } finally {
+      rmSync(root, { recursive: true, force: true });
+    }
+  });
+
+  test('60–90 天前更新过、有 witnessed 行的会话:经 90 天启动窗口重算后仍是 witnessed(INV-3331)', async () => {
+    const root = mkdtempSync(join(tmpdir(), 'pop-prune-recompute-'));
+    const SHA_X = 'ab'.repeat(20);
+    const SHA_Y = 'cd'.repeat(20);
+    const SUBJECT = 'feat: old quiet work';
+    const url = 'git@example.com:org/repo.git';
+    try {
+      const { store } = seed(root);
+      await collectSessionCatalog(store, makeRoots(root));
+      // 会话 75 天前活跃:当时算好的强证据行与对应的目击(sha 目击 + commit message 目击)
+      const at = Date.now() - 75 * 86_400_000;
+      const commitAt = new Date(at - 1_800_000).toISOString();
+      store.db.exec('UPDATE sessions SET started_at = ?, updated_at = ? WHERE id = ?', [at - 3_600_000, at, SESSION_ID]);
+      store.replaceSessionRepos(SESSION_ID, [{
+        sessionId: SESSION_ID, role: 'work', url, root: '/repo', name: 'repo', evidenceKind: 'observed',
+      }]);
+      store.upsertSessionCommitWitnesses([{ sessionId: SESSION_ID, sha: SHA_X.slice(0, 8), ts: at - 1_800_000 }]);
+      store.upsertSessionCommitMessageWitnesses([{ sessionId: SESSION_ID, subject: SUBJECT, body: '', ts: at - 1_800_000 }]);
+      store.upsertSessionCommits([
+        { sessionId: SESSION_ID, repo: url, sha: SHA_X, kind: 'witnessed', ts: at - 1_800_000, summary: 'feat: old work', fileOverlap: false, evidence: 'sha' },
+        { sessionId: SESSION_ID, repo: url, sha: SHA_Y, kind: 'witnessed', ts: at - 1_800_000, summary: SUBJECT, fileOverlap: false, evidence: 'message' },
+      ]);
+      const commit = (sha: string, subject: string): string => [sha, commitAt, commitAt, subject, ''].join('\0') + '\0';
+      const git = (args: string[]): string => {
+        if (args.includes('show')) return `${SHA_X}\n${commitAt}\nfeat: old work`;
+        if (args.includes('--fixed-strings')) return commit(SHA_Y, SUBJECT);
+        if (args.includes('--no-walk=unsorted')) return commit(SHA_Y, SUBJECT);
+        if (args.includes('log')) return `${commit(SHA_X, 'feat: old work')}${commit(SHA_Y, SUBJECT)}`;
+        if (args.includes('branch')) return '';
+        throw new Error(`unexpected git call: ${args.join(' ')}`);
+      };
+      // daemon 重启:启动扫描按 90 天窗口重算(大于 60 天的默认保留期)
+      await collectSessionCatalog(store, makeRoots(root, { since: Date.now() - 90 * 86_400_000, git }));
+      expect(store.listSessionCommits(SESSION_ID).map((row) => [row.sha, row.kind, row.evidence ?? null]).sort()).toEqual([
+        [SHA_X, 'witnessed', 'sha'], [SHA_Y, 'witnessed', 'message'],
+      ]);
+    } finally {
+      rmSync(root, { recursive: true, force: true });
+    }
+  });
 });
 
 describe('写入失败不推进水位(INV-903)', () => {

@@ -203,6 +203,18 @@ planofplan hook install          # 卸载:planofplan hook uninstall
 级证据。daemon 不在/查不到 session 时静默跳过，绝不阻塞提交；merge/squash
 模式不盖章；已有别人的 prepare-commit-msg 时拒绝安装。
 
+## commit 归因的证据来源与保留
+
+`session_commits` 的 witnessed 行按 `evidence` 列区分来源：`trailer`（commit message
+里的 `Harness-Session` 声明）、`sha`（transcript 里目击到的 commit 输出）、`message`
+（transcript 里写明的 commit message 与 git 历史按「消息相同 + 时间窗 + 窗内唯一」对上）。
+
+两张目击表（`session_commit_witnesses` / `session_commit_message_witnesses`）是从 L0
+派生的小表，随会话目录行保留，**不随消息保留期裁剪**（`PLANOFPLAN_MESSAGE_RETENTION_DAYS`，
+默认 60 天，只管消息 / 文件 touch / 水位）；只有会话被删除时才级联删除。这样任何窗口
+的归因重算都能复现强证据——此前目击跟着消息一起按 60 天裁，而 daemon 启动扫描按
+90 天重算，60–90 天前会话的 witnessed 行每次重启都会降成 candidate（INV-3331）。
+
 ## macOS menubar app
 
 构建并安装到唯一运行位置 `/Applications/planofplan.app`：

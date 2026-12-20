@@ -2750,6 +2750,11 @@ export class Store {
    * 消息保留期清理:窗口外的 session 删消息/touch/水位,目录行保留(元数据便宜,
    * 图谱/谱系还要用)。水位必须同步删——否则 session 恢复续写时按水位追加会
    * 以为旧行还在索引里。返回清理的 session 数。
+   *
+   * commit 目击(sha / 消息)不在这里裁(INV-3331):它们是从 L0 派生的小表,随目录行
+   * 保留,只有 deleteSession 级联删除。此前跟着消息一起按 60 天裁,而 daemon 启动
+   * 扫描按 90 天重算——60–90 天前会话的目击先被删、行再被清掉重算,witnessed 每次
+   * 重启都降成 candidate。
    */
   pruneSessionDataBefore(cutoffMs: number): number {
     const stale = (this.db.query(
@@ -2760,8 +2765,6 @@ export class Store {
       for (const row of stale) {
         this.deleteSessionMessages(row.id);
         this.deleteSessionTouches(row.id);
-        this.db.query('DELETE FROM session_commit_witnesses WHERE session_id = ?').run(row.id);
-        this.db.query('DELETE FROM session_commit_message_witnesses WHERE session_id = ?').run(row.id);
       }
       this.deleteByPaths('DELETE FROM session_index_state WHERE path IN', stale.map((r) => r.source_file));
     });
