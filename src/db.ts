@@ -543,6 +543,14 @@ export class Store {
   /** 简易嵌套事务:外层已开事务时直接执行,避免嵌套 BEGIN 报错。 */
   private txDepth = 0;
 
+  /**
+   * 当前是否在 withTransaction 里。调用方据此把「分块落库」之类的大写入挪到
+   * 事务外(INV-3309):落进别人的事务里虽然能跑,但那一批回滚时会连带丢掉。
+   */
+  get inTransaction(): boolean {
+    return this.txDepth > 0;
+  }
+
   /** BEGIN 的自愈版(INV-2010):BUSY 等原因打断上一轮 ROLLBACK 时,连接会
    * 残留未结事务,此后每次 BEGIN 都报 "cannot start a transaction within a
    * transaction"(旧日志 11135 次,直到进程重启才恢复)。这里先 ROLLBACK
@@ -562,6 +570,12 @@ export class Store {
     }
   }
 
+  /**
+   * Store 的事务一律走这里:可重入(外层已开事务时直接执行)、BEGIN 自愈。
+   * 不要直接 db.exec('BEGIN')——一旦被外层事务包住就是 "cannot start a
+   * transaction within a transaction"(INV-3309:replaceSessionRepos 被目录行
+   * flush 带进 zcode 分块事务,旧日志 5 万次报错,zcode 会话索引成批丢失)。
+   */
   withTransaction<T>(work: () => T): T {
     if (this.txDepth > 0) return work();
     this.beginSelfHealing();
@@ -1755,14 +1769,7 @@ export class Store {
 
   upsertUsageRecords(records: UsageRecord[]): void {
     if (records.length === 0) return;
-    this.db.exec('BEGIN');
-    try {
-      this.writeUsageRecords(records, Date.now());
-      this.db.exec('COMMIT');
-    } catch (error) {
-      this.db.exec('ROLLBACK');
-      throw error;
-    }
+    this.withTransaction(() => this.writeUsageRecords(records, Date.now()));
   }
 
   private writeUsageRecords(records: UsageRecord[], updatedAt: number): void {
@@ -1838,15 +1845,10 @@ export class Store {
   }
 
   clearLocalUsageRecords(): void {
-    this.db.exec('BEGIN');
-    try {
+    this.withTransaction(() => {
       this.db.exec(`DELETE FROM usage_records WHERE source = 'local'`);
       this.db.exec(`DELETE FROM usage_scan_files`);
-      this.db.exec('COMMIT');
-    } catch (error) {
-      this.db.exec('ROLLBACK');
-      throw error;
-    }
+    });
   }
 
   getUsageScanFiles(provider?: string): UsageScanFile[] {
@@ -1896,8 +1898,7 @@ export class Store {
     }>,
   ): void {
     if (files.length === 0) return;
-    this.db.exec('BEGIN');
-    try {
+    this.withTransaction(() => {
       // 只删本次扫描窗口内的记录：轻量扫描（如启动时 3 天窗口）不应抹掉
       // 该文件更早的历史记录。
       const deleteRecords = this.db.query(
@@ -1931,11 +1932,7 @@ export class Store {
           item.cursorJson ?? null,
         );
       }
-      this.db.exec('COMMIT');
-    } catch (error) {
-      this.db.exec('ROLLBACK');
-      throw error;
-    }
+    });
   }
 
   replaceUsageRecordsForFile(
@@ -1953,8 +1950,7 @@ export class Store {
     parsedBytes: number,
     cursorJson: string,
   ): void {
-    this.db.exec('BEGIN');
-    try {
+    this.withTransaction(() => {
       if (records.length > 0) this.writeUsageRecords(records, Date.now());
       this.db.query(
         `INSERT INTO usage_scan_files (
@@ -1978,11 +1974,7 @@ export class Store {
         parsedBytes,
         cursorJson,
       );
-      this.db.exec('COMMIT');
-    } catch (error) {
-      this.db.exec('ROLLBACK');
-      throw error;
-    }
+    });
   }
 
   quotaAlertKeys(): string[] {
@@ -2375,16 +2367,11 @@ export class Store {
        SET input_tokens = ?, output_tokens = ?, total_tokens = ?, estimated_cost_usd = ?
        WHERE id = ?`,
     );
-    this.db.exec('BEGIN');
-    try {
+    this.withTransaction(() => {
       for (const patch of patches) {
         stmt.run(patch.inputTokens, patch.outputTokens, patch.totalTokens, patch.estimatedCostUsd, patch.id);
       }
-      this.db.exec('COMMIT');
-    } catch (error) {
-      this.db.exec('ROLLBACK');
-      throw error;
-    }
+    });
   }
 
   listSessionRows(): SessionRecord[] {
@@ -2449,8 +2436,7 @@ export class Store {
   }
 
   replaceSessionRepos(sessionId: string, repos: SessionRepo[]): void {
-    this.db.exec('BEGIN');
-    try {
+    this.withTransaction(() => {
       this.db.query('DELETE FROM session_repos WHERE session_id = ?').run(sessionId);
       const stmt = this.db.query(
         `INSERT INTO session_repos (session_id, role, url, root, name, evidence_kind, first_seq)
@@ -2467,11 +2453,7 @@ export class Store {
           repo.firstSeq ?? null,
         );
       }
-      this.db.exec('COMMIT');
-    } catch (error) {
-      this.db.exec('ROLLBACK');
-      throw error;
-    }
+    });
   }
 
   listSessionRepos(sessionId?: string): SessionRepo[] {
@@ -3442,8 +3424,7 @@ export class Store {
     const now = Date.now();
     const existing = this.db.query('SELECT status FROM experience_nodes WHERE id = ?').get(node.id) as { status: string } | undefined;
     if (existing?.status === 'active') return { action: 'unchanged', id: node.id };
-    try {
-      this.db.exec('BEGIN');
+    this.withTransaction(() => {
       // 先让位:同自然键(含 repo 维度,INV-2186:跨仓需求各仓一行)的当前
       // active 行标 superseded(superseded 不删除)。必须先让位再激活/插入
       // ——部分唯一索引逐语句生效,顺序反了会撞唯一约束。
@@ -3466,11 +3447,7 @@ export class Store {
           JSON.stringify(node.sideEffects ?? []), JSON.stringify(node.sources ?? {}), now, now,
         );
       }
-      this.db.exec('COMMIT');
-    } catch (error) {
-      this.db.exec('ROLLBACK');
-      throw error;
-    }
+    });
     const wasDisplaced = this.db.query(
       'SELECT id FROM experience_nodes WHERE superseded_by = ? AND id != ?',
     ).get(node.id, node.id) as { id: string } | undefined;
