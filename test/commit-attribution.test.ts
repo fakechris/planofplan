@@ -3,6 +3,7 @@ import {
   attributeRepoCommits,
   boundedGitRunner,
   collectSessionCommits,
+  grepPatternOf,
   parseGitLogFiles,
 } from '../src/commit-attribution.ts';
 import { openMemoryDb } from '../src/db.ts';
@@ -519,14 +520,15 @@ describe('INV-3296:commit message 目击的消息通道', () => {
     ]);
     const map = messageMap([['claude:s1', [witness('claude:s1', SUBJECT)]]]);
     const ambiguous = attributeRepoCommits({ repo, sessions: [active('claude:s1')], touchesBySession: touches, messageWitnessesBySession: map, git: two(iso(T + 40_000)) });
-    expect(ambiguous.map((r) => [r.sha, r.kind])).toEqual([[SHA_F, 'candidate'], [SHA_9, 'candidate']]);
+    expect(ambiguous.map((r) => [r.sha, r.kind]).sort()).toEqual([[SHA_9, 'candidate'], [SHA_F, 'candidate']]);
     // 会话一直活跃到 3 小时后,第二条同消息 commit 落在会话窗内、却在目击的 [−5min, +60min] 之外
     const unique = attributeRepoCommits({
       repo, sessions: [active('claude:s1', 'claude', T + 3 * 60 * MIN)], touchesBySession: touches,
       messageWitnessesBySession: map, git: two(iso(T + 150 * MIN)),
     });
-    expect(unique.map((r) => [r.sha, r.kind])).toEqual([[SHA_F, 'witnessed'], [SHA_9, 'candidate']]);
-    expect(unique[0]?.evidence).toBe('message');
+    // 消息目击在定点查询里落,排在主 log 的行之后
+    expect(unique.map((r) => [r.sha, r.kind]).sort()).toEqual([[SHA_9, 'candidate'], [SHA_F, 'witnessed']]);
+    expect(unique.find((r) => r.sha === SHA_F)?.evidence).toBe('message');
   });
 
   test('不同会话相同消息 → 各自落 witnessed,互不压制', () => {
@@ -542,6 +544,44 @@ describe('INV-3296:commit message 目击的消息通道', () => {
     expect(rows).toHaveLength(2);
     expect(rows.find((r) => r.sessionId === 'claude:s1')).toMatchObject({ kind: 'witnessed', evidence: 'message' });
     expect(rows.find((r) => r.sessionId === 'codex:s2')).toMatchObject({ kind: 'witnessed', evidence: 'message' });
+  });
+
+  test('主 log 的 -n 上限之外(繁忙 repo 里更早)的 commit:按 subject 定点查询照样对上', () => {
+    const calls: string[][] = [];
+    const git = (args: string[]) => {
+      calls.push(args);
+      // 主 log 被更新的 300 条 commit 挤满,里面没有这条;定点查询只取消息含该 subject 的 commit
+      if (args.includes('--extended-regexp')) {
+        return gitLogRaw([{ sha: SHA_F, iso: iso(T + 20_000), subject: SUBJECT, files: ['src/db.ts'] }]);
+      }
+      return gitLogRaw([]);
+    };
+    const rows = attributeRepoCommits({
+      repo, sessions: [active('claude:s1')], touchesBySession: touches,
+      messageWitnessesBySession: messageMap([['claude:s1', [witness('claude:s1', SUBJECT)]]]), git,
+    });
+    expect(rows).toHaveLength(1);
+    expect(rows[0]).toMatchObject({ sessionId: 'claude:s1', sha: SHA_F, kind: 'witnessed', evidence: 'message', fileOverlap: true });
+    const lookup = calls.find((args) => args.includes('--extended-regexp'))!;
+    expect(lookup[lookup.indexOf('-e') + 1]).toBe(grepPatternOf(SUBJECT));
+    // 范围是目击的时间窗 [−5min, +60min],且带条数上限(输出有界)
+    expect(lookup.find((arg) => arg.startsWith('--until='))).toBe(`--until=${iso(T + 60 * MIN)}`);
+    expect(lookup[lookup.indexOf('-n') + 1]).toMatch(/^\d+$/);
+    // 定点查询失败 / 超时:这一趟只是不落消息目击,不抛错
+    const failing = (args: string[]) => {
+      if (args.includes('--extended-regexp')) throw new Error('timeout');
+      return gitLogRaw([]);
+    };
+    expect(attributeRepoCommits({
+      repo, sessions: [active('claude:s1')], touchesBySession: touches,
+      messageWitnessesBySession: messageMap([['claude:s1', [witness('claude:s1', SUBJECT)]]]), git: failing,
+    })).toEqual([]);
+  });
+
+  test('grepPatternOf:subject 转成 git log --grep 的 ERE,特殊字符转义、空白串匹配任意空白', () => {
+    expect(grepPatternOf('feat: quiet commit')).toBe('feat:[[:space:]]+quiet[[:space:]]+commit');
+    expect(grepPatternOf('fix(a+b)? [x]  two  spaces')).toBe('fix\\(a\\+b\\)\\?[[:space:]]+\\[x\\][[:space:]]+two[[:space:]]+spaces');
+    expect(grepPatternOf('  中文 标题.*  ')).toBe('中文[[:space:]]+标题\\.\\*');
   });
 
   test('目击带正文时比对正文前缀;subject 规范化后比对', () => {

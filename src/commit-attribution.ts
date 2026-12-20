@@ -68,6 +68,8 @@ const WITNESS_MISS_STATE_KEY = 'commit_attribution.witness_misses';
  */
 const MESSAGE_WITNESS_BEFORE_MS = 5 * 60_000;
 const MESSAGE_WITNESS_AFTER_MS = 60 * 60_000;
+/** 消息目击定点查询(git log --grep)的条数上限,保证输出有界。 */
+const MESSAGE_LOOKUP_MAX = 2000;
 
 /** 有界 git runner:timeout + maxBuffer,任何失败抛给调用方跳过。 */
 export function boundedGitRunner(timeoutMs = GIT_TIMEOUT_MS): GitRunner {
@@ -229,7 +231,11 @@ export interface AttributeRepoOptions {
   maxCommits?: number;
 }
 
-/** 单 repo 的 commit 归因:一次 git log,trailer 优先,其次 sha 目击、消息目击,否则时间窗 candidate。 */
+/**
+ * 单 repo 的 commit 归因:一次主 git log,trailer 优先,其次 sha 目击,否则时间窗
+ * candidate。主 log 有条数上限,上限之外的部分各自用有界的定点查询补:sha 目击逐个
+ * git show,消息目击按 subject 一次 git log --grep(INV-3296)。
+ */
 export function attributeRepoCommits(options: AttributeRepoOptions): SessionCommit[] {
   const { repo, sessions, touchesBySession, git } = options;
   const grace = options.graceMs ?? SESSION_GRACE_MS;
@@ -246,7 +252,6 @@ export function attributeRepoCommits(options: AttributeRepoOptions): SessionComm
       `--since=${new Date(since).toISOString()}`,
       `--until=${new Date(until).toISOString()}`,
       '-n', String(maxCommits),
-      // %aI:作者时间,rebase / amend 保留的是它(消息目击按它对时间窗)
       '-z', '--format=%H%x00%cI%x00%aI%x00%s%x00%b%x00',
       '--name-only',
     ]);
@@ -259,38 +264,22 @@ export function attributeRepoCommits(options: AttributeRepoOptions): SessionComm
   const pushedOf = (sha: string): boolean | undefined => (
     remoteShas == null ? undefined : remoteShas.has(sha)
   );
-  // 消息通道(INV-3296):命令里写明的 commit message 与 git log 按「消息相同 +
-  // 时间窗 + 窗内唯一」对上。按规范化 subject 建索引,目击只和同 subject 的 commit 比。
-  const bySubject = new Map<string, RepoCommitRaw[]>();
-  for (const commit of commits) {
-    const key = normalizeCommitSubject(commit.subject);
-    const list = bySubject.get(key) ?? [];
-    list.push(commit);
-    bySubject.set(key, list);
-  }
-  /** 目击在时间窗内恰好对上一条 commit 时返回它;对不上、或多于一条(歧义)返回 null。同一目击只算一次。 */
-  const uniqueOfWitness = new Map<CommitMessageWitness, RepoCommitRaw | null>();
-  const uniqueCommitOf = (witness: CommitMessageWitness): RepoCommitRaw | null => {
-    if (uniqueOfWitness.has(witness)) return uniqueOfWitness.get(witness)!;
-    const matches = (bySubject.get(normalizeCommitSubject(witness.subject)) ?? [])
-      .filter((commit) => messageWitnessMatchesCommit(witness, commit) && inMessageWindow(witness, commit));
-    const hit = matches.length === 1 ? matches[0]! : null;
-    uniqueOfWitness.set(witness, hit);
-    return hit;
+  /** session 碰过的文件与这条 commit 改动的文件是否有交集。 */
+  const overlapOf = (session: SessionRecord, commit: RepoCommitRaw): boolean => {
+    const touched = touchesBySession.get(session.id);
+    if (!touched || touched.size === 0) return false;
+    return commit.files.some((file) => touched.has(file));
   };
+  /** 已经按 trailer / sha 目击落了行的 (session, sha):同一档位上更高的证据在,消息目击不再落。 */
+  const strongRows = new Set<string>();
   for (const commit of commits) {
     if (commit.committedAt < since || commit.committedAt > until) continue;
-    const overlapOf = (session: SessionRecord): boolean => {
-      const touched = touchesBySession.get(session.id);
-      if (!touched || touched.size === 0) return false;
-      return commit.files.some((file) => touched.has(file));
-    };
     const declared = sessions.filter((session) => (
       parseTrailers(commit.body).some((trailer) => sessionMatchesTrailer(session, trailer.value))
     ));
-    // 同一 commit 同一 session 只取最高档(declared > sha 目击 > 消息目击);不同 session 的
-    // 各档并存落表——错误 trailer 不再压制其他会话的目击证据,消费侧可对照两种证据
-    // 自行判断(INV-1428)
+    // 同一 commit 同一 session 只取最高档(declared > sha 目击);不同 session 的两档
+    // 并存落表——错误 trailer 不再压制其他会话的目击证据,消费侧可对照两种证据
+    // 自行判断(INV-1428)。消息目击在下面的定点查询里落,档位低于这两档。
     const declaredIds = new Set(declared.map((session) => session.id));
     const shaWitnessed = options.witnessesBySession ? sessions.filter((session) => {
       if (declaredIds.has(session.id)) return false;
@@ -301,17 +290,10 @@ export function attributeRepoCommits(options: AttributeRepoOptions): SessionComm
       }
       return false;
     }) : [];
-    const shaIds = new Set(shaWitnessed.map((session) => session.id));
-    const messageWitnessesBySession = options.messageWitnessesBySession;
-    const messageWitnessed = messageWitnessesBySession ? sessions.filter((session) => {
-      if (declaredIds.has(session.id) || shaIds.has(session.id)) return false;
-      return (messageWitnessesBySession.get(session.id) ?? []).some((witness) => uniqueCommitOf(witness) === commit);
-    }) : [];
-    if (declared.length > 0 || shaWitnessed.length > 0 || messageWitnessed.length > 0) {
-      for (const session of [...declared, ...shaWitnessed, ...messageWitnessed]) {
-        const evidence: SessionCommit['evidence'] = (
-          declaredIds.has(session.id) ? 'trailer' : shaIds.has(session.id) ? 'sha' : 'message'
-        );
+    if (declared.length > 0 || shaWitnessed.length > 0) {
+      for (const session of [...declared, ...shaWitnessed]) {
+        const evidence: SessionCommit['evidence'] = declaredIds.has(session.id) ? 'trailer' : 'sha';
+        strongRows.add(`${session.id}\u0000${commit.sha}`);
         out.push({
           sessionId: session.id,
           repo: repo.url,
@@ -319,7 +301,7 @@ export function attributeRepoCommits(options: AttributeRepoOptions): SessionComm
           kind: evidence === 'trailer' ? 'declared' : 'witnessed',
           ts: commit.committedAt,
           summary: commit.subject,
-          fileOverlap: overlapOf(session),
+          fileOverlap: overlapOf(session, commit),
           pushed: pushedOf(commit.sha),
           evidence,
         });
@@ -335,7 +317,7 @@ export function attributeRepoCommits(options: AttributeRepoOptions): SessionComm
         const [from, to] = windowOf(session, grace);
         return commit.committedAt >= from && commit.committedAt <= to;
       })
-      .map((session) => ({ session, overlap: overlapOf(session) }))
+      .map((session) => ({ session, overlap: overlapOf(session, commit) }))
       .filter(({ session, overlap }) => !touched.has(session.id) || overlap)
       .sort((a, b) => Number(b.overlap) - Number(a.overlap) || b.session.updatedAt - a.session.updatedAt)
       .slice(0, CANDIDATE_PER_COMMIT_MAX);
@@ -372,6 +354,7 @@ export function attributeRepoCommits(options: AttributeRepoOptions): SessionComm
         const meta = showCommitMeta(git, repo.root, prefix);
         if (meta) {
           seenShas.add(meta.sha);
+          strongRows.add(`${session.id}\u0000${meta.sha}`);
           out.push({
             sessionId: session.id,
             repo: repo.url,
@@ -387,7 +370,103 @@ export function attributeRepoCommits(options: AttributeRepoOptions): SessionComm
       }
     }
   }
+  if (options.messageWitnessesBySession) landMessageWitnesses(options, out, strongRows, overlapOf, pushedOf);
   return out;
+}
+
+/** subject 转成 `git log --grep` 的 ERE:特殊字符转义,空白串匹配任意空白(与 normalizeCommitSubject 的折叠对应)。 */
+export function grepPatternOf(text: string): string {
+  return text
+    .trim()
+    .split(/\s+/)
+    .map((word) => word.replace(/[{}()*+?.\\^$|[\]]/g, '\\$&'))
+    .join('[[:space:]]+');
+}
+
+/**
+ * 消息目击落表(INV-3296):命令里写明的 commit message 与 git 历史按「消息相同 +
+ * 时间窗 + 窗内唯一」对上,落 witnessed(evidence=message)。
+ *
+ * 不在上面的主 log 里找——它有 -n 上限,繁忙 repo 里更早的 commit 被截掉(本机实测
+ * 60 天窗口:665 条能唯一对上的目击,只有 171 条落在前 300 条 commit 里)。这里按
+ * subject 做一次有界的 git log --grep 定点查询:只取消息里含这些 subject 的 commit,
+ * 输出不随 repo 大小增长;唯一性也在这份完整结果上判定。同一 (session, sha) 已有
+ * trailer / sha 目击的行时不再落(档位更低);被消息目击认领的 commit,其它会话的
+ * candidate 行撤掉。git 失败 / 超时:这一趟只是不落消息目击。
+ */
+function landMessageWitnesses(
+  options: AttributeRepoOptions,
+  out: SessionCommit[],
+  strongRows: Set<string>,
+  overlapOf: (session: SessionRecord, commit: RepoCommitRaw) => boolean,
+  pushedOf: (sha: string) => boolean | undefined,
+): void {
+  const { repo, sessions, git } = options;
+  const pending: Array<{ session: SessionRecord; witness: CommitMessageWitness }> = [];
+  for (const session of sessions) {
+    for (const witness of options.messageWitnessesBySession!.get(session.id) ?? []) pending.push({ session, witness });
+  }
+  if (pending.length === 0) return;
+  const subjects = [...new Set(pending.map(({ witness }) => witness.subject).filter((subject) => subject.trim()))];
+  if (subjects.length === 0) return;
+  const since = Math.min(...pending.map(({ witness }) => witness.ts)) - MESSAGE_WITNESS_BEFORE_MS;
+  const until = Math.max(...pending.map(({ witness }) => witness.ts)) + MESSAGE_WITNESS_AFTER_MS;
+  let commits: RepoCommitRaw[];
+  try {
+    commits = parseGitLogFiles(git([
+      '-C', repo.root,
+      'log', '--exclude=refs/stash', '--all', '--no-merges',
+      `--since=${new Date(since).toISOString()}`,
+      `--until=${new Date(until).toISOString()}`,
+      '-n', String(MESSAGE_LOOKUP_MAX),
+      '-z', '--format=%H%x00%cI%x00%aI%x00%s%x00%b%x00',
+      '--name-only',
+      '--extended-regexp',
+      ...subjects.flatMap((subject) => ['-e', grepPatternOf(subject)]),
+    ]));
+  } catch {
+    return;
+  }
+  const bySubject = new Map<string, RepoCommitRaw[]>();
+  for (const commit of commits) {
+    const key = normalizeCommitSubject(commit.subject);
+    const list = bySubject.get(key) ?? [];
+    list.push(commit);
+    bySubject.set(key, list);
+  }
+  /** 目击在时间窗内恰好对上一条 commit 时返回它;对不上、或多于一条(歧义)返回 null。 */
+  const uniqueCommitOf = (witness: CommitMessageWitness): RepoCommitRaw | null => {
+    const matches = (bySubject.get(normalizeCommitSubject(witness.subject)) ?? [])
+      .filter((commit) => messageWitnessMatchesCommit(witness, commit) && inMessageWindow(witness, commit));
+    return matches.length === 1 ? matches[0]! : null;
+  };
+  const matched = new Map<string, SessionRecord[]>();
+  for (const { session, witness } of pending) {
+    const commit = uniqueCommitOf(witness);
+    if (!commit) continue;
+    if (strongRows.has(`${session.id}\u0000${commit.sha}`)) continue;
+    const list = matched.get(commit.sha) ?? [];
+    if (!list.includes(session)) list.push(session);
+    matched.set(commit.sha, list);
+  }
+  for (let i = out.length - 1; i >= 0; i -= 1) {
+    if (out[i]!.kind === 'candidate' && matched.has(out[i]!.sha)) out.splice(i, 1);
+  }
+  for (const commit of commits) {
+    for (const session of matched.get(commit.sha) ?? []) {
+      out.push({
+        sessionId: session.id,
+        repo: repo.url,
+        sha: commit.sha,
+        kind: 'witnessed',
+        ts: commit.committedAt,
+        summary: commit.subject,
+        fileOverlap: overlapOf(session, commit),
+        pushed: pushedOf(commit.sha),
+        evidence: 'message',
+      });
+    }
+  }
 }
 
 const REPO_YIELD_BATCH = 5;
