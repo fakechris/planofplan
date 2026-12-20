@@ -68,8 +68,13 @@ const WITNESS_MISS_STATE_KEY = 'commit_attribution.witness_misses';
  */
 const MESSAGE_WITNESS_BEFORE_MS = 5 * 60_000;
 const MESSAGE_WITNESS_AFTER_MS = 60 * 60_000;
-/** 消息目击定点查询(git log --grep)的条数上限,保证输出有界。 */
-const MESSAGE_LOOKUP_MAX = 2000;
+/**
+ * 消息目击定点查询(git log --fixed-strings --grep)的条数上限,保证输出有界:只取
+ * sha / 时间 / subject,一条约 150 字节。
+ */
+const MESSAGE_LOOKUP_MAX = 20_000;
+/** 定点查询命中后取详情(正文、改动文件)的 sha 数上限。 */
+const MESSAGE_DETAIL_MAX = 2_000;
 
 /** 有界 git runner:timeout + maxBuffer,任何失败抛给调用方跳过。 */
 export function boundedGitRunner(timeoutMs = GIT_TIMEOUT_MS): GitRunner {
@@ -234,7 +239,7 @@ export interface AttributeRepoOptions {
 /**
  * 单 repo 的 commit 归因:一次主 git log,trailer 优先,其次 sha 目击,否则时间窗
  * candidate。主 log 有条数上限,上限之外的部分各自用有界的定点查询补:sha 目击逐个
- * git show,消息目击按 subject 一次 git log --grep(INV-3296)。
+ * git show,消息目击按 subject 做定点查询(INV-3296)。
  */
 export function attributeRepoCommits(options: AttributeRepoOptions): SessionCommit[] {
   const { repo, sessions, touchesBySession, git } = options;
@@ -374,25 +379,32 @@ export function attributeRepoCommits(options: AttributeRepoOptions): SessionComm
   return out;
 }
 
-/** subject 转成 `git log --grep` 的 ERE:特殊字符转义,空白串匹配任意空白(与 normalizeCommitSubject 的折叠对应)。 */
-export function grepPatternOf(text: string): string {
-  return text
-    .trim()
-    .split(/\s+/)
-    .map((word) => word.replace(/[{}()*+?.\\^$|[\]]/g, '\\$&'))
-    .join('[[:space:]]+');
-}
-
 /**
  * 消息目击落表(INV-3296):命令里写明的 commit message 与 git 历史按「消息相同 +
  * 时间窗 + 窗内唯一」对上,落 witnessed(evidence=message)。
  *
  * 不在上面的主 log 里找——它有 -n 上限,繁忙 repo 里更早的 commit 被截掉(本机实测
  * 60 天窗口:665 条能唯一对上的目击,只有 171 条落在前 300 条 commit 里)。这里按
- * subject 做一次有界的 git log --grep 定点查询:只取消息里含这些 subject 的 commit,
- * 输出不随 repo 大小增长;唯一性也在这份完整结果上判定。同一 (session, sha) 已有
- * trailer / sha 目击的行时不再落(档位更低);被消息目击认领的 commit,其它会话的
- * candidate 行撤掉。git 失败 / 超时:这一趟只是不落消息目击。
+ * subject 做定点查询,分两次有界调用:
+ *
+ *   1. `git log --fixed-strings --grep=<subject>…`,只取 sha / 时间 / subject:输出只有
+ *      命中这些 subject 的 commit,不随 repo 大小增长;唯一性也在这份完整结果上判定。
+ *   2. 命中的 sha 再取一次正文与改动文件(带正文的目击要比对正文前缀;fileOverlap
+ *      要文件列表),`--no-walk=unsorted` 只列这几个 sha。
+ *
+ * 用固定字符串而不是正则:本机实测 120 个 repo,正则版在大 repo 上超过 5s 超时(两个
+ * repo 的目击全部落空),固定字符串 p90 43ms、最大 1.1s,召回相同(905 条目击里
+ * subject 空白对不上的 0 条)。固定字符串取命令里写明的 subject 原样(git 的 %s 除
+ * 行尾空白外不改写),正文的比对仍在 JS 里按规范化口径做。
+ *
+ * 模式必须写成连写的 `--grep=<subject>`:`git log` 没有 `-e <pattern>`(那是
+ * `git grep` 的写法),分开写时 git 把 pattern 当成非选项参数,整条命令 fatal
+ * (本机实测 120 个 repo 全部落空)。单测的假 git runner 不校验参数,所以有一条
+ * 起真仓库的用例盯着这一点。
+ *
+ * 同一 (session, sha) 已有 trailer / sha 目击的行时不再落(档位更低);被消息目击
+ * 认领的 commit,其它会话的 candidate 行撤掉。git 失败 / 超时:这一趟只是不落
+ * 消息目击。
  */
 function landMessageWitnesses(
   options: AttributeRepoOptions,
@@ -407,37 +419,59 @@ function landMessageWitnesses(
     for (const witness of options.messageWitnessesBySession!.get(session.id) ?? []) pending.push({ session, witness });
   }
   if (pending.length === 0) return;
-  const subjects = [...new Set(pending.map(({ witness }) => witness.subject).filter((subject) => subject.trim()))];
+  const subjects = [...new Set(pending.map(({ witness }) => witness.subject.trim()))].filter((subject) => subject !== '');
   if (subjects.length === 0) return;
   const since = Math.min(...pending.map(({ witness }) => witness.ts)) - MESSAGE_WITNESS_BEFORE_MS;
   const until = Math.max(...pending.map(({ witness }) => witness.ts)) + MESSAGE_WITNESS_AFTER_MS;
-  let commits: RepoCommitRaw[];
+  let heads: RepoCommitRaw[];
   try {
-    commits = parseGitLogFiles(git([
+    heads = parseGitLogFiles(git([
       '-C', repo.root,
       'log', '--exclude=refs/stash', '--all', '--no-merges',
       `--since=${new Date(since).toISOString()}`,
       `--until=${new Date(until).toISOString()}`,
       '-n', String(MESSAGE_LOOKUP_MAX),
-      '-z', '--format=%H%x00%cI%x00%aI%x00%s%x00%b%x00',
-      '--name-only',
-      '--extended-regexp',
-      ...subjects.flatMap((subject) => ['-e', grepPatternOf(subject)]),
+      '-z', '--format=%H%x00%cI%x00%aI%x00%s%x00',
+      '--fixed-strings',
+      ...subjects.map((subject) => `--grep=${subject}`),
     ]));
   } catch {
     return;
   }
   const bySubject = new Map<string, RepoCommitRaw[]>();
-  for (const commit of commits) {
+  for (const commit of heads) {
     const key = normalizeCommitSubject(commit.subject);
     const list = bySubject.get(key) ?? [];
     list.push(commit);
     bySubject.set(key, list);
   }
-  /** 目击在时间窗内恰好对上一条 commit 时返回它;对不上、或多于一条(歧义)返回 null。 */
+  /** subject 相同且落在目击时间窗内的 commit;正文还没取,带正文的目击等详情到手再比。 */
+  const candidatesOf = (witness: CommitMessageWitness): RepoCommitRaw[] => (
+    (bySubject.get(normalizeCommitSubject(witness.subject)) ?? [])
+      .filter((commit) => inMessageWindow(witness, commit))
+  );
+  const candidateShas = new Set<string>();
+  for (const { witness } of pending) {
+    for (const commit of candidatesOf(witness)) candidateShas.add(commit.sha);
+  }
+  if (candidateShas.size === 0) return;
+  let details: RepoCommitRaw[];
+  try {
+    details = parseGitLogFiles(git([
+      '-C', repo.root,
+      'log', '--no-walk=unsorted',
+      '-z', '--format=%H%x00%cI%x00%aI%x00%s%x00%b%x00', '--name-only',
+      ...[...candidateShas].slice(0, MESSAGE_DETAIL_MAX),
+    ]));
+  } catch {
+    return;
+  }
+  const detailBySha = new Map(details.map((commit) => [commit.sha, commit] as const));
+  /** 目击在时间窗内恰好对上一条 commit 时返回它;对不上、多于一条(歧义)或详情不全时返回 null。 */
   const uniqueCommitOf = (witness: CommitMessageWitness): RepoCommitRaw | null => {
-    const matches = (bySubject.get(normalizeCommitSubject(witness.subject)) ?? [])
-      .filter((commit) => messageWitnessMatchesCommit(witness, commit) && inMessageWindow(witness, commit));
+    const candidates = candidatesOf(witness);
+    if (candidates.some((commit) => !detailBySha.has(commit.sha))) return null;
+    const matches = candidates.filter((commit) => messageWitnessMatchesCommit(witness, detailBySha.get(commit.sha)!));
     return matches.length === 1 ? matches[0]! : null;
   };
   const matched = new Map<string, SessionRecord[]>();
@@ -452,7 +486,7 @@ function landMessageWitnesses(
   for (let i = out.length - 1; i >= 0; i -= 1) {
     if (out[i]!.kind === 'candidate' && matched.has(out[i]!.sha)) out.splice(i, 1);
   }
-  for (const commit of commits) {
+  for (const commit of details) {
     for (const session of matched.get(commit.sha) ?? []) {
       out.push({
         sessionId: session.id,

@@ -1,11 +1,15 @@
 import { describe, expect, test } from 'bun:test';
+import { spawnSync } from 'node:child_process';
+import { mkdtempSync, rmSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
 import {
   attributeRepoCommits,
   boundedGitRunner,
   collectSessionCommits,
-  grepPatternOf,
   parseGitLogFiles,
 } from '../src/commit-attribution.ts';
+import type { GitRunner } from '../src/session-repos.ts';
 import { openMemoryDb } from '../src/db.ts';
 import { createServer } from '../src/server.ts';
 import { DEFAULT_PLANS } from '../src/config.ts';
@@ -548,40 +552,130 @@ describe('INV-3296:commit message 目击的消息通道', () => {
 
   test('主 log 的 -n 上限之外(繁忙 repo 里更早)的 commit:按 subject 定点查询照样对上', () => {
     const calls: string[][] = [];
+    const found = () => gitLogRaw([{ sha: SHA_F, iso: iso(T + 20_000), subject: SUBJECT, files: ['src/db.ts'] }]);
     const git = (args: string[]) => {
       calls.push(args);
       // 主 log 被更新的 300 条 commit 挤满,里面没有这条;定点查询只取消息含该 subject 的 commit
-      if (args.includes('--extended-regexp')) {
-        return gitLogRaw([{ sha: SHA_F, iso: iso(T + 20_000), subject: SUBJECT, files: ['src/db.ts'] }]);
-      }
+      if (args.includes('--fixed-strings') || args.includes('--no-walk=unsorted')) return found();
       return gitLogRaw([]);
     };
-    const rows = attributeRepoCommits({
+    const options = {
       repo, sessions: [active('claude:s1')], touchesBySession: touches,
-      messageWitnessesBySession: messageMap([['claude:s1', [witness('claude:s1', SUBJECT)]]]), git,
-    });
+      messageWitnessesBySession: messageMap([['claude:s1', [witness('claude:s1', SUBJECT)]]]),
+    };
+    const rows = attributeRepoCommits({ ...options, git });
     expect(rows).toHaveLength(1);
     expect(rows[0]).toMatchObject({ sessionId: 'claude:s1', sha: SHA_F, kind: 'witnessed', evidence: 'message', fileOverlap: true });
-    const lookup = calls.find((args) => args.includes('--extended-regexp'))!;
-    expect(lookup[lookup.indexOf('-e') + 1]).toBe(grepPatternOf(SUBJECT));
-    // 范围是目击的时间窗 [−5min, +60min],且带条数上限(输出有界)
+    // 第一步:固定字符串的 subject 定点查询。subject 原样(只去首尾空白——git 的 %s 不改写命令里的
+    // 消息,正则版在大 repo 上会超时),范围是目击的时间窗 [−5min, +60min],带条数上限(输出有界)
+    const lookup = calls.find((args) => args.includes('--fixed-strings'))!;
+    expect(lookup.filter((arg) => arg.startsWith('--grep='))).toEqual([`--grep=${SUBJECT}`]);
     expect(lookup.find((arg) => arg.startsWith('--until='))).toBe(`--until=${iso(T + 60 * MIN)}`);
     expect(lookup[lookup.indexOf('-n') + 1]).toMatch(/^\d+$/);
-    // 定点查询失败 / 超时:这一趟只是不落消息目击,不抛错
-    const failing = (args: string[]) => {
-      if (args.includes('--extended-regexp')) throw new Error('timeout');
-      return gitLogRaw([]);
-    };
-    expect(attributeRepoCommits({
-      repo, sessions: [active('claude:s1')], touchesBySession: touches,
-      messageWitnessesBySession: messageMap([['claude:s1', [witness('claude:s1', SUBJECT)]]]), git: failing,
-    })).toEqual([]);
+    calls.length = 0;
+    attributeRepoCommits({
+      ...options,
+      messageWitnessesBySession: messageMap([['claude:s1', [witness('claude:s1', `  ${SUBJECT}  `), witness('claude:s1', '   ')]]]),
+      git,
+    });
+    expect(calls.find((args) => args.includes('--fixed-strings'))!.filter((arg) => arg.startsWith('--grep=')))
+      .toEqual([`--grep=${SUBJECT}`]);
+    // 第二步:只对命中的 sha 取正文与改动文件(带正文的目击要比对正文,fileOverlap 要文件列表)
+    calls.length = 0;
+    attributeRepoCommits({ ...options, git });
+    const details = calls.find((args) => args.includes('--no-walk=unsorted'))!;
+    expect(details.at(-1)).toBe(SHA_F);
+    expect(details).not.toContain('--all');
+    // 哪一步失败 / 超时:这一趟只是不落消息目击,不抛错
+    for (const broken of ['--fixed-strings', '--no-walk=unsorted']) {
+      const failing = (args: string[]) => {
+        if (args.includes(broken)) throw new Error('spawnSync git ETIMEDOUT');
+        return args.some((arg) => arg === '--fixed-strings' || arg === '--no-walk=unsorted') ? found() : gitLogRaw([]);
+      };
+      expect(attributeRepoCommits({ ...options, git: failing })).toEqual([]);
+    }
   });
 
-  test('grepPatternOf:subject 转成 git log --grep 的 ERE,特殊字符转义、空白串匹配任意空白', () => {
-    expect(grepPatternOf('feat: quiet commit')).toBe('feat:[[:space:]]+quiet[[:space:]]+commit');
-    expect(grepPatternOf('fix(a+b)? [x]  two  spaces')).toBe('fix\\(a\\+b\\)\\?[[:space:]]+\\[x\\][[:space:]]+two[[:space:]]+spaces');
-    expect(grepPatternOf('  中文 标题.*  ')).toBe('中文[[:space:]]+标题\\.\\*');
+  describe('定点查询的参数要真实 git 认(假 git runner 不校验参数,挡不住写错的选项)', () => {
+    const SPECIAL = [
+      'feat: quiet commit',
+      'fix(a+b)? [x]  two  spaces',
+      '中文 标题.*',
+      '-leading-dash --upgrade {1,2} |pipe| ^caret$ C:\\path',
+    ];
+
+    /** 用 fast-import 一次建出全部 commit:提交时间精确可控,不依赖当前时间,也不用逐条 spawn。 */
+    function realRepo(commits: Array<{ subject: string; at: number }>): { root: string; shas: Map<string, string> } {
+      const root = mkdtempSync(join(tmpdir(), 'pop-inv3296-'));
+      expect(spawnSync('git', ['-C', root, 'init', '-q']).status).toBe(0);
+      const stream: string[] = [];
+      commits.forEach((commit, index) => {
+        const message = `${commit.subject}\n`;
+        const stamp = `${Math.floor(commit.at / 1000)} +0000`;
+        const blob = index * 2 + 1;
+        const mark = index * 2 + 2;
+        stream.push(
+          'blob', `mark :${blob}`, `data ${String(index).length + 1}`, String(index),
+          'commit refs/heads/main', `mark :${mark}`,
+          `author Test <t@example.com> ${stamp}`, `committer Test <t@example.com> ${stamp}`,
+          `data ${Buffer.byteLength(message)}`, message,
+        );
+        if (index > 0) stream.push(`from :${mark - 2}`);
+        stream.push(`M 100644 :${blob} file.txt`);
+      });
+      // 每个 data 的正文都以换行结尾,命令之间不留空行(fast-import 把空行当成非法命令)
+      const imported = spawnSync('git', ['-C', root, 'fast-import', '--quiet'], { input: stream.join('\n'), encoding: 'utf8' });
+      expect(imported.stderr).toBe('');
+      expect(imported.status).toBe(0);
+      const listed = spawnSync('git', ['-C', root, 'log', '--format=%H %s'], { encoding: 'utf8' });
+      const shas = new Map<string, string>();
+      for (const line of listed.stdout.split('\n')) {
+        if (line) shas.set(line.slice(41), line.slice(0, 40));
+      }
+      return { root, shas };
+    }
+
+    test('主 log 的 -n 上限之外的 commit:定点查询在真仓库里对得上,特殊字符的 subject 也对得上', () => {
+      // 目标 commit 最早;之后 304 条更新的 commit 把主 log(-n 300)挤满,它只能靠定点查询落
+      const T = Date.parse('2026-09-20T12:00:00.000Z');
+      const commits = [
+        ...SPECIAL.map((subject, i) => ({ subject, at: T + 20_000 + i * 1_000 })),
+        ...Array.from({ length: 304 }, (_, i) => ({ subject: `noise ${i}`, at: T + 60_000 + i * 5_000 })),
+      ];
+      const { root, shas } = realRepo(commits);
+      try {
+        const bounded = boundedGitRunner();
+        let mainLogHadTarget = false;
+        const git: GitRunner = (args) => {
+          const out = bounded(args);
+          if (args.includes('--all') && !args.includes('--fixed-strings')) {
+            mainLogHadTarget ||= SPECIAL.some((subject) => out.includes(shas.get(subject)!));
+          }
+          return out;
+        };
+        const rows = attributeRepoCommits({
+          repo: { url: 'git@example.com:org/real.git', root, name: 'real' },
+          sessions: [session({ id: 'claude:s1', nativeId: 's1', startedAt: T - 30 * 60_000, updatedAt: T + 30 * 60_000 })],
+          touchesBySession: new Map(),
+          messageWitnessesBySession: new Map([
+            ['claude:s1', SPECIAL.map((subject) => ({ sessionId: 'claude:s1', subject, body: '', ts: T }))],
+          ]),
+          git,
+        });
+        // 前提成立:主 log 里确实没有目标 commit
+        expect(mainLogHadTarget).toBe(false);
+        expect(shas.size).toBe(commits.length);
+        for (const subject of SPECIAL) {
+          expect(rows.find((row) => row.sha === shas.get(subject))).toMatchObject({
+            sessionId: 'claude:s1', kind: 'witnessed', evidence: 'message', summary: subject,
+          });
+        }
+        // 主 log 里的 300 条照常是 candidate
+        expect(rows.filter((row) => row.kind === 'candidate')).toHaveLength(300);
+      } finally {
+        rmSync(root, { recursive: true, force: true });
+      }
+    });
   });
 
   test('目击带正文时比对正文前缀;subject 规范化后比对', () => {
