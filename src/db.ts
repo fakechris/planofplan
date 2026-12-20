@@ -280,6 +280,7 @@ CREATE TABLE IF NOT EXISTS session_file_touches (
 CREATE INDEX IF NOT EXISTS idx_session_file_touches_path ON session_file_touches(file_path);
 CREATE INDEX IF NOT EXISTS idx_session_file_touches_session ON session_file_touches(session_id, ordinal);
 -- commit 归因:session ↔ git commit(declared trailer / candidate 时间窗)。
+-- evidence:证据来路(trailer / sha / message),witnessed 靠它区分强弱;旧行为 NULL。
 CREATE TABLE IF NOT EXISTS session_commits (
   session_id TEXT NOT NULL,
   repo TEXT NOT NULL,
@@ -289,6 +290,7 @@ CREATE TABLE IF NOT EXISTS session_commits (
   summary TEXT,
   file_overlap INTEGER NOT NULL DEFAULT 0,
   pushed INTEGER NOT NULL DEFAULT 1,
+  evidence TEXT,
   PRIMARY KEY (session_id, sha)
 );
 CREATE INDEX IF NOT EXISTS idx_session_commits_sha ON session_commits(sha);
@@ -301,6 +303,16 @@ CREATE TABLE IF NOT EXISTS session_commit_witnesses (
   PRIMARY KEY (session_id, sha)
 );
 CREATE INDEX IF NOT EXISTS idx_scw_sha ON session_commit_witnesses(sha);
+-- commit message 目击:transcript 里 git commit 命令写明的消息全文(L1 派生可重建)。
+-- 带 -q 的提交输出里没有 sha,这条通道不依赖输出;归因时与 git log 按
+-- 「消息相同 + 时间窗 + 窗内唯一」对上,落成 witnessed(evidence='message')。
+CREATE TABLE IF NOT EXISTS session_commit_message_witnesses (
+  session_id TEXT NOT NULL,
+  subject TEXT NOT NULL,
+  body TEXT NOT NULL DEFAULT '',
+  ts INTEGER NOT NULL,
+  PRIMARY KEY (session_id, subject, ts)
+);
 CREATE INDEX IF NOT EXISTS idx_session_commits_repo ON session_commits(repo, ts);
 -- 一等项目实体:身份 = git remote URL(无 remote 退化为 root path)。
 -- 从 session_repos 物化(collectSessionCatalog 末尾增量 upsert + v5 迁移 backfill)。
@@ -672,6 +684,13 @@ export class Store {
         // 列已存在(新库 SCHEMA 已含)
       }
       db.exec('PRAGMA user_version = 2');
+    }
+    // session_commits 加 evidence 列(INV-3296:trailer / sha / message)。不看
+    // user_version——存量库的版本号已到顶,只认列在不在;新库 SCHEMA 已含,报错即跳过。
+    try {
+      db.exec('ALTER TABLE session_commits ADD COLUMN evidence TEXT');
+    } catch {
+      // 列已存在(新库 SCHEMA 已含)
     }
     // v3:sessions 加 origin/parent_id 列。列在这里补,但版本号不由这里推:
     // backfill(session-origin.ts,含文件重读)完成后才把 user_version 置 3,
@@ -1209,11 +1228,11 @@ export class Store {
     const placeholders = uniq.map(() => '?').join(', ');
     const rows = (since != null
       ? this.db.query(
-        `SELECT session_id, repo, sha, kind, ts, summary, file_overlap, pushed
+        `SELECT session_id, repo, sha, kind, ts, summary, file_overlap, pushed, evidence
          FROM session_commits WHERE repo IN (${placeholders}) AND ts >= ? ORDER BY ts DESC`,
       ).all(...uniq, since)
       : this.db.query(
-        `SELECT session_id, repo, sha, kind, ts, summary, file_overlap, pushed
+        `SELECT session_id, repo, sha, kind, ts, summary, file_overlap, pushed, evidence
          FROM session_commits WHERE repo IN (${placeholders}) ORDER BY ts DESC`,
       ).all(...uniq)) as Array<{
       session_id: string;
@@ -1224,6 +1243,7 @@ export class Store {
       summary: string | null;
       file_overlap: number;
       pushed: number;
+      evidence: string | null;
     }>;
     const rank = (kind: SessionCommit['kind']): number => (kind === 'declared' ? 3 : kind === 'witnessed' ? 2 : 1);
     const bySha = new Map<string, SessionCommit>();
@@ -2650,6 +2670,20 @@ export class Store {
     ).all() as Array<{ sessionId: string; sha: string; ts: number | null }>;
   }
 
+  upsertSessionCommitMessageWitnesses(rows: Array<{ sessionId: string; subject: string; body: string; ts: number }>): void {
+    if (rows.length === 0) return;
+    const stmt = this.db.query(
+      `INSERT OR IGNORE INTO session_commit_message_witnesses (session_id, subject, body, ts) VALUES (?, ?, ?, ?)`,
+    );
+    for (const row of rows) stmt.run(row.sessionId, row.subject, row.body, row.ts);
+  }
+
+  listCommitMessageWitnesses(): Array<{ sessionId: string; subject: string; body: string; ts: number }> {
+    return this.db.query(
+      'SELECT session_id AS sessionId, subject, body, ts FROM session_commit_message_witnesses',
+    ).all() as Array<{ sessionId: string; subject: string; body: string; ts: number }>;
+  }
+
   /**
    * 最近被 agent 改动的文件(recent-edits feed):按 file_path 聚合 touch,
    * 附最近碰过它的 session(最多 perFile 个)。hiddenIds 由调用方注入
@@ -2727,6 +2761,7 @@ export class Store {
         this.deleteSessionMessages(row.id);
         this.deleteSessionTouches(row.id);
         this.db.query('DELETE FROM session_commit_witnesses WHERE session_id = ?').run(row.id);
+        this.db.query('DELETE FROM session_commit_message_witnesses WHERE session_id = ?').run(row.id);
       }
       this.deleteByPaths('DELETE FROM session_index_state WHERE path IN', stale.map((r) => r.source_file));
     });
@@ -2740,6 +2775,7 @@ export class Store {
       this.db.query('DELETE FROM session_file_touches WHERE session_id = ?').run(id);
       this.db.query('DELETE FROM session_commits WHERE session_id = ?').run(id);
       this.db.query('DELETE FROM session_commit_witnesses WHERE session_id = ?').run(id);
+      this.db.query('DELETE FROM session_commit_message_witnesses WHERE session_id = ?').run(id);
       this.db.query('DELETE FROM session_links WHERE from_session = ? OR to_session = ?').run(id, id);
       this.db.query('DELETE FROM requirement_repos WHERE requirement_id IN (SELECT id FROM requirements WHERE session_id = ?)').run(id);
       this.db.query('DELETE FROM requirements WHERE session_id = ?').run(id);
@@ -3818,7 +3854,7 @@ export class Store {
        ORDER BY c.ts DESC`,
     ).all(path) as Array<{
       session_id: string; repo: string; sha: string; kind: string; ts: number | null;
-      summary: string | null; file_overlap: number; pushed: number;
+      summary: string | null; file_overlap: number; pushed: number; evidence: string | null;
     }>;
     const seen = new Set<string>();
     const commits: SessionCommit[] = [];
@@ -3834,6 +3870,7 @@ export class Store {
         summary: row.summary ?? '',
         fileOverlap: !!row.file_overlap,
         pushed: row.pushed !== 0,
+        evidence: commitEvidenceOf(row),
       });
     }
     return commits;
@@ -3952,20 +3989,24 @@ export class Store {
   upsertSessionCommits(rows: SessionCommit[]): void {
     if (rows.length === 0) return;
     const stmt = this.db.query(
-      `INSERT INTO session_commits (session_id, repo, sha, kind, ts, summary, file_overlap, pushed)
-       VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+      `INSERT INTO session_commits (session_id, repo, sha, kind, ts, summary, file_overlap, pushed, evidence)
+       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
        ON CONFLICT(session_id, sha) DO UPDATE SET
          repo = excluded.repo,
          kind = excluded.kind,
          ts = excluded.ts,
          summary = excluded.summary,
          file_overlap = excluded.file_overlap,
-         pushed = excluded.pushed`,
+         pushed = excluded.pushed,
+         evidence = excluded.evidence`,
     );
     this.withTransaction(() => {
       for (const row of rows) {
         // pushed 未知(null)按已推送存(1),维持渲染链接的旧行为
-        stmt.run(row.sessionId, row.repo, row.sha, row.kind, row.ts, row.summary, row.fileOverlap ? 1 : 0, row.pushed === false ? 0 : 1);
+        stmt.run(
+          row.sessionId, row.repo, row.sha, row.kind, row.ts, row.summary, row.fileOverlap ? 1 : 0,
+          row.pushed === false ? 0 : 1, row.evidence ?? null,
+        );
       }
     });
   }
@@ -3993,11 +4034,11 @@ export class Store {
   listSessionCommits(sessionId?: string): SessionCommit[] {
     const rows = sessionId
       ? this.db.query(
-          `SELECT session_id, repo, sha, kind, ts, summary, file_overlap, pushed
+          `SELECT session_id, repo, sha, kind, ts, summary, file_overlap, pushed, evidence
            FROM session_commits WHERE session_id = ? ORDER BY ts`,
         ).all(sessionId)
       : this.db.query(
-          `SELECT session_id, repo, sha, kind, ts, summary, file_overlap, pushed
+          `SELECT session_id, repo, sha, kind, ts, summary, file_overlap, pushed, evidence
            FROM session_commits ORDER BY ts`,
         ).all();
     return (rows as Array<{
@@ -4009,13 +4050,14 @@ export class Store {
       summary: string | null;
       file_overlap: number;
       pushed: number;
+      evidence: string | null;
     }>).map(sessionCommitFromRow);
   }
 
   /** commit → 关联 session 反查(支持短 sha 前缀)。 */
   sessionsForCommit(sha: string): SessionCommit[] {
     const rows = this.db.query(
-      `SELECT session_id, repo, sha, kind, ts, summary, file_overlap, pushed
+      `SELECT session_id, repo, sha, kind, ts, summary, file_overlap, pushed, evidence
        FROM session_commits WHERE sha = ? OR sha LIKE ? ORDER BY ts`,
     ).all(sha, `${sha}%`) as Array<{
       session_id: string;
@@ -4026,6 +4068,7 @@ export class Store {
       summary: string | null;
       file_overlap: number;
       pushed: number;
+      evidence: string | null;
     }>;
     return rows.map(sessionCommitFromRow);
   }
@@ -4279,6 +4322,7 @@ function sessionCommitFromRow(row: {
   summary: string | null;
   file_overlap: number;
   pushed: number;
+  evidence: string | null;
 }): SessionCommit {
   return {
     sessionId: row.session_id,
@@ -4289,7 +4333,19 @@ function sessionCommitFromRow(row: {
     summary: row.summary ?? '',
     fileOverlap: row.file_overlap === 1,
     pushed: row.pushed !== 0,
+    evidence: commitEvidenceOf(row),
   };
+}
+
+/**
+ * evidence 列的读法:列里有的用它;升级前落的旧行(列为 NULL)按 kind 推——
+ * declared 只可能来自 trailer,witnessed 只可能来自输出里的 sha。
+ */
+function commitEvidenceOf(row: { kind: string; evidence: string | null }): SessionCommit['evidence'] {
+  if (row.evidence === 'trailer' || row.evidence === 'sha' || row.evidence === 'message') return row.evidence;
+  if (row.kind === 'declared') return 'trailer';
+  if (row.kind === 'witnessed') return 'sha';
+  return undefined;
 }
 
 /** 命中行聚合成每 session 一条：保留最好（最靠前）的片段，统计命中条数。 */

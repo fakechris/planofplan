@@ -221,7 +221,7 @@ describe('INV-1329 zcode/opencode 共享只读连接', () => {
         // 抽取物本身有效:消息、touch、witness 都非空
         expect(messagesFromZcodeDb(dbPath, 's1', 'zcode:s1', shared).length).toBeGreaterThan(0);
         expect(touchesFromOpencodeDb(dbPath, 's1', 'zcode:s1', null, shared).length).toBeGreaterThan(0);
-        expect(commitWitnessesFromZcodeDb(dbPath, 's1', 'zcode:s1', shared).length).toBeGreaterThan(0);
+        expect(commitWitnessesFromZcodeDb(dbPath, 's1', 'zcode:s1', shared).sha.length).toBeGreaterThan(0);
         // 共享连接用完仍可继续查询(调用方负责生命周期)
         expect(shared.query('SELECT COUNT(*) AS n FROM part').get()).toEqual({ n: 3 });
       } finally {

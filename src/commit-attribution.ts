@@ -36,7 +36,12 @@ import {
   type GitRunner,
 } from './session-repos.ts';
 import type { SessionCommit, SessionRecord, SessionRepo } from './types.ts';
-import { witnessMatchesSha } from './commit-witness.ts';
+import {
+  normalizedBodyLines,
+  normalizeCommitSubject,
+  witnessMatchesSha,
+  type CommitMessageWitness,
+} from './commit-witness.ts';
 
 const COMMIT_LOG_MAX = 300;
 const CANDIDATE_PER_COMMIT_MAX = 5;
@@ -56,6 +61,20 @@ const WITNESS_RETRY_MS = 7 * 86_400_000;
 const WITNESS_BACKFILL_MAX = 200;
 /** 窗口外目击的负缓存(maintenance_state,JSON):`${session}\u0000${sha}` → 上次尝试时刻。 */
 const WITNESS_MISS_STATE_KEY = 'commit_attribution.witness_misses';
+/**
+ * 消息目击的时间窗(INV-3296):命令时刻往前 5 分钟(作者时间早于命令——rebase /
+ * amend 保留的作者时间),往后 60 分钟(pre-commit hook、长测试)。作者时间或提交
+ * 时间任一落在窗内即可。
+ */
+const MESSAGE_WITNESS_BEFORE_MS = 5 * 60_000;
+const MESSAGE_WITNESS_AFTER_MS = 60 * 60_000;
+/**
+ * 消息目击定点查询(git log --fixed-strings --grep)的条数上限,保证输出有界:只取
+ * sha / 时间 / subject,一条约 150 字节。
+ */
+const MESSAGE_LOOKUP_MAX = 20_000;
+/** 定点查询命中后取详情(正文、改动文件)的 sha 数上限。 */
+const MESSAGE_DETAIL_MAX = 2_000;
 
 /** 有界 git runner:timeout + maxBuffer,任何失败抛给调用方跳过。 */
 export function boundedGitRunner(timeoutMs = GIT_TIMEOUT_MS): GitRunner {
@@ -76,16 +95,22 @@ export function boundedGitRunner(timeoutMs = GIT_TIMEOUT_MS): GitRunner {
 export interface RepoCommitRaw {
   sha: string;
   committedAt: number;
+  /** 作者时间(`%aI`);INV-3296 之前的四字段输出没有,为 null。 */
+  authoredAt: number | null;
   subject: string;
   body: string;
   /** repo 相对路径 */
   files: string[];
 }
 
+/** git 的 `%cI` / `%aI` 恒为带时区的 ISO 8601;靠它区分五字段(带作者时间)与四字段的历史格式。 */
+const ISO_TIMESTAMP_RE = /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d+)?(?:Z|[+-]\d{2}:?\d{2})$/;
+
 /**
- * 解析 `git log -z --format='%H%x00%cI%x00%s%x00%b%x00' --name-only` 的输出。
- * 实测格式:每条 commit = sha/iso/subject/body 四个 NUL 分隔字段,随后一个
- * 空字段,再是「\n+文件名」开头的若干 NUL 分隔文件字段,直接接下一条的 sha。
+ * 解析 `git log -z --format='%H%x00%cI%x00%aI%x00%s%x00%b%x00' --name-only` 的输出。
+ * 实测格式:每条 commit = sha/提交时间/作者时间/subject/body 五个 NUL 分隔字段,
+ * 随后一个空字段,再是「\n+文件名」开头的若干 NUL 分隔文件字段,直接接下一条的 sha。
+ * 四字段(无作者时间)的历史输出照常可解:第三个字段不是 ISO 时间戳就是 subject。
  */
 export function parseGitLogFiles(raw: string): RepoCommitRaw[] {
   if (!raw) return [];
@@ -102,19 +127,47 @@ export function parseGitLogFiles(raw: string): RepoCommitRaw[] {
       i += 1;
       continue;
     }
-    const [sha, iso, subject, body] = fields.slice(i, i + 4) as [string, string, string, string];
-    const committedAt = Date.parse(iso);
-    let j = i + 4;
+    const hasAuthorDate = ISO_TIMESTAMP_RE.test(fields[i + 2] ?? '');
+    const headerEnd = i + (hasAuthorDate ? 5 : 4);
+    const subject = fields[hasAuthorDate ? i + 3 : i + 2] ?? '';
+    const body = fields[hasAuthorDate ? i + 4 : i + 3] ?? '';
+    const authoredAt = hasAuthorDate ? Date.parse(fields[i + 2]!) : NaN;
+    const committedAt = Date.parse(fields[i + 1]!);
+    let j = headerEnd;
     const files: string[] = [];
     while (j < fields.length && !isCommitStart(j)) {
       const file = fields[j]!.replace(/^\n+/, '');
       if (file) files.push(file);
       j += 1;
     }
-    commits.push({ sha, committedAt, subject: subject ?? '', body: body ?? '', files });
+    commits.push({
+      sha: fields[i]!, committedAt, authoredAt: Number.isFinite(authoredAt) ? authoredAt : null, subject, body, files,
+    });
     i = j;
   }
   return commits;
+}
+
+/** 消息目击与 commit 是否同一条消息:subject 规范化后相等;目击带正文时,正文各行是 commit 正文的前缀。 */
+export function messageWitnessMatchesCommit(
+  witness: { subject: string; body: string },
+  commit: { subject: string; body: string },
+): boolean {
+  if (normalizeCommitSubject(witness.subject) !== normalizeCommitSubject(commit.subject)) return false;
+  if (witness.body === '') return true;
+  const want = normalizedBodyLines(witness.body);
+  const have = normalizedBodyLines(commit.body);
+  return want.length <= have.length && want.every((line, index) => line === have[index]);
+}
+
+/** commit 的作者时间或提交时间是否落在消息目击的时间窗内。 */
+export function inMessageWindow(
+  witness: { ts: number },
+  commit: { committedAt: number; authoredAt: number | null },
+): boolean {
+  const from = witness.ts - MESSAGE_WITNESS_BEFORE_MS;
+  const to = witness.ts + MESSAGE_WITNESS_AFTER_MS;
+  return [commit.authoredAt, commit.committedAt].some((at) => at != null && at >= from && at <= to);
 }
 
 /** session 活跃窗:[started(无则 updated) - grace, updated + grace] */
@@ -163,6 +216,8 @@ export interface AttributeRepoOptions {
   sessions: SessionRecord[];
   /** session → 目击 sha 集合(可选);提供时启用 witnessed 分级。 */
   witnessesBySession?: Map<string, Set<string>>;
+  /** session → commit message 目击(可选);提供时启用消息通道(INV-3296),同样落 witnessed。 */
+  messageWitnessesBySession?: Map<string, CommitMessageWitness[]>;
   /** sessionId → 该 session 在此 repo 里碰过的 repo 相对路径集合 */
   touchesBySession: Map<string, Set<string>>;
   /**
@@ -181,7 +236,11 @@ export interface AttributeRepoOptions {
   maxCommits?: number;
 }
 
-/** 单 repo 的 commit 归因:一次 git log,trailer 优先,否则时间窗 candidate。 */
+/**
+ * 单 repo 的 commit 归因:一次主 git log,trailer 优先,其次 sha 目击,否则时间窗
+ * candidate。主 log 有条数上限,上限之外的部分各自用有界的定点查询补:sha 目击逐个
+ * git show,消息目击按 subject 做定点查询(INV-3296)。
+ */
 export function attributeRepoCommits(options: AttributeRepoOptions): SessionCommit[] {
   const { repo, sessions, touchesBySession, git } = options;
   const grace = options.graceMs ?? SESSION_GRACE_MS;
@@ -198,67 +257,58 @@ export function attributeRepoCommits(options: AttributeRepoOptions): SessionComm
       `--since=${new Date(since).toISOString()}`,
       `--until=${new Date(until).toISOString()}`,
       '-n', String(maxCommits),
-      '-z', '--format=%H%x00%cI%x00%s%x00%b%x00',
+      '-z', '--format=%H%x00%cI%x00%aI%x00%s%x00%b%x00',
       '--name-only',
     ]);
   } catch {
     return []; // git 失败/超时:跳过该 repo,不拖垮整趟扫描
   }
+  const commits = parseGitLogFiles(raw);
   const out: SessionCommit[] = [];
   const remoteShas = options.remoteShas ?? null;
   const pushedOf = (sha: string): boolean | undefined => (
     remoteShas == null ? undefined : remoteShas.has(sha)
   );
-  for (const commit of parseGitLogFiles(raw)) {
+  /** session 碰过的文件与这条 commit 改动的文件是否有交集。 */
+  const overlapOf = (session: SessionRecord, commit: RepoCommitRaw): boolean => {
+    const touched = touchesBySession.get(session.id);
+    if (!touched || touched.size === 0) return false;
+    return commit.files.some((file) => touched.has(file));
+  };
+  /** 已经按 trailer / sha 目击落了行的 (session, sha):同一档位上更高的证据在,消息目击不再落。 */
+  const strongRows = new Set<string>();
+  for (const commit of commits) {
     if (commit.committedAt < since || commit.committedAt > until) continue;
-    const overlapOf = (session: SessionRecord): boolean => {
-      const touched = touchesBySession.get(session.id);
-      if (!touched || touched.size === 0) return false;
-      return commit.files.some((file) => touched.has(file));
-    };
     const declared = sessions.filter((session) => (
       parseTrailers(commit.body).some((trailer) => sessionMatchesTrailer(session, trailer.value))
     ));
-    // 同一 commit 同一 session 只取最高档(declared > witnessed);不同 session 的
-    // declared 与 witnessed 并存落表——错误 trailer 不再压制其他会话的目击证据,
-    // 消费侧可对照两种证据自行判断(INV-1428)
-    if (options.witnessesBySession) {
-      const declaredIds = new Set(declared.map((session) => session.id));
-      const witnessed = sessions.filter((session) => {
-        if (declaredIds.has(session.id)) return false;
-        const set = options.witnessesBySession!.get(session.id);
-        if (!set) return false;
-        for (const sha of set) {
-          if (witnessMatchesSha(sha, commit.sha)) return true;
-        }
-        return false;
-      });
-      if (declared.length > 0 || witnessed.length > 0) {
-        for (const session of [...declared, ...witnessed]) {
-          out.push({
-            sessionId: session.id,
-            repo: repo.url,
-            sha: commit.sha,
-            kind: declaredIds.has(session.id) ? 'declared' : 'witnessed',
-            ts: commit.committedAt,
-            summary: commit.subject,
-            fileOverlap: overlapOf(session),
-            pushed: pushedOf(commit.sha),
-          });
-        }
-        continue;
+    // 同一 commit 同一 session 只取最高档(declared > sha 目击);不同 session 的两档
+    // 并存落表——错误 trailer 不再压制其他会话的目击证据,消费侧可对照两种证据
+    // 自行判断(INV-1428)。消息目击在下面的定点查询里落,档位低于这两档。
+    const declaredIds = new Set(declared.map((session) => session.id));
+    const shaWitnessed = options.witnessesBySession ? sessions.filter((session) => {
+      if (declaredIds.has(session.id)) return false;
+      const set = options.witnessesBySession!.get(session.id);
+      if (!set) return false;
+      for (const sha of set) {
+        if (witnessMatchesSha(sha, commit.sha)) return true;
       }
-    } else if (declared.length > 0) {
-      for (const session of declared) {
+      return false;
+    }) : [];
+    if (declared.length > 0 || shaWitnessed.length > 0) {
+      for (const session of [...declared, ...shaWitnessed]) {
+        const evidence: SessionCommit['evidence'] = declaredIds.has(session.id) ? 'trailer' : 'sha';
+        strongRows.add(`${session.id}\u0000${commit.sha}`);
         out.push({
           sessionId: session.id,
           repo: repo.url,
           sha: commit.sha,
-          kind: 'declared',
+          kind: evidence === 'trailer' ? 'declared' : 'witnessed',
           ts: commit.committedAt,
           summary: commit.subject,
-          fileOverlap: overlapOf(session),
+          fileOverlap: overlapOf(session, commit),
           pushed: pushedOf(commit.sha),
+          evidence,
         });
       }
       continue;
@@ -272,7 +322,7 @@ export function attributeRepoCommits(options: AttributeRepoOptions): SessionComm
         const [from, to] = windowOf(session, grace);
         return commit.committedAt >= from && commit.committedAt <= to;
       })
-      .map((session) => ({ session, overlap: overlapOf(session) }))
+      .map((session) => ({ session, overlap: overlapOf(session, commit) }))
       .filter(({ session, overlap }) => !touched.has(session.id) || overlap)
       .sort((a, b) => Number(b.overlap) - Number(a.overlap) || b.session.updatedAt - a.session.updatedAt)
       .slice(0, CANDIDATE_PER_COMMIT_MAX);
@@ -309,6 +359,7 @@ export function attributeRepoCommits(options: AttributeRepoOptions): SessionComm
         const meta = showCommitMeta(git, repo.root, prefix);
         if (meta) {
           seenShas.add(meta.sha);
+          strongRows.add(`${session.id}\u0000${meta.sha}`);
           out.push({
             sessionId: session.id,
             repo: repo.url,
@@ -318,12 +369,138 @@ export function attributeRepoCommits(options: AttributeRepoOptions): SessionComm
             summary: meta.subject,
             fileOverlap: overlapFor(session),
             pushed: pushedOf(meta.sha),
+            evidence: 'sha',
           });
         }
       }
     }
   }
+  if (options.messageWitnessesBySession) landMessageWitnesses(options, out, strongRows, overlapOf, pushedOf);
   return out;
+}
+
+/**
+ * 消息目击落表(INV-3296):命令里写明的 commit message 与 git 历史按「消息相同 +
+ * 时间窗 + 窗内唯一」对上,落 witnessed(evidence=message)。
+ *
+ * 不在上面的主 log 里找——它有 -n 上限,繁忙 repo 里更早的 commit 被截掉(本机实测
+ * 60 天窗口:665 条能唯一对上的目击,只有 171 条落在前 300 条 commit 里)。这里按
+ * subject 做定点查询,分两次有界调用:
+ *
+ *   1. `git log --fixed-strings --grep=<subject>…`,只取 sha / 时间 / subject:输出只有
+ *      命中这些 subject 的 commit,不随 repo 大小增长;唯一性也在这份完整结果上判定。
+ *   2. 命中的 sha 再取一次正文与改动文件(带正文的目击要比对正文前缀;fileOverlap
+ *      要文件列表),`--no-walk=unsorted` 只列这几个 sha。
+ *
+ * 用固定字符串而不是正则:本机实测 120 个 repo,正则版在大 repo 上超过 5s 超时(两个
+ * repo 的目击全部落空),固定字符串 p90 43ms、最大 1.1s,召回相同(905 条目击里
+ * subject 空白对不上的 0 条)。固定字符串取命令里写明的 subject 原样(git 的 %s 除
+ * 行尾空白外不改写),正文的比对仍在 JS 里按规范化口径做。
+ *
+ * 模式必须写成连写的 `--grep=<subject>`:`git log` 没有 `-e <pattern>`(那是
+ * `git grep` 的写法),分开写时 git 把 pattern 当成非选项参数,整条命令 fatal
+ * (本机实测 120 个 repo 全部落空)。单测的假 git runner 不校验参数,所以有一条
+ * 起真仓库的用例盯着这一点。
+ *
+ * 同一 (session, sha) 已有 trailer / sha 目击的行时不再落(档位更低);被消息目击
+ * 认领的 commit,其它会话的 candidate 行撤掉。git 失败 / 超时:这一趟只是不落
+ * 消息目击。
+ */
+function landMessageWitnesses(
+  options: AttributeRepoOptions,
+  out: SessionCommit[],
+  strongRows: Set<string>,
+  overlapOf: (session: SessionRecord, commit: RepoCommitRaw) => boolean,
+  pushedOf: (sha: string) => boolean | undefined,
+): void {
+  const { repo, sessions, git } = options;
+  const pending: Array<{ session: SessionRecord; witness: CommitMessageWitness }> = [];
+  for (const session of sessions) {
+    for (const witness of options.messageWitnessesBySession!.get(session.id) ?? []) pending.push({ session, witness });
+  }
+  if (pending.length === 0) return;
+  const subjects = [...new Set(pending.map(({ witness }) => witness.subject.trim()))].filter((subject) => subject !== '');
+  if (subjects.length === 0) return;
+  const since = Math.min(...pending.map(({ witness }) => witness.ts)) - MESSAGE_WITNESS_BEFORE_MS;
+  const until = Math.max(...pending.map(({ witness }) => witness.ts)) + MESSAGE_WITNESS_AFTER_MS;
+  let heads: RepoCommitRaw[];
+  try {
+    heads = parseGitLogFiles(git([
+      '-C', repo.root,
+      'log', '--exclude=refs/stash', '--all', '--no-merges',
+      `--since=${new Date(since).toISOString()}`,
+      `--until=${new Date(until).toISOString()}`,
+      '-n', String(MESSAGE_LOOKUP_MAX),
+      '-z', '--format=%H%x00%cI%x00%aI%x00%s%x00',
+      '--fixed-strings',
+      ...subjects.map((subject) => `--grep=${subject}`),
+    ]));
+  } catch {
+    return;
+  }
+  const bySubject = new Map<string, RepoCommitRaw[]>();
+  for (const commit of heads) {
+    const key = normalizeCommitSubject(commit.subject);
+    const list = bySubject.get(key) ?? [];
+    list.push(commit);
+    bySubject.set(key, list);
+  }
+  /** subject 相同且落在目击时间窗内的 commit;正文还没取,带正文的目击等详情到手再比。 */
+  const candidatesOf = (witness: CommitMessageWitness): RepoCommitRaw[] => (
+    (bySubject.get(normalizeCommitSubject(witness.subject)) ?? [])
+      .filter((commit) => inMessageWindow(witness, commit))
+  );
+  const candidateShas = new Set<string>();
+  for (const { witness } of pending) {
+    for (const commit of candidatesOf(witness)) candidateShas.add(commit.sha);
+  }
+  if (candidateShas.size === 0) return;
+  let details: RepoCommitRaw[];
+  try {
+    details = parseGitLogFiles(git([
+      '-C', repo.root,
+      'log', '--no-walk=unsorted',
+      '-z', '--format=%H%x00%cI%x00%aI%x00%s%x00%b%x00', '--name-only',
+      ...[...candidateShas].slice(0, MESSAGE_DETAIL_MAX),
+    ]));
+  } catch {
+    return;
+  }
+  const detailBySha = new Map(details.map((commit) => [commit.sha, commit] as const));
+  /** 目击在时间窗内恰好对上一条 commit 时返回它;对不上、多于一条(歧义)或详情不全时返回 null。 */
+  const uniqueCommitOf = (witness: CommitMessageWitness): RepoCommitRaw | null => {
+    const candidates = candidatesOf(witness);
+    if (candidates.some((commit) => !detailBySha.has(commit.sha))) return null;
+    const matches = candidates.filter((commit) => messageWitnessMatchesCommit(witness, detailBySha.get(commit.sha)!));
+    return matches.length === 1 ? matches[0]! : null;
+  };
+  const matched = new Map<string, SessionRecord[]>();
+  for (const { session, witness } of pending) {
+    const commit = uniqueCommitOf(witness);
+    if (!commit) continue;
+    if (strongRows.has(`${session.id}\u0000${commit.sha}`)) continue;
+    const list = matched.get(commit.sha) ?? [];
+    if (!list.includes(session)) list.push(session);
+    matched.set(commit.sha, list);
+  }
+  for (let i = out.length - 1; i >= 0; i -= 1) {
+    if (out[i]!.kind === 'candidate' && matched.has(out[i]!.sha)) out.splice(i, 1);
+  }
+  for (const commit of details) {
+    for (const session of matched.get(commit.sha) ?? []) {
+      out.push({
+        sessionId: session.id,
+        repo: repo.url,
+        sha: commit.sha,
+        kind: 'witnessed',
+        ts: commit.committedAt,
+        summary: commit.subject,
+        fileOverlap: overlapOf(session, commit),
+        pushed: pushedOf(commit.sha),
+        evidence: 'message',
+      });
+    }
+  }
 }
 
 const REPO_YIELD_BATCH = 5;
@@ -398,7 +575,7 @@ function landOutOfWindowWitnesses(
         resolved = {
           sessionId: witness.sessionId, repo: repo.url, sha: meta.sha, kind: 'witnessed',
           ts: meta.committedAt, summary: meta.subject, fileOverlap: false,
-          pushed: pushedOfSha(git, repo.root, meta.sha),
+          pushed: pushedOfSha(git, repo.root, meta.sha), evidence: 'sha',
         };
         break;
       }
@@ -474,6 +651,15 @@ export async function collectSessionCommits(
     set.add(w.sha);
     witnessesBySession.set(w.sessionId, set);
   }
+  // commit message 目击同样一次读入:session → 消息目击列表(消息通道,INV-3296)。
+  // 窗口外的会话不在这里补落:它们的行是活跃时算好的,更早的要靠一次宽窗口刷新
+  //(planofplan sessions --refresh --days N)重算
+  const messageWitnessesBySession = new Map<string, CommitMessageWitness[]>();
+  for (const w of store.listCommitMessageWitnesses()) {
+    const list = messageWitnessesBySession.get(w.sessionId) ?? [];
+    list.push(w);
+    messageWitnessesBySession.set(w.sessionId, list);
+  }
   const all: SessionCommit[] = [];
   let processed = 0;
   for (const { repo, sessions: repoSessions } of byRepo.values()) {
@@ -501,7 +687,10 @@ export async function collectSessionCommits(
       remoteShas = null;
     }
     try {
-      all.push(...attributeRepoCommits({ repo, sessions: repoSessions, touchesBySession, touchedSessionIds, remoteShas, witnessesBySession, git }));
+      all.push(...attributeRepoCommits({
+        repo, sessions: repoSessions, touchesBySession, touchedSessionIds, remoteShas, witnessesBySession,
+        messageWitnessesBySession, git,
+      }));
     } catch {
       /* 单 repo 归因失败不拖垮整趟扫描 */
     }

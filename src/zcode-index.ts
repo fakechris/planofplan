@@ -2,7 +2,13 @@ import { Database } from 'bun:sqlite';
 import { textRow, toolRow } from './transcript.ts';
 import { opOfTool, filePathOfInput, normalizeTouchPath } from './file-touches.ts';
 import { TOUCH_BYTES } from './session-repos.ts';
-import { isGitCommitCommand, shaFromOutput, type CommitWitness } from './commit-witness.ts';
+import {
+  isGitCommitCommand,
+  messageWitnessesOfCommand,
+  shaFromOutput,
+  type CommitMessageWitness,
+  type CommitWitness,
+} from './commit-witness.ts';
 import type { SessionFileTouch, SessionMessageRow } from './types.ts';
 
 /**
@@ -20,12 +26,14 @@ import type { SessionFileTouch, SessionMessageRow } from './types.ts';
  *   (m.time_created, p.time_created, p.id)下的全 part 枚举位置 ×1000,
  *   patch 分支 +fIdx;bash/shell/exec 排除;state.workdir 覆盖 cwd;
  * - witness:只认 json_extract(type)='tool'(不含 tool-call),ts 取
- *   state.time ?? m.time_created。
+ *   state.time ?? m.time_created。消息目击(commit message 全文,INV-3296)
+ *   同一趟产出,条件相同。
  */
 export interface ZcodeSessionExtraction {
   messages: SessionMessageRow[];
   touches: SessionFileTouch[];
   witnesses: CommitWitness[];
+  messageWitnesses: CommitMessageWitness[];
   /** 头部 TOUCH_BYTES 内的已解析 part(zcode 的 repo/touch 归因原料),
    *  与通用 JSONL 路径同语义;替代旧 recordsFromZcodeDb 的第三趟全量。 */
   headRecords: unknown[];
@@ -48,11 +56,11 @@ export function extractZcodeSession(
   fallbackCwd: string | null,
 ): ZcodeSessionExtraction {
   const messages: SessionMessageRow[] = [];
-  const { touches, witnesses, headRecords } = extractZcodeSessionStreaming(
+  const { touches, witnesses, messageWitnesses, headRecords } = extractZcodeSessionStreaming(
     db, nativeId, sessionId, fallbackCwd,
     (batch) => { messages.push(...batch); },
   );
-  return { messages, touches, witnesses, headRecords };
+  return { messages, touches, witnesses, messageWitnesses, headRecords };
 }
 
 /**
@@ -67,8 +75,9 @@ export function extractZcodeSessionStreaming(
   sessionId: string,
   fallbackCwd: string | null,
   onMessages: (rows: SessionMessageRow[]) => void,
-): { touches: SessionFileTouch[]; witnesses: CommitWitness[]; headRecords: unknown[] } {
+): { touches: SessionFileTouch[]; witnesses: CommitWitness[]; messageWitnesses: CommitMessageWitness[]; headRecords: unknown[] } {
   const witnesses: CommitWitness[] = [];
+  const messageWitnesses: CommitMessageWitness[] = [];
   const touchSpecs: TouchSpec[] = [];
   // touch 视图的排序引用(全 part,含解析失败与不产 touch 的 part):
   // ordinal 是「位置」而非「命中数」,必须按完整枚举序编号
@@ -139,15 +148,18 @@ export function extractZcodeSessionStreaming(
         }
       }
 
-      // witness:只认 type='tool'(旧查询的 json_extract 条件不含 tool-call)
+      // witness:只认 type='tool'(旧查询的 json_extract 条件不含 tool-call);
+      // 消息目击(INV-3296)同趟产出:命令里写明的 commit message,不看输出
       if (part.type === 'tool') {
         const command = typeof part.state?.input?.command === 'string' ? part.state!.input!.command! : '';
-        if (command && isGitCommitCommand(command)) {
-          const raw = typeof part.state?.output === 'string' ? part.state.output : '';
-          const sha = shaFromOutput(raw);
-          if (sha) {
-            witnesses.push({ sessionId, sha, ts: typeof part.state?.time === 'number' ? part.state.time : ts });
+        if (command) {
+          const witnessTs = typeof part.state?.time === 'number' ? part.state.time : ts;
+          if (isGitCommitCommand(command)) {
+            const raw = typeof part.state?.output === 'string' ? part.state.output : '';
+            const hit = shaFromOutput(raw);
+            if (hit) witnesses.push({ sessionId, sha: hit, ts: witnessTs });
           }
+          messageWitnesses.push(...messageWitnessesOfCommand(sessionId, command, witnessTs));
         }
       }
     } else if (part.type === 'patch') {
@@ -191,5 +203,5 @@ export function extractZcodeSessionStreaming(
     ts: spec.ts,
     ordinal: (positionById.get(spec.partId) ?? 0) * 1000 + (spec.fIdx >= 0 ? spec.fIdx : 0),
   }));
-  return { touches, witnesses, headRecords };
+  return { touches, witnesses, messageWitnesses, headRecords };
 }

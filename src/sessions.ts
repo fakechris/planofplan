@@ -25,7 +25,15 @@ import { repoRefOf, sessionProjectNames } from './repos.ts';
 import { attachRepos, extractSessionRepos, TOUCH_BYTES } from './session-repos.ts';
 import { messagesFromRecord, messagesFromZcodeDb, isClaudeMetaRecord, isClaudeCompactSummary, isCodexMetaUserText, MESSAGE_PARSER_VERSION } from './transcript.ts';
 import { touchesFromRecord } from './file-touches.ts';
-import { commitWitnessesFromRecord, commitWitnessesFromZcodeDb, type WitnessPairing } from './commit-witness.ts';
+import {
+  commitMessageWitnessesFromRecord,
+  commitWitnessesFromRecord,
+  commitWitnessesFromZcodeDb,
+  shellCommandsFromRecord,
+  type CommitMessageWitness,
+  type CommitWitness as CommitWitnessType,
+  type WitnessPairing,
+} from './commit-witness.ts';
 import { collectSessionCommits } from './commit-attribution.ts';
 import { linkHandoffTargets } from './handoff.ts';
 import {
@@ -1115,14 +1123,23 @@ function indexSessionFileMessages(
       const touches = lines.flatMap(({ record, line }) => (
         touchesFromRecord(session.provider, session.id, record, line, session.cwd)
       ));
-      // 同趟顺手产出 commit 目击:git commit 的 tool_result 里印着 sha
-      const witnesses = lines.flatMap(({ record }) => (
-        commitWitnessesFromRecord(session.provider, session.id, record, witnessPairing)
-      ));
+      // 同趟顺手产出 commit 目击:git commit 的 tool_result 里印着 sha;命令里写明的
+      // commit message 是另一条通道(-q 提交没有 sha 也能对上,INV-3296)。命令只解析一次;
+      // 输出记录没有命令,但 sha 目击要从它取,所以每条记录都过一遍
+      const witnesses: CommitWitnessType[] = [];
+      const messageWitnesses: CommitMessageWitness[] = [];
+      for (const { record } of lines) {
+        const commands = shellCommandsFromRecord(session.provider, record);
+        witnesses.push(...commitWitnessesFromRecord(session.provider, session.id, record, witnessPairing, commands));
+        if (commands.length > 0) {
+          messageWitnesses.push(...commitMessageWitnessesFromRecord(session.provider, session.id, record, commands));
+        }
+      }
       // 写入失败直接抛出:整个文件的事务回滚,水位不前进,下一轮重试(INV-903)
       store.upsertSessionMessages(messages);
       store.upsertSessionTouches(touches);
       store.upsertSessionCommitWitnesses(witnesses);
+      store.upsertSessionCommitMessageWitnesses(messageWitnesses);
       for (const { record, end } of lines) {
         if (session.provider === 'claude'
           && record.type === 'ai-title'
@@ -1325,7 +1342,9 @@ export async function collectSessionCatalog(store: Store, options: SessionCollec
             const withWork = attachGit(row);
             store.upsertSessionMessages(messagesFromOpencodeDb(file.path, row.nativeId, row.id, conn ?? undefined));
             store.upsertSessionTouches(touchesFromOpencodeDb(file.path, row.nativeId, row.id, row.cwd, conn ?? undefined));
-            store.upsertSessionCommitWitnesses(commitWitnessesFromOpencodeDb(file.path, row.nativeId, row.id, conn ?? undefined));
+            const opencodeWitnesses = commitWitnessesFromOpencodeDb(file.path, row.nativeId, row.id, conn ?? undefined);
+            store.upsertSessionCommitWitnesses(opencodeWitnesses.sha);
+            store.upsertSessionCommitMessageWitnesses(opencodeWitnesses.message);
             const repos = extractSessionRepos(withWork, { records: recordsFromOpencodeDb(file.path, row.nativeId, conn ?? undefined) });
             opencodeRows.push(attachRepos(withWork, repos));
             opencodeDone += 1;
@@ -1459,10 +1478,13 @@ export async function collectSessionCatalog(store: Store, options: SessionCollec
                     });
                     store.upsertSessionTouches(extracted.touches);
                     store.upsertSessionCommitWitnesses(extracted.witnesses);
+                    store.upsertSessionCommitMessageWitnesses(extracted.messageWitnesses);
                     sessionRepos = extractSessionRepos(withWork, { records: extracted.headRecords });
                   } else {
+                    const fallback = commitWitnessesFromZcodeDb(file.path, row.nativeId, row.id);
                     store.upsertSessionMessages(messagesFromZcodeDb(file.path, row.nativeId, row.id));
-                    store.upsertSessionCommitWitnesses(commitWitnessesFromZcodeDb(file.path, row.nativeId, row.id));
+                    store.upsertSessionCommitWitnesses(fallback.sha);
+                    store.upsertSessionCommitMessageWitnesses(fallback.message);
                     store.upsertSessionTouches(touchesFromOpencodeDb(file.path, row.nativeId, row.id, row.cwd));
                   }
                 } catch {
@@ -1523,7 +1545,9 @@ export async function collectSessionCatalog(store: Store, options: SessionCollec
         // zcode 正文在其自有 sqlite:part id 稳定,upsert 幂等,维持"总是重扫"
         try {
           store.upsertSessionMessages(messagesFromZcodeDb(file.path, row.nativeId, row.id));
-          store.upsertSessionCommitWitnesses(commitWitnessesFromZcodeDb(file.path, row.nativeId, row.id));
+          const zcodeWitnesses = commitWitnessesFromZcodeDb(file.path, row.nativeId, row.id);
+          store.upsertSessionCommitWitnesses(zcodeWitnesses.sha);
+          store.upsertSessionCommitMessageWitnesses(zcodeWitnesses.message);
           // part/message 表与 opencode 同构,文件触碰沿用同一抽取(INV-902)
           store.upsertSessionTouches(touchesFromOpencodeDb(file.path, row.nativeId, row.id, row.cwd));
         } catch {
@@ -1539,7 +1563,9 @@ export async function collectSessionCatalog(store: Store, options: SessionCollec
               store.deleteSessionTouches(row.id);
               store.upsertSessionMessages(messagesFromAmpThread(file.path, row.nativeId, row.id));
               store.upsertSessionTouches(touchesFromAmpThread(file.path, row.nativeId, row.id, row.cwd));
-              store.upsertSessionCommitWitnesses(commitWitnessesFromAmpThread(file.path, row.nativeId, row.id));
+              const ampWitnesses = commitWitnessesFromAmpThread(file.path, row.nativeId, row.id);
+              store.upsertSessionCommitWitnesses(ampWitnesses.sha);
+              store.upsertSessionCommitMessageWitnesses(ampWitnesses.message);
               store.upsertSessionIndexState({
                 path: readPath,
                 mtimeMs: readMtimeMs,

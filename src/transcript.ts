@@ -323,7 +323,9 @@ export const TOOL_INPUT_MAX = 2_000;
 // v15: commit 目击提取修复(INV-3297):codex exec 的 cmd 键可不带引号 / 反引号模板串、
 //      换行分隔的命令、heredoc 正文不算命令。目击是消息解析的副产品,水位不升
 //      存量会话就不会重新解析,修复对新解析的字节才生效——全量重扫一次补齐
-export const MESSAGE_PARSER_VERSION = 15;
+// v16: commit message 目击(INV-3296):git commit 命令里写明的消息全文。同是消息
+//      解析的副产品,存量会话要重新解析一次才会补出(首趟 90 天扫描约 8 分钟)
+export const MESSAGE_PARSER_VERSION = 16;
 
 function clipField(text: string, max = MESSAGE_TEXT_MAX): string {
   return text.length > max ? `${text.slice(0, max)}…` : text;

@@ -386,8 +386,17 @@ export interface SessionCommit {
   /** repo url,与 session_repos.url 对齐。 */
   repo: string;
   sha: string;
-  /** declared = trailer 声明;witnessed = transcript 目击 git commit 输出 sha;candidate = 时间窗推断。 */
+  /**
+   * declared = trailer 声明;witnessed = transcript 目击 git commit 输出 sha,或命令里
+   * 写明的 commit message 与 git log 对上(INV-3296);candidate = 时间窗推断。
+   */
   kind: 'declared' | 'witnessed' | 'candidate';
+  /**
+   * 证据来路:trailer = commit message 里的声明;sha = 输出里目击到的 sha;
+   * message = 命令里的消息 + 时间窗 + 窗内唯一。message 比 sha 弱(不直接指认 sha),
+   * 比 candidate 强。candidate 没有来路。
+   */
+  evidence?: CommitEvidence;
   ts: number | null;
   summary: string;
   /** commit 触碰文件与 session_file_touches 有交集(candidate 里的强信号)。 */
@@ -398,6 +407,8 @@ export interface SessionCommit {
    */
   pushed?: boolean;
 }
+
+export type CommitEvidence = 'trailer' | 'sha' | 'message';
 
 /** projects 表行:一等项目实体,身份 = git remote URL(无 remote 退化为 root path)。 */
 export interface Project {
@@ -831,6 +842,17 @@ export interface CommitProvenanceAuthor {
   source: string;
 }
 
+/**
+ * 该会话写过的行落在这条 commit 的位置(INV-3296):按文件给出 [start, end] 行号区间
+ * (新文件行号,1 起;相邻行合并成一个区间)。
+ */
+export interface CommitProvenanceHitRanges {
+  file: string;
+  ranges: Array<[number, number]>;
+  /** 区间数超过上限被截断,只保留最靠前的若干个。 */
+  truncated: boolean;
+}
+
 export interface CommitProvenanceSessionHit {
   provider: string;
   sessionId: string;
@@ -839,6 +861,8 @@ export interface CommitProvenanceSessionHit {
   strongLines: number;
   files: string[];
   title: string;
+  /** 命中的行号区间;commit 没有可解析的 @@ 头时不输出。 */
+  hitRanges?: CommitProvenanceHitRanges[];
 }
 
 export interface CommitProvenanceRecord {

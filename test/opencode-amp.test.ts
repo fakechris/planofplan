@@ -150,8 +150,12 @@ describe('OpenCode session integration', () => {
       expect(touches[0]?.toolName).toBe('write_file');
 
       const witnesses = commitWitnessesFromOpencodeDb(dbPath, 'ses_1', 'opencode:ses_1');
-      expect(witnesses).toHaveLength(1);
-      expect(witnesses[0]?.sha).toBe('abc1234');
+      expect(witnesses.sha).toHaveLength(1);
+      expect(witnesses.sha[0]?.sha).toBe('abc1234');
+      // 同一趟取出的 commit message 目击(INV-3296):时间取 state.time.start
+      expect(witnesses.message).toEqual([
+        { sessionId: 'opencode:ses_1', subject: 'feat: initial cli', body: '', ts: 2002 },
+      ]);
 
       const turns = turnsFromOpencodeDb(dbPath, 'ses_1');
       expect(turns.length).toBeGreaterThanOrEqual(2);
@@ -261,8 +265,10 @@ describe('Amp session integration', () => {
       expect(touches[0]?.filePath).toBe('/workspace/backend/db/migrations/001_index.sql');
 
       const witnesses = commitWitnessesFromAmpThread(threadPath, rec!.nativeId, rec!.id);
-      expect(witnesses).toHaveLength(1);
-      expect(witnesses[0]?.sha).toBe('ffedcba');
+      expect(witnesses.sha).toHaveLength(1);
+      expect(witnesses.sha[0]?.sha).toBe('ffedcba');
+      // 同一趟取出的 commit message 目击(INV-3296)
+      expect(witnesses.message.map((w) => w.subject)).toEqual(['add index']);
 
       const turns = turnsFromAmpThread(threadPath);
       expect(turns.length).toBeGreaterThanOrEqual(3);
