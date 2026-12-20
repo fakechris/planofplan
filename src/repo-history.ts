@@ -48,6 +48,12 @@ const TRAILER_RE = /^(Co-authored-by|Harness-Session|Amp-Thread|Generated-By|Ass
 const GH_PR_URL_RE = /github\.com\/[^/\s]+\/([^/\s]+)\/pull\/(\d+)/gi;
 const GH_PR_MERGE_RE = /gh\s+pr\s+merge\s+(\d+)/g;
 const BASH_WRITE_HINT_RE = /(?:sed\s+-i|python3|cat\s+(?:<<|>{1,2})|git\s+add|tee\s+)/;
+/**
+ * codex 的工具调用行:payload.type 是 function_call / custom_tool_call。输出行的类型带
+ * _output 后缀,匹配不上——不能用「整行不含 _output」来判断,命令文本里就可能有
+ * (本机实测一条 sed -i 改 search_output 的调用行被整行误杀,commit 掉成 unattributed)。
+ */
+const CODEX_CALL_TYPE_RE = /"type"\s*:\s*"(?:function_call|custom_tool_call)"/;
 const FILE_TOKEN_RE = /[A-Za-z0-9_./-]+\.[A-Za-z0-9]{1,8}/g;
 
 const STOP_LINES = new Set([
@@ -836,7 +842,7 @@ export function scanSessionFileIntoContext(
         || (line.includes('_output') && (pendingCommit.size > 0 || pendingPr.size > 0))
         || (!title && i < 40 && line.includes('"user"'))
         // 工具调用里的写文件线索(含 heredoc 写文件):调用行才解析,输出行不解析
-        || (line.includes('_call') && !line.includes('_output') && BASH_WRITE_HINT_RE.test(line));
+        || (CODEX_CALL_TYPE_RE.test(line) && BASH_WRITE_HINT_RE.test(line));
       if (!need) return;
       let obj: Record<string, unknown>;
       try {

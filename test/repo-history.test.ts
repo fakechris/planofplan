@@ -626,6 +626,39 @@ describe('L0 文件扫描、增量缓存、HTTP API 与只读 MCP repo_history',
     }
   });
 
+  test('codex 调用行的预筛按 payload 类型判断:命令文本里带 _output 的 sed -i 照常留下线索,输出行不解析(回归)', () => {
+    const tmp = mkdtempSync(join(tmpdir(), 'pop-scan-codex-need-'));
+    try {
+      const codexFile = join(tmp, 'rollout-output.jsonl');
+      writeFileSync(codexFile, [
+        JSON.stringify({ type: 'turn_context', timestamp: '2026-11-20T10:05:00Z', payload: { model: 'gpt-6.1-sol' } }),
+        // 调用行:命令文本里就有 _output。按「整行不含 _output」判断会把它当成输出行跳过,
+        // 这条 commit 就此失去 bash-write 线索(本机实测掉成 unattributed)
+        JSON.stringify({
+          type: 'response_item', timestamp: '2026-11-20T10:06:00Z',
+          payload: {
+            type: 'function_call', name: 'shell', call_id: 'c9',
+            arguments: JSON.stringify({ command: ['bash', '-lc', "sed -i 's/oldMarker/newMarker/' src/search_output.ts"] }),
+          },
+        }),
+        // 输出行:同样带写文件线索,但不是调用行,不产生线索
+        JSON.stringify({
+          type: 'response_item', timestamp: '2026-11-20T10:06:05Z',
+          payload: { type: 'function_call_output', call_id: 'c9', output: 'ran: tee src/not_written.ts | cat > src/also_not_written.ts' },
+        }),
+      ].join('\n') + '\n');
+
+      const ctx = createScanContext('repo', buildFileSuffixMatcher(['src/search_output.ts', 'src/not_written.ts', 'src/also_not_written.ts']));
+      scanSessionFileIntoContext('codex', codexFile, false, ctx);
+      expect(ctx.bashWritesByFile.get('src/search_output.ts')?.map((hint) => [hint.provider, hint.model])).toEqual([['codex', 'gpt-6.1-sol']]);
+      expect(ctx.bashWritesByFile.has('src/not_written.ts')).toBe(false);
+      expect(ctx.bashWritesByFile.has('src/also_not_written.ts')).toBe(false);
+      expect(ctx.writesByFile.size).toBe(0);
+    } finally {
+      rmSync(tmp, { recursive: true, force: true });
+    }
+  });
+
   test('HTTP POST /api/projects/:id/history/scan: 文件库走单飞子进程派发,不阻塞主线程', async () => {
     const tmp = mkdtempSync(join(tmpdir(), 'pop-rh-sub-'));
     try {
