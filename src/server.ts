@@ -1641,7 +1641,7 @@ export function createServer(store: Store, scheduler: Scheduler, cfg: AppConfig,
   app.put('/api/config/plans', async (c) => {
     const body = await c.req.json().catch(() => null) as {
       slug?: string; name?: string; adapter?: string;
-      enabled?: boolean; pollIntervalSec?: number; credRef?: string | null;
+      enabled?: boolean; hidden?: boolean; pollIntervalSec?: number; credRef?: string | null;
     } | null;
     if (!body?.slug || !/^[0-9a-z_-]{1,32}$/i.test(body.slug)) {
       return c.json({ ok: false, error: 'slug 必填(字母数字-_，≤32 字符)' }, 400);
@@ -1650,11 +1650,19 @@ export function createServer(store: Store, scheduler: Scheduler, cfg: AppConfig,
       return c.json({ ok: false, error: `adapter 必须是:${registeredAdapters().join('/')}` }, 400);
     }
     const existing = cfg.plans.find((plan) => plan.slug === body.slug);
+    const enabled = body.enabled ?? existing?.enabled ?? true;
+    // hidden 是展示态,保存体没带就沿用。两种情况不保留(INV-3307):停用时(停用本身
+    // 就不显示,再挂一个「已隐藏」只会让人误会)和重新启用时(启用 = 恢复显示,否则
+    // 启用后首页与菜单栏都不出现,像没启用成功)。
+    const keepHidden = enabled
+      && existing?.enabled !== false
+      && (body.hidden ?? existing?.hidden ?? false);
     const next: PlanConfig = {
       slug: body.slug,
       name: body.name?.trim() || body.slug,
       adapter: body.adapter,
-      enabled: body.enabled ?? existing?.enabled ?? true,
+      enabled,
+      ...(keepHidden ? { hidden: true } : {}),
       pollIntervalSec: Math.max(15, body.pollIntervalSec ?? existing?.pollIntervalSec ?? 60),
       credRef: body.credRef ?? existing?.credRef ?? null,
       extra: existing?.extra ?? {},
@@ -1681,6 +1689,27 @@ export function createServer(store: Store, scheduler: Scheduler, cfg: AppConfig,
     store.deletePlan(slug);
     scheduler.syncPlanEnabled(slug);
     return c.json({ ok: true, plans: cfg.plans });
+  });
+
+  // 隐藏 / 恢复显示(INV-3307):展示态由 daemon 保存,首页卡片与菜单栏下拉读同一份
+  // (/api/overview 的 hidden)。只影响展示:不动 enabled,轮询照常。
+  app.put('/api/plans/:slug/hidden', async (c) => {
+    const slug = c.req.param('slug');
+    const plan = cfg.plans.find((row) => row.slug === slug);
+    if (!plan) return c.json({ ok: false, error: 'unknown plan' }, 404);
+    let body: { hidden?: boolean } | null = null;
+    try {
+      body = (await c.req.json()) as { hidden?: boolean };
+    } catch {
+      return c.json({ ok: false, error: 'body 必须是 JSON' }, 400);
+    }
+    if (typeof body.hidden !== 'boolean') {
+      return c.json({ ok: false, error: 'hidden 必须是 boolean' }, 400);
+    }
+    if (body.hidden) plan.hidden = true;
+    else delete plan.hidden;
+    savePlansConfig(cfg.plans, cfg.backfilledAdapters);
+    return c.json({ ok: true, slug, hidden: body.hidden });
   });
 
   // plan 专属凭据:存 key(credentials.json)并把 credRef 指过来;key 空串=清除

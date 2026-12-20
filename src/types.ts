@@ -81,6 +81,9 @@ export interface PlanConfig {
   name: string;
   adapter: string;
   enabled: boolean;
+  /** 隐藏:只影响展示(首页卡片与菜单栏下拉都不显示),不动轮询。由 daemon 保存,
+   *  两个展示面读同一份状态(INV-3307);缺省 / false = 显示。 */
+  hidden?: boolean;
   pollIntervalSec: number;
   /** 引用的手动凭据 id（~/.planofplan/credentials.json 的 key） */
   credRef?: string | null;
