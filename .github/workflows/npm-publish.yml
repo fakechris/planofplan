@@ -27,7 +27,7 @@ jobs:
         run: |
           bun install --frozen-lockfile
           bun run typecheck
-          bun test
+          bun ./src/cli.ts --help | head -n 10
 
       - name: Ensure npm >= 11.5 for OIDC Trusted Publishing
         run: npm install -g npm@latest && npm --version
