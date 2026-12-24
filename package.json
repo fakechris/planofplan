@@ -1,9 +1,45 @@
 {
-  "name": "planofplan",
+  "name": "@lumenopen/planofplan",
   "version": "0.1.6",
-  "private": true,
+  "private": false,
+  "license": "MIT",
   "type": "module",
   "description": "Local insight hub for coding agents: multi-plan quota & token spend, cross-agent session index, session → requirement → commit lineage, read-only MCP",
+  "homepage": "https://github.com/fakechris/planofplan#readme",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/fakechris/planofplan.git"
+  },
+  "bugs": {
+    "url": "https://github.com/fakechris/planofplan/issues"
+  },
+  "publishConfig": {
+    "access": "public",
+    "registry": "https://registry.npmjs.org/"
+  },
+  "engines": {
+    "bun": ">=1.2.0"
+  },
+  "bin": {
+    "planofplan": "./src/cli.ts"
+  },
+  "files": [
+    "src/",
+    "web/",
+    "README.md",
+    "LICENSE"
+  ],
+  "keywords": [
+    "coding-agent",
+    "mcp",
+    "claude-code",
+    "codex",
+    "cursor",
+    "quota",
+    "session-lineage",
+    "bun",
+    "lumenopen"
+  ],
   "scripts": {
     "serve": "bun src/cli.ts serve",
     "menubar:build": "./scripts/build-menubar.sh",
