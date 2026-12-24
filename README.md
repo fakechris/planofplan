@@ -430,7 +430,7 @@ Factory Droid、Antigravity、OpenCode、Amp、WorkBuddy、豆包（DoubaoWork�
 - Kimi CLI access_token 只有 15 分钟有效期：按 onWatch 规则在过期时自动调用 `auth.kimi.com/api/oauth/token`，并把轮换后的 access/refresh token 安全写回原 `kimi-code.json`；设 `KIMI_USE_REFRESH=0` 可关闭
 - Kimi 周额度接口按 100 计（97/100 = 剩余 3%）；5h 窗口接口无 used 字段，用 remaining 反推
 - 默认只监听回环地址、无鉴权；远程访问必须同时设 `PLANOFPLAN_BIND` + `PLANOFPLAN_TOKEN`（见上文）
-- release 只发源码：app 签名依赖本机自签证书 `Lumen Local Codesign`，需要在本机 `bun run menubar:build`
+- GitHub Release 只附源码（不附 macOS app 二进制）：app 签名依赖本机自签证书 `Lumen Local Codesign`，需要在本机 `bun run menubar:build`；CLI 已通过 npm 发布为 `@lumenopen/planofplan`（需 Bun `>= 1.2`）
 - UI 的启停/授权开关写 db，重启后以 config.json 为准（文档见设计 §8）
 
 ## 测试
@@ -439,3 +439,10 @@ Factory Droid、Antigravity、OpenCode、Amp、WorkBuddy、豆包（DoubaoWork�
 bun test           # 全量单元测试（adapter 解析、扫描器、归因、MCP、server 等）
 bun run typecheck  # tsc --noEmit
 ```
+
+## npm 发布（自动）
+
+CLI 包 [`@lumenopen/planofplan`](https://www.npmjs.com/package/@lumenopen/planofplan) 已接入 **npm OIDC Trusted Publishing**（`.github/workflows/npm-publish.yml`），自动签发 Sigstore Provenance，无需本机 `npm publish` 或 `NPM_TOKEN`：
+
+1. 安装 / 直接运行：`bunx @lumenopen/planofplan status` 或 `npm install -g @lumenopen/planofplan`（运行时需 Bun `>= 1.2.0`）。
+2. 发版：递增 `package.json` 的 `version` 并合入 `main`，然后执行 `gh release create vX.Y.Z --generate-notes`（也可手动 `workflow_dispatch` 触发 `npm-publish.yml`）。
