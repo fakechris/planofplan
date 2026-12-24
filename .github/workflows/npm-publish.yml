@@ -1,0 +1,48 @@
+name: npm Publish
+
+on:
+  release:
+    types: [published]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+  id-token: write
+
+jobs:
+  publish-npm:
+    name: Publish @lumenopen/planofplan to npm
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: oven-sh/setup-bun@v2
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+          registry-url: "https://registry.npmjs.org"
+
+      - name: Install dependencies & verify
+        run: |
+          bun install --frozen-lockfile
+          bun run typecheck
+          bun test
+
+      - name: Ensure npm >= 11.5 for OIDC Trusted Publishing
+        run: npm install -g npm@latest && npm --version
+
+      - name: Audit tarball contents
+        run: npm pack --dry-run
+
+      - name: Publish to npm
+        env:
+          NODE_AUTH_TOKEN: ${{ secrets.NPM_TOKEN }}
+        run: |
+          if [ -n "$NODE_AUTH_TOKEN" ]; then
+            npm publish --access public --provenance
+          else
+            rm -f ~/.npmrc "$NPM_CONFIG_USERCONFIG"
+            unset NODE_AUTH_TOKEN NPM_CONFIG_USERCONFIG
+            npm publish --access public --provenance --registry=https://registry.npmjs.org/
+          fi
