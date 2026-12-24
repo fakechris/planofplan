@@ -2413,7 +2413,8 @@ let latestKnowledge = null;
 let openKnowledgeId = null;
 const KNOWLEDGE_KIND_LABELS = { constraint: '约束', decision: '决定', 'failed-attempt': '失败尝试' };
 
-async function refreshKnowledge() {
+// notice:操作成功的提示。重渲染会换掉 #kcResult,所以渲染完再写一次。
+async function refreshKnowledge(notice = '') {
   if (!document.getElementById('knowledgeList')) return;
   try {
     const view = document.getElementById('knowledgeView')?.value || 'effective';
@@ -2422,6 +2423,8 @@ async function refreshKnowledge() {
     latestKnowledge = null;
   }
   renderKnowledge();
+  const resultEl = notice && document.getElementById('knowledgeReader')?.querySelector('#kcResult');
+  if (resultEl) resultEl.textContent = notice;
 }
 
 function knowledgeStatusBadge(card, now = Date.now()) {
@@ -2513,8 +2516,9 @@ function bindKnowledgeReaderActions(readerEl, cardId) {
       await request(`/api/knowledge/cards/${encodeURIComponent(cardId)}/status`, {
         method: 'POST', body: JSON.stringify({ status: 'reviewed', reviewer }),
       });
-      result().textContent = '已审核通过。';
-      void refreshKnowledge();
+      const notice = '已审核通过。';
+      result().textContent = notice;
+      void refreshKnowledge(notice);
     } catch (error) { result().textContent = `审核失败:${error?.message || error}`; }
   });
   readerEl.querySelector('[data-kc-reject]')?.addEventListener('click', async () => {
@@ -2522,8 +2526,9 @@ function bindKnowledgeReaderActions(readerEl, cardId) {
       await request(`/api/knowledge/cards/${encodeURIComponent(cardId)}/status`, {
         method: 'POST', body: JSON.stringify({ status: 'rejected' }),
       });
-      result().textContent = '已驳回(保留存档,不再作为建议)。';
-      void refreshKnowledge();
+      const notice = '已驳回(保留存档,不再作为建议)。';
+      result().textContent = notice;
+      void refreshKnowledge(notice);
     } catch (error) { result().textContent = `驳回失败:${error?.message || error}`; }
   });
   readerEl.querySelector('[data-kc-reopen]')?.addEventListener('click', async () => {
@@ -2531,8 +2536,9 @@ function bindKnowledgeReaderActions(readerEl, cardId) {
       await request(`/api/knowledge/cards/${encodeURIComponent(cardId)}/status`, {
         method: 'POST', body: JSON.stringify({ status: 'candidate' }),
       });
-      result().textContent = '已退回待审核。';
-      void refreshKnowledge();
+      const notice = '已退回待审核。';
+      result().textContent = notice;
+      void refreshKnowledge(notice);
     } catch (error) { result().textContent = `退回失败:${error?.message || error}`; }
   });
   readerEl.querySelector('[data-kc-counter]')?.addEventListener('click', async () => {
@@ -2542,8 +2548,9 @@ function bindKnowledgeReaderActions(readerEl, cardId) {
       await request(`/api/knowledge/cards/${encodeURIComponent(cardId)}/counterexamples`, {
         method: 'POST', body: JSON.stringify({ text }),
       });
-      result().textContent = '已记录反例。';
-      void refreshKnowledge();
+      const notice = '已记录反例。';
+      result().textContent = notice;
+      void refreshKnowledge(notice);
     } catch (error) { result().textContent = `记录失败:${error?.message || error}`; }
   });
 }
@@ -2574,8 +2581,9 @@ async function submitKnowledgeForm(readerEl, extra = {}) {
         expiresAt: expiresDays >= 1 ? Date.now() + expiresDays * 86_400_000 : undefined,
       }),
     });
-    result.textContent = `已创建候选卡 ${res?.card?.id || ''},待人工审核。`;
-    void refreshKnowledge();
+    const notice = `已创建候选卡 ${res?.card?.id || ''},待人工审核。`;
+    result.textContent = notice;
+    void refreshKnowledge(notice);
   } catch (error) {
     result.textContent = `创建失败:${error?.message || error}`;
   }

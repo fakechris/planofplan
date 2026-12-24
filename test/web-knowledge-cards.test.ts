@@ -19,6 +19,7 @@ type Reader = { querySelector: (selector: string) => FakeElement | null };
 type PageCode = {
   bindKnowledgeReaderActions: (reader: Reader, cardId: string) => void;
   bindKnowledgeCreateForm: (reader: Reader, extra?: { repo?: string; note?: string }) => void;
+  openCard: (id: string) => void;
 };
 
 class FakeElement {
@@ -29,7 +30,19 @@ class FakeElement {
   click() { this.onClick?.(); }
 }
 
-function setup() {
+// 真实页面里 renderKnowledge() 给 reader 的 innerHTML 赋值,里面的元素全部换新
+class FakeReader {
+  renders = 0;
+  private elements: Record<string, FakeElement> = {};
+  constructor(private readonly values: Record<string, string>) { this.rebuild(); }
+  private rebuild() {
+    this.elements = Object.fromEntries(Object.entries(this.values).map(([key, value]) => [key, new FakeElement(value)]));
+  }
+  set innerHTML(_html: string) { this.renders += 1; this.rebuild(); }
+  querySelector(selector: string) { return this.elements[selector] ?? null; }
+}
+
+function setup(dom: Record<string, unknown> = {}) {
   const store = openMemoryDb();
   const scheduler = { refreshPlan: async () => ({ ok: true, slug: 'kimi', windows: [] }) };
   const server = createServer(store, scheduler as never, { port: 9291, plans: DEFAULT_PLANS });
@@ -41,11 +54,20 @@ function setup() {
     pending.push(res);
     return res;
   };
-  const page = new Function('fetch', 'document', `
+  const page = new Function('fetch', 'document', 'escapeHtml', 'lumenIcon', 'fmtAgo', `
     ${slice('async function request(path', 'async function load(')}
     ${slice('let latestKnowledge = null;', '// 需求详情 → 沉淀经验卡')}
-    return { bindKnowledgeReaderActions, bindKnowledgeCreateForm };
-  `)(browserFetch, { getElementById: () => null }) as PageCode;
+    return { bindKnowledgeReaderActions, bindKnowledgeCreateForm, openCard: (id) => { openKnowledgeId = id; } };
+  `)(browserFetch, { getElementById: (id: string) => dom[id] ?? null }, String, String, String) as PageCode;
+
+  // 保存之后页面还会再拉一次列表,等到没有新请求为止
+  async function settle() {
+    for (let seen = -1; seen !== pending.length;) {
+      seen = pending.length;
+      await Promise.all(pending);
+      await Bun.sleep(0);
+    }
+  }
 
   async function click(
     values: Record<string, string>,
@@ -57,11 +79,10 @@ function setup() {
     for (const [selector, value] of Object.entries(values)) elements[selector] = new FakeElement(value);
     bind({ querySelector: (selector) => elements[selector] ?? null });
     elements[button]!.click();
-    await Promise.all(pending);
-    await Bun.sleep(0); // 等页面把结果写进 #kcResult
+    await settle();
     return result.textContent;
   }
-  return { store, page, click };
+  return { store, page, click, settle };
 }
 
 const FORM = {
@@ -78,6 +99,7 @@ const FORM = {
 describe('经验卡页面请求能被 server 解析', () => {
   test('新建表单:字段完整落库为候选卡', async () => {
     const { store, page, click } = setup();
+    const before = Date.now();
     const message = await click(FORM, '[data-kc-create]', (reader) => page.bindKnowledgeCreateForm(reader, { note: 'requirement capture' }));
     expect(message).toContain('已创建候选卡');
     const [card] = store.listKnowledgeCards({ view: 'candidate' });
@@ -93,11 +115,13 @@ describe('经验卡页面请求能被 server 解析', () => {
         { ref: '@session:{claude:s9}', note: 'requirement capture' },
       ],
     });
-    expect(card!.expiresAt).toBeGreaterThan(Date.now());
+    // 7 天后到期:落在点击前后两个时刻各加 7 天之间
+    expect(card!.expiresAt).toBeGreaterThanOrEqual(before + 7 * 86_400_000);
+    expect(card!.expiresAt).toBeLessThanOrEqual(Date.now() + 7 * 86_400_000);
   });
 
-  function withCard() {
-    const ctx = setup();
+  function withCard(dom: Record<string, unknown> = {}) {
+    const ctx = setup(dom);
     const { id } = ctx.store.upsertKnowledgeCard({
       id: '', kind: 'decision', problem: 'p', action: 'a', preconditions: null, repo: null, scopePaths: [],
       repoRevision: null, versionRange: null, sourceRefs: [{ ref: 'req:claude:s9:1' }], counterexamples: [],
@@ -105,7 +129,7 @@ describe('经验卡页面请求能被 server 解析', () => {
     });
     const act = (button: string, values: Record<string, string> = {}) =>
       ctx.click(values, button, (reader) => ctx.page.bindKnowledgeReaderActions(reader, id));
-    return { act, current: () => ctx.store.knowledgeCardById(id)! };
+    return { ...ctx, id, act, current: () => ctx.store.knowledgeCardById(id)! };
   }
 
   test('审核通过', async () => {
@@ -126,5 +150,29 @@ describe('经验卡页面请求能被 server 解析', () => {
     const { act, current } = withCard();
     expect(await act('[data-kc-counter]', { '#kcCounterText': '多机协作时不适用' })).toBe('已记录反例。');
     expect(current().counterexamples.map((cx) => cx.text)).toEqual(['多机协作时不适用']);
+  });
+
+  test.each([
+    ['[data-kc-create]', '已创建候选卡'],
+    ['[data-kc-review]', '已审核通过。'],
+    ['[data-kc-reject]', '已驳回'],
+    ['[data-kc-reopen]', '已退回待审核。'],
+    ['[data-kc-counter]', '已记录反例。'],
+  ])('%s 成功后,列表刷新重渲染不会抹掉提示', async (button, message) => {
+    const reader = new FakeReader({ ...FORM, '#kcReviewer': 'chris', '#kcCounterText': '多机协作时不适用', '#kcResult': '', [button]: '' });
+    const { page, id, settle } = withCard({
+      knowledgeReader: reader,
+      knowledgeList: { innerHTML: '', querySelectorAll: () => [] },
+    });
+    if (button === '[data-kc-create]') {
+      page.bindKnowledgeCreateForm(reader);
+    } else {
+      page.openCard(id);
+      page.bindKnowledgeReaderActions(reader, id);
+    }
+    reader.querySelector(button)!.click();
+    await settle();
+    expect(reader.renders).toBe(1);
+    expect(reader.querySelector('#kcResult')!.textContent).toContain(message);
   });
 });
