@@ -102,4 +102,9 @@ describe('Lumen 设计规范', () => {
   test('界面图标用 Lumen 图标,不用 emoji', () => {
     expect(appJs + html).not.toMatch(/\p{Emoji_Presentation}|[☀⚙⚠⏸★✓✗]/u);
   });
+
+  test('主按钮与选中的标签页用品牌强调色', () => {
+    expect(css).toMatch(/\.button-primary \{[^}]*background: var\(--accent\)/);
+    expect(css).toMatch(/\.tabs button\[aria-selected="true"\] \{[^}]*border-bottom-color: var\(--accent\)/);
+  });
 });
