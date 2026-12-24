@@ -25,6 +25,11 @@ const BROWSER_NAMES = {
 const LUMEN_ICONS = {
   sun: '<circle cx="12" cy="12" r="3.5"/><path d="M12 2v2M12 20v2M2 12h2M20 12h2M4.9 4.9l1.4 1.4M17.7 17.7l1.4 1.4M19.1 4.9l-1.4 1.4M6.3 17.7l-1.4 1.4"/>',
   moon: '<path d="M20 15.2A8.6 8.6 0 0 1 8.8 4a8.7 8.7 0 1 0 11.2 11.2Z"/>',
+  alert: '<path d="M12 3 2.8 19h18.4L12 3Z"/><path d="M12 9v4M12 16.5v.1"/>',
+  check: '<path d="m5 12.5 4.3 4.2L19 7"/>',
+  clock: '<circle cx="12" cy="12" r="9"/><path d="M12 7.5V12l3 2"/>',
+  close: '<path d="M6 6l12 12M18 6 6 18"/>',
+  star: '<path d="m12 3.5 2.6 5.27 5.82.85-4.21 4.1.99 5.8L12 16.78l-5.2 2.74.99-5.8-4.21-4.1 5.82-.85L12 3.5Z"/>',
 };
 
 function lumenIcon(name) {
@@ -326,7 +331,7 @@ function authLabel(status) {
 }
 
 function tierGlyph(tier) {
-  return tier === 'peak' ? '☀' : '🌙';
+  return lumenIcon(tier === 'peak' ? 'sun' : 'moon');
 }
 
 function tierLabel(tier) {
@@ -380,7 +385,7 @@ function renderFableIdlePill(plan, now) {
     ? `${Math.round(idleMs / (60 * 60 * 1000))}h`
     : `${Math.round(idleMs / (24 * 60 * 60 * 1000))}d`;
   return `<span class="badge fable-idle" title="fable 系模型已 ${escapeHtml(label)} 未使用">
-    <i></i>⚠ fable 空闲 ${escapeHtml(label)}
+    <i></i>${lumenIcon('alert')} fable 空闲 ${escapeHtml(label)}
   </span>`;
 }
 
@@ -740,7 +745,7 @@ function sessionItemHtml(session, nested = false) {
     : '';
   const originLabel = ORIGIN_LABELS[session.origin] || '';
   const originHtml = originLabel ? ` · <i class="session-origin">${originLabel}</i>` : '';
-  const star = session.starred ? '<i class="session-star" title="星标">★</i>' : '';
+  const star = session.starred ? `<i class="session-star" title="星标">${lumenIcon('star')}</i>` : '';
   const hiddenTag = session.hidden ? ' · <i class="session-origin">已隐藏</i>' : '';
   return `
     <button type="button" class="session-item${session.id === openSessionId ? ' active' : ''}${nested ? ' session-item-sub' : ''}" data-session-id="${escapeHtml(session.id)}">
@@ -948,7 +953,7 @@ async function loadSessionTodos(sessionId) {
       const auditHtml = doneCount > 0
         ? `<div class="attr-row${unverified ? ' plan-audit-warn' : ''}">
              <span class="attr-path">对账</span>
-             <span class="attr-meta">${unverified ? '⚠ 自报完成 ' + doneCount + ' 项 · 无 commit 佐证' : '自报完成 ' + doneCount + ' 项 · 归因 commit ' + commitCount}</span>
+             <span class="attr-meta">${unverified ? lumenIcon('alert') + ' 自报完成 ' + doneCount + ' 项 · 无 commit 佐证' : '自报完成 ' + doneCount + ' 项 · 归因 commit ' + commitCount}</span>
            </div>`
         : '';
       const itemsHtml = items.map((item) => {
@@ -1138,7 +1143,7 @@ function renderLineageReport(report) {
   const landedPct = Math.round((t.landed / t.requirements) * 100);
   const cost = t.estimatedCostUsd != null ? `$${t.estimatedCostUsd.toFixed(2)}${t.costUnknownSessions ? '+' : ''}` : '--';
   const badge = (item) => {
-    if (item.landed) return `<span class="lineage-landed ok" title="范围内 ${item.commits.length} 个 commit(声明 ${item.declaredCommits}/目击 ${item.witnessedCommits});未验证验收">✓</span>`;
+    if (item.landed) return `<span class="lineage-landed ok" title="范围内 ${item.commits.length} 个 commit(声明 ${item.declaredCommits}/目击 ${item.witnessedCommits});未验证验收">${lumenIcon('check')}</span>`;
     if (item.landedBasis === 'candidate-only') return `<span class="lineage-landed pending" title="仅时间窗推断关联 ${item.candidateCommits} 个 commit,不算落地">?</span>`;
     if (item.landedBasis === 'unknown-time') return `<span class="lineage-landed pending" title="时间边界不完整,commit 归属 Unknown">!</span>`;
     return `<span class="lineage-landed pending" title="尚未落地(未验证≠未完成)">…</span>`;
@@ -1556,7 +1561,7 @@ function renderCalendar() {
     const rect = document.createElementNS(svgNs, 'rect');
     rect.setAttribute('x', '0'); rect.setAttribute('y', String(TOP + i * LANE_H));
     rect.setAttribute('width', String(W)); rect.setAttribute('height', String(LANE_H));
-    rect.setAttribute('fill', i % 2 === 0 ? 'rgba(255,255,255,0.02)' : 'transparent');
+    rect.setAttribute('class', i % 2 === 0 ? 'cal-stripe' : 'cal-stripe-alt');
     svg.appendChild(rect);
     const text = document.createElementNS(svgNs, 'text');
     text.setAttribute('x', '8'); text.setAttribute('y', String(laneY(i) + 3));
@@ -1868,15 +1873,16 @@ async function loadProjectDetail(id, daysParam, wantKey) {
   }
 }
 
+// Lumen 分类色板,深浅两套主题各有取值;只用于色点和色条,文字保持 --text
 const RH_COLORS = {
-  claude: '#f59e0b',
-  codex: '#10b981',
-  devin: '#38bdf8',
-  factory: '#a855f7',
-  cursor: '#ec4899',
-  zcode: '#14b8a6',
-  dependabot: '#64748b',
-  unattributed: '#4b5563',
+  claude: 'var(--c-1)',
+  codex: 'var(--c-3)',
+  devin: 'var(--c-2)',
+  factory: 'var(--c-5)',
+  cursor: 'var(--c-6)',
+  zcode: 'var(--c-7)',
+  dependabot: 'var(--c-8)',
+  unattributed: 'var(--border-strong)',
 };
 const RH_PROVIDERS = ['claude', 'codex', 'devin', 'factory', 'cursor', 'zcode', 'dependabot', 'unattributed'];
 
@@ -1945,7 +1951,7 @@ function mountProjectHistory(projectId, detail, initialReport, initialDays) {
 
     const daily = s.daily || [];
     const maxDay = Math.max(1, ...daily.map((d) => Object.values(d.providers || {}).reduce((a, b) => a + b, 0)));
-    const legendHtml = `<div class="rh-legend">${RH_PROVIDERS.filter((p) => p === 'unattributed' ? s.unattributed > 0 : (s.providerCommits?.[p] || 0) > 0).map((p) => `<span><i class="rh-dot" style="background:${RH_COLORS[p] || '#64748b'}"></i>${escapeHtml(p)} (${p === 'unattributed' ? s.unattributed : s.providerCommits[p]})</span>`).join('')}</div>`;
+    const legendHtml = `<div class="rh-legend">${RH_PROVIDERS.filter((p) => p === 'unattributed' ? s.unattributed > 0 : (s.providerCommits?.[p] || 0) > 0).map((p) => `<span><i class="rh-dot" style="background:${RH_COLORS[p] || 'var(--c-8)'}"></i>${escapeHtml(p)} (${p === 'unattributed' ? s.unattributed : s.providerCommits[p]})</span>`).join('')}</div>`;
     const timelineHtml = daily.length > 0 ? `
       ${legendHtml}
       <div class="rh-timeline">${daily.map((d) => {
@@ -1953,19 +1959,19 @@ function mountProjectHistory(projectId, detail, initialReport, initialDays) {
         const tip = `${d.day}: ${tot} commits (` + Object.entries(d.providers || {}).map(([k, v]) => `${k}:${v}`).join(', ') + ')';
         const segs = RH_PROVIDERS.filter((p) => d.providers?.[p]).map((p) => {
           const h = Math.max(2, (d.providers[p] / maxDay) * 100);
-          return `<div class="rh-bar-seg" style="height:${h.toFixed(1)}px;background:${RH_COLORS[p] || '#64748b'}"></div>`;
+          return `<div class="rh-bar-seg" style="height:${h.toFixed(1)}px;background:${RH_COLORS[p] || 'var(--c-8)'}"></div>`;
         }).join('');
         return `<div class="rh-bar-col" title="${escapeHtml(tip)}">${segs}</div>`;
       }).join('')}</div>
-      <div class="rh-bar-labels">${daily.map((d, idx) => `<div class="rh-bar-lbl">${daily.length <= 16 || idx % Math.ceil(daily.length / 12) === 0 ? escapeHtml(d.day.slice(5)) : ''}</div>`).join('')}</div>
+      <div class="rh-bar-labels">${daily.map((d, idx) => `<div class="rh-bar-lbl">${idx % Math.ceil(daily.length / 8) === 0 ? escapeHtml(d.day.slice(5)) : ''}</div>`).join('')}</div>
     ` : '';
 
     const models = s.modelLines || [];
     const maxM = Math.max(1, ...models.map((m) => m.lines));
     const modelHtml = models.slice(0, 8).map((m) => `
       <div class="rh-mod-row">
-        <div class="rh-mod-name" title="${escapeHtml(`${m.provider}/${m.model}`)}"><i class="rh-dot" style="background:${RH_COLORS[m.provider] || '#64748b'}"></i>${escapeHtml(m.model)}</div>
-        <div class="rh-mod-bar"><div style="width:${(m.lines / maxM * 100).toFixed(1)}%;background:${RH_COLORS[m.provider] || '#64748b'}"></div></div>
+        <div class="rh-mod-name" title="${escapeHtml(`${m.provider}/${m.model}`)}"><i class="rh-dot" style="background:${RH_COLORS[m.provider] || 'var(--c-8)'}"></i>${escapeHtml(m.model)}</div>
+        <div class="rh-mod-bar"><div style="width:${(m.lines / maxM * 100).toFixed(1)}%;background:${RH_COLORS[m.provider] || 'var(--c-8)'}"></div></div>
         <div class="rh-mod-val">${m.lines.toLocaleString()}L</div>
       </div>
     `).join('') || '<div class="muted">暂无精确行级匹配</div>';
@@ -1973,7 +1979,7 @@ function mountProjectHistory(projectId, detail, initialReport, initialDays) {
     const dirs = s.dirOwnership || [];
     const dirHtml = dirs.slice(0, 8).map((d) => {
       const tot = Object.values(d.providers || {}).reduce((a, b) => a + b, 0) || 1;
-      const segs = RH_PROVIDERS.filter((p) => d.providers?.[p]).map((p) => `<div style="width:${(d.providers[p] / tot * 100).toFixed(1)}%;background:${RH_COLORS[p] || '#64748b'}" title="${escapeHtml(`${p}: ${d.providers[p]}`)}"></div>`).join('');
+      const segs = RH_PROVIDERS.filter((p) => d.providers?.[p]).map((p) => `<div style="width:${(d.providers[p] / tot * 100).toFixed(1)}%;background:${RH_COLORS[p] || 'var(--c-8)'}" title="${escapeHtml(`${p}: ${d.providers[p]}`)}"></div>`).join('');
       return `
         <div class="rh-mod-row">
           <div class="rh-mod-name" title="${escapeHtml(d.dir)}">${escapeHtml(d.dir)}</div>
@@ -2032,7 +2038,7 @@ function mountProjectHistory(projectId, detail, initialReport, initialDays) {
           <div class="rh-commit-head">
             <span class="muted">${escapeHtml(dt)}</span>
             <span class="attr-sha">${escapeHtml(r.sha.slice(0, 8))}${r.prNumber ? ` #${r.prNumber}` : ''}</span>
-            <strong style="color:${RH_COLORS[prim] || '#e2e8f0'}">${escapeHtml(prim)}${escapeHtml(mod)}</strong>
+            <strong><i class="rh-dot" style="background:${RH_COLORS[prim] || 'var(--c-8)'}"></i>${escapeHtml(prim)}${escapeHtml(mod)}</strong>
             <span class="rh-pill ${rhTierClass(r.tier)}">${escapeHtml(r.tier)}</span>
             ${r.relayKind ? `<span class="rh-pill rh-relay">${escapeHtml(r.relayKind)}</span>` : ''}
             <span class="attr-summary">${escapeHtml(r.subject)}</span>
@@ -2420,7 +2426,7 @@ async function refreshKnowledge() {
 
 function knowledgeStatusBadge(card, now = Date.now()) {
   if (card.status === 'reviewed' && card.expiresAt && card.expiresAt <= now) return '<span class="muted">已过期</span>';
-  if (card.status === 'reviewed') return '<span class="lineage-landed ok" title="已人工审核">✓</span>';
+  if (card.status === 'reviewed') return `<span class="lineage-landed ok" title="已人工审核">${lumenIcon('check')}</span>`;
   if (card.status === 'rejected') return '<span class="muted">驳回</span>';
   return '<span class="plan-audit-warn">待审核</span>';
 }
@@ -2432,13 +2438,13 @@ function knowledgeCardHtml(card) {
     <div class="attr-row"><span class="attr-path">${escapeHtml(ref.ref)}</span>${ref.note ? `<span class="attr-meta">${escapeHtml(ref.note)}</span>` : ''}</div>
   `).join('');
   const counterHtml = (card.counterexamples || []).map((cx) => `
-    <div class="attr-row attr-dim"><span class="attr-summary">⚠ ${escapeHtml(cx.text)}</span><span class="attr-meta">${cx.at ? fmtAgo(cx.at, now) : ''}</span></div>
+    <div class="attr-row attr-dim"><span class="attr-summary">${lumenIcon('alert')} ${escapeHtml(cx.text)}</span><span class="attr-meta">${cx.at ? fmtAgo(cx.at, now) : ''}</span></div>
   `).join('');
   const actionsHtml = card.status === 'candidate'
     ? `
       <div class="handoff-actions">
         <input id="kcReviewer" type="text" placeholder="审核人署名" size="10" />
-        <button type="button" class="secondary-btn" data-kc-review>✓ 审核通过</button>
+        <button type="button" class="secondary-btn" data-kc-review>审核通过</button>
         <button type="button" class="secondary-btn" data-kc-reject>驳回</button>
       </div>`
     : card.status === 'reviewed'
@@ -2680,7 +2686,7 @@ async function loadHandoffPanel(type, sourceId) {
     const quotaTip = (q) => (q.windows || []).map((w) =>
       `${escapeHtml(w.plan || '')} ${escapeHtml(w.label)}:${w.percentage != null ? `${Math.round(w.percentage)}%` : '?'}${w.resetAt ? ` · ${fmtAgo(w.resetAt, Date.now())}重置` : ''}`).join('\n');
     const injectOptions = injectProviders.map(({ provider, quota }) => {
-      const badge = quota.availability === 'ok' ? '' : quota.availability === 'tight' ? ' ⚠' : '';
+      const badge = quota.availability === 'ok' ? '' : quota.availability === 'tight' ? ' (紧张)' : '';
       return `<option value="${escapeHtml(provider)}"${quota.availability === 'unknown' ? ' data-unknown="1"' : ''}>${escapeHtml(provider)} · ${escapeHtml(quota.quotaLabel || '额度未知')}${badge}</option>`;
     }).join('');
     const historyRow = data.history?.[0];
@@ -3427,8 +3433,8 @@ function renderPlan(p, now) {
       </dialog>
       ${p.cooldownUntil && p.cooldownUntil > Date.now()
         ? `<div class="error-line cooldown-line">${p.authStatus === 'invalid'
-            ? `🔑 凭据待修复，约 ${cooldownText(p.cooldownUntil)} 后重试`
-            : `⏸ 限流冷却中，约 ${cooldownText(p.cooldownUntil)} 后自动恢复`}</div>` : ''}
+            ? `${lumenIcon('alert')} 凭据待修复，约 ${cooldownText(p.cooldownUntil)} 后重试`
+            : `${lumenIcon('clock')} 限流冷却中，约 ${cooldownText(p.cooldownUntil)} 后自动恢复`}</div>` : ''}
       ${p.lastError ? `<div class="error-line">${escapeHtml(p.lastError)}</div>` : ''}
     </div>
   `;
@@ -4218,18 +4224,18 @@ function renderSettings() {
     const isHidden = hiddenSlugs.has(plan.slug);
     void llm;
     const credBadge = plan.credRef
-      ? '<i class="settings-cred settings-cred-set">✓ 专属凭据</i>'
+      ? `<i class="settings-cred settings-cred-set">${lumenIcon('check')} 专属凭据</i>`
       : auth === 'auto' || auth === 'manual'
-        ? `<i class="settings-cred settings-cred-set" title="${escapeHtml(rt?.credentialHint || '自动检测已找到凭据')}">✓ 自动检测</i>`
+        ? `<i class="settings-cred settings-cred-set" title="${escapeHtml(rt?.credentialHint || '自动检测已找到凭据')}">${lumenIcon('check')} 自动检测</i>`
         : auth === 'missing'
-          ? '<i class="settings-cred settings-cred-bad">✗ 无凭据</i>'
+          ? `<i class="settings-cred settings-cred-bad">${lumenIcon('close')} 无凭据</i>`
           : auth === 'invalid'
-            ? '<i class="settings-cred settings-cred-bad">⚠ 凭据失效</i>'
+            ? `<i class="settings-cred settings-cred-bad">${lumenIcon('alert')} 凭据失效</i>`
             : '<i class="settings-cred" title="尚未抓取验证">? 未验证</i>';
     const fetchBadge = rt?.lastError
-      ? `<i class="settings-cred settings-cred-bad" title="${escapeHtml(String(rt.lastError).slice(0, 120))}">✗ 抓取失败</i>`
+      ? `<i class="settings-cred settings-cred-bad" title="${escapeHtml(String(rt.lastError).slice(0, 120))}">${lumenIcon('close')} 抓取失败</i>`
       : rt?.lastFetchedAt
-        ? `<i class="settings-cred settings-cred-set" title="${fmtTime(rt.lastFetchedAt, true)}">✓ ${fmtAgo(rt.lastFetchedAt, Date.now())}抓取</i>`
+        ? `<i class="settings-cred settings-cred-set" title="${fmtTime(rt.lastFetchedAt, true)}">${lumenIcon('check')} ${fmtAgo(rt.lastFetchedAt, Date.now())}抓取</i>`
         : '<i class="settings-cred">未抓取</i>';
     const hiddenBadge = isHidden
       ? '<i class="settings-cred settings-cred-off" title="首页与菜单栏都不显示；轮询照常">○ 已隐藏</i>'
@@ -4409,7 +4415,7 @@ function bindMcpSection() {
       const text = snippets[kind] ?? snippets.url;
       try {
         await navigator.clipboard.writeText(text);
-        flash(button, '✓ 已复制');
+        flash(button, '已复制');
         if (hint) hint.textContent = '已复制到剪贴板,粘贴到对应客户端配置即可';
       } catch {
         // 非 https/老浏览器的 clipboard 降级:弹原生 prompt 让用户手动复制

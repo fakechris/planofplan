@@ -88,4 +88,18 @@ describe('Lumen 设计规范', () => {
     expect(urls.length).toBeGreaterThan(0);
     for (const url of urls) expect(existsSync(new URL(`../web${url}`, import.meta.url))).toBe(true);
   });
+
+  test('颜色只来自 token:没有未定义的变量,组件规则和脚本里没有硬编码颜色', () => {
+    const defined = new Set([...css.matchAll(/(--[\w-]+)\s*:/g)].map((match) => match[1]!));
+    for (const [, name] of (css + appJs + html).matchAll(/var\((--[\w-]+)/g)) expect(defined).toContain(name!);
+    const components = css.slice(css.indexOf('── base')).replace(/\/\*[\s\S]*?\*\//g, '');
+    // 弹窗遮罩是唯一例外:压暗整页,两套主题相同
+    const colors = [...components.matchAll(/#[0-9a-f]{3,8}\b|rgba?\([^)]*\)/gi)].map((match) => match[0]);
+    expect(colors).toEqual(['rgba(0, 0, 0, 0.74)']);
+    expect(appJs).not.toMatch(/['":]#[0-9a-f]{6}\b|rgba?\(/i);
+  });
+
+  test('界面图标用 Lumen 图标,不用 emoji', () => {
+    expect(appJs + html).not.toMatch(/\p{Emoji_Presentation}|[☀⚙⚠⏸★✓✗]/u);
+  });
 });
