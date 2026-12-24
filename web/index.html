@@ -4,6 +4,13 @@
   <meta charset="utf-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1" />
   <title>planofplan</title>
+  <script>
+    // 首屏绘制前套用已保存的主题,避免闪烁。没有保存过时保持 <html> 上的默认主题。
+    try {
+      const theme = localStorage.getItem('lumen-theme');
+      if (theme === 'light' || theme === 'dark') document.documentElement.dataset.theme = theme;
+    } catch { /* localStorage 不可用时用默认主题 */ }
+  </script>
   <link rel="stylesheet" href="/styles.css" />
 </head>
 <body>
@@ -39,6 +46,7 @@
       <button id="restoreHidden" class="secondary-btn" type="button" hidden
         title="恢复被隐藏的卡片（首页与菜单栏同步恢复）">已隐藏 <span id="hiddenCount">0</span> 个卡片 (恢复)</button>
       <button id="refreshBtn" class="button-primary" type="button">刷新全部</button>
+      <button id="themeToggle" class="theme-toggle" type="button"></button>
     </div>
   </header>
 

@@ -3,6 +3,7 @@ import { readFileSync } from 'node:fs';
 
 const html = readFileSync(new URL('../web/index.html', import.meta.url), 'utf8');
 const appJs = readFileSync(new URL('../web/app.js', import.meta.url), 'utf8');
+const css = readFileSync(new URL('../web/styles.css', import.meta.url), 'utf8');
 
 describe('dashboard shell', () => {
   test('keeps the runtime hooks required by app.js', () => {
@@ -70,5 +71,15 @@ describe('dashboard shell', () => {
     // 请求期间被筛选排除的条目,其迟到的详情不盖回占位
     expect(appJs).toContain("if (latestRequirements && !(latestRequirements.requirements || []).some((item) => item.id === id)) return;");
     expect(appJs).toContain("if (latestPlans && !(latestPlans.plans || []).some((plan) => plan.id === id)) return;");
+  });
+});
+
+describe('Lumen 设计规范', () => {
+  test('深浅主题可从顶栏切换,已保存的选择在样式表加载前套用', () => {
+    expect(html).toContain('id="themeToggle"');
+    expect(html.indexOf("localStorage.getItem('lumen-theme')")).toBeGreaterThan(-1);
+    expect(html.indexOf("localStorage.getItem('lumen-theme')")).toBeLessThan(html.indexOf('/styles.css'));
+    expect(appJs).toContain("const THEME_KEY = 'lumen-theme'");
+    expect(appJs).toContain('localStorage.setItem(THEME_KEY, next)');
   });
 });

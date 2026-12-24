@@ -21,6 +21,45 @@ const BROWSER_NAMES = {
   dia: 'Dia',
 };
 
+/** Lumen 图标集(24px 网格、1.8 描边、currentColor),代替颜色随系统变化的 emoji。 */
+const LUMEN_ICONS = {
+  sun: '<circle cx="12" cy="12" r="3.5"/><path d="M12 2v2M12 20v2M2 12h2M20 12h2M4.9 4.9l1.4 1.4M17.7 17.7l1.4 1.4M19.1 4.9l-1.4 1.4M6.3 17.7l-1.4 1.4"/>',
+  moon: '<path d="M20 15.2A8.6 8.6 0 0 1 8.8 4a8.7 8.7 0 1 0 11.2 11.2Z"/>',
+};
+
+function lumenIcon(name) {
+  return `<svg class="lm-icon" viewBox="0 0 24 24" aria-hidden="true">${LUMEN_ICONS[name]}</svg>`;
+}
+
+// ── 主题切换(Lumen ThemeToggle):Vault 深色 ⇄ Atelier 浅色 ──────────
+// 保存过的选择由 index.html 的启动脚本在首屏绘制前套用。
+const THEME_KEY = 'lumen-theme';
+
+function currentTheme() {
+  return document.documentElement.dataset.theme === 'light' ? 'light' : 'dark';
+}
+
+function renderThemeToggle() {
+  const btn = document.getElementById('themeToggle');
+  if (!btn) return;
+  const dark = currentTheme() === 'dark';
+  btn.innerHTML = lumenIcon(dark ? 'sun' : 'moon');
+  btn.title = dark ? '切换到浅色主题' : '切换到深色主题';
+  btn.setAttribute('aria-label', btn.title);
+}
+
+document.getElementById('themeToggle')?.addEventListener('click', () => {
+  const next = currentTheme() === 'dark' ? 'light' : 'dark';
+  document.documentElement.dataset.theme = next;
+  try {
+    localStorage.setItem(THEME_KEY, next);
+  } catch {
+    /* localStorage 不可用:本次仍切换,只是不记住 */
+  }
+  renderThemeToggle();
+});
+renderThemeToggle();
+
 let latestOverview = null;
 let latestBuildInfo = null;
 let latestUsage = null;
