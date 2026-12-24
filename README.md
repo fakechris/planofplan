@@ -19,7 +19,7 @@
 
 session 索引只读 agent 原生日志（L0 不可变），索引库可随时删除重建。设计见 [`docs/work-graph-design.md`](docs/work-graph-design.md)。
 
-界面按 **Lumen Design System** 实现：Vault 深色默认，顶栏按钮切换 Atelier 浅色（`data-theme`，选择保存在浏览器），IBM Plex Sans/Mono 字体栈，4px 网格，额度阈值 75%/90% 染色。
+界面按 **Lumen Design System** 实现：Vault 深色默认，顶栏按钮切换 Atelier 浅色（`data-theme`，选择保存在浏览器），IBM Plex Sans/Sans SC/Mono 字体随页面自带（`web/fonts/`），4px 网格，额度阈值 75%/90% 染色。
 
 ### 额度预测（本地计算）
 

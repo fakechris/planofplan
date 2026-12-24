@@ -1,5 +1,5 @@
 import { describe, expect, test } from 'bun:test';
-import { readFileSync } from 'node:fs';
+import { existsSync, readFileSync } from 'node:fs';
 
 const html = readFileSync(new URL('../web/index.html', import.meta.url), 'utf8');
 const appJs = readFileSync(new URL('../web/app.js', import.meta.url), 'utf8');
@@ -81,5 +81,11 @@ describe('Lumen 设计规范', () => {
     expect(html.indexOf("localStorage.getItem('lumen-theme')")).toBeLessThan(html.indexOf('/styles.css'));
     expect(appJs).toContain("const THEME_KEY = 'lumen-theme'");
     expect(appJs).toContain('localStorage.setItem(THEME_KEY, next)');
+  });
+
+  test('样式表声明的字体文件都随页面提供', () => {
+    const urls = [...css.matchAll(/url\('(\/fonts\/[^']+)'\)/g)].map((match) => match[1]!);
+    expect(urls.length).toBeGreaterThan(0);
+    for (const url of urls) expect(existsSync(new URL(`../web${url}`, import.meta.url))).toBe(true);
   });
 });

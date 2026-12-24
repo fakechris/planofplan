@@ -3,6 +3,17 @@
    Vault dark (default) + Atelier light via [data-theme]
    ============================================================ */
 
+/* IBM Plex 随页面自带(SIL OFL 1.1,见 fonts/LICENSE.txt),离线可用 */
+@font-face { font-family: 'IBM Plex Sans'; font-style: normal; font-weight: 400; font-display: swap; src: url('/fonts/IBMPlexSans-Regular.woff2') format('woff2'); }
+@font-face { font-family: 'IBM Plex Sans'; font-style: normal; font-weight: 500; font-display: swap; src: url('/fonts/IBMPlexSans-Medium.woff2') format('woff2'); }
+@font-face { font-family: 'IBM Plex Sans'; font-style: normal; font-weight: 600; font-display: swap; src: url('/fonts/IBMPlexSans-SemiBold.woff2') format('woff2'); }
+@font-face { font-family: 'IBM Plex Sans'; font-style: normal; font-weight: 700; font-display: swap; src: url('/fonts/IBMPlexSans-Bold.woff2') format('woff2'); }
+@font-face { font-family: 'IBM Plex Mono'; font-style: normal; font-weight: 400; font-display: swap; src: url('/fonts/IBMPlexMono-Regular.woff2') format('woff2'); }
+@font-face { font-family: 'IBM Plex Mono'; font-style: normal; font-weight: 500; font-display: swap; src: url('/fonts/IBMPlexMono-Medium.woff2') format('woff2'); }
+@font-face { font-family: 'IBM Plex Mono'; font-style: normal; font-weight: 600; font-display: swap; src: url('/fonts/IBMPlexMono-SemiBold.woff2') format('woff2'); }
+@font-face { font-family: 'IBM Plex Sans SC'; font-style: normal; font-weight: 400; font-display: swap; src: url('/fonts/IBMPlexSansSC-Regular.woff2') format('woff2'); }
+@font-face { font-family: 'IBM Plex Sans SC'; font-style: normal; font-weight: 600; font-display: swap; src: url('/fonts/IBMPlexSansSC-SemiBold.woff2') format('woff2'); }
+
 :root, [data-theme="light"] {
   color-scheme: light;
   --bg: #f7f6f2;
