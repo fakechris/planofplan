@@ -1,8 +1,9 @@
 import { describe, expect, test } from 'bun:test';
-import { readFileSync } from 'node:fs';
+import { existsSync, readFileSync } from 'node:fs';
 
 const html = readFileSync(new URL('../web/index.html', import.meta.url), 'utf8');
 const appJs = readFileSync(new URL('../web/app.js', import.meta.url), 'utf8');
+const css = readFileSync(new URL('../web/styles.css', import.meta.url), 'utf8');
 
 describe('dashboard shell', () => {
   test('keeps the runtime hooks required by app.js', () => {
@@ -70,5 +71,40 @@ describe('dashboard shell', () => {
     // 请求期间被筛选排除的条目,其迟到的详情不盖回占位
     expect(appJs).toContain("if (latestRequirements && !(latestRequirements.requirements || []).some((item) => item.id === id)) return;");
     expect(appJs).toContain("if (latestPlans && !(latestPlans.plans || []).some((plan) => plan.id === id)) return;");
+  });
+});
+
+describe('Lumen 设计规范', () => {
+  test('深浅主题可从顶栏切换,已保存的选择在样式表加载前套用', () => {
+    expect(html).toContain('id="themeToggle"');
+    expect(html.indexOf("localStorage.getItem('lumen-theme')")).toBeGreaterThan(-1);
+    expect(html.indexOf("localStorage.getItem('lumen-theme')")).toBeLessThan(html.indexOf('/styles.css'));
+    expect(appJs).toContain("const THEME_KEY = 'lumen-theme'");
+    expect(appJs).toContain('localStorage.setItem(THEME_KEY, next)');
+  });
+
+  test('样式表声明的字体文件都随页面提供', () => {
+    const urls = [...css.matchAll(/url\('(\/fonts\/[^']+)'\)/g)].map((match) => match[1]!);
+    expect(urls.length).toBeGreaterThan(0);
+    for (const url of urls) expect(existsSync(new URL(`../web${url}`, import.meta.url))).toBe(true);
+  });
+
+  test('颜色只来自 token:没有未定义的变量,组件规则和脚本里没有硬编码颜色', () => {
+    const defined = new Set([...css.matchAll(/(--[\w-]+)\s*:/g)].map((match) => match[1]!));
+    for (const [, name] of (css + appJs + html).matchAll(/var\((--[\w-]+)/g)) expect(defined).toContain(name!);
+    const components = css.slice(css.indexOf('── base')).replace(/\/\*[\s\S]*?\*\//g, '');
+    // 弹窗遮罩是唯一例外:压暗整页,两套主题相同
+    const colors = [...components.matchAll(/#[0-9a-f]{3,8}\b|rgba?\([^)]*\)/gi)].map((match) => match[0]);
+    expect(colors).toEqual(['rgba(0, 0, 0, 0.74)']);
+    expect(appJs).not.toMatch(/['":]#[0-9a-f]{6}\b|rgba?\(/i);
+  });
+
+  test('界面图标用 Lumen 图标,不用 emoji', () => {
+    expect(appJs + html).not.toMatch(/\p{Emoji_Presentation}|[☀⚙⚠⏸★✓✗]/u);
+  });
+
+  test('主按钮与选中的标签页用品牌强调色', () => {
+    expect(css).toMatch(/\.button-primary \{[^}]*background: var\(--accent\)/);
+    expect(css).toMatch(/\.tabs button\[aria-selected="true"\] \{[^}]*border-bottom-color: var\(--accent\)/);
   });
 });

@@ -4,6 +4,13 @@
   <meta charset="utf-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1" />
   <title>planofplan</title>
+  <script>
+    // 首屏绘制前套用已保存的主题,避免闪烁。没有保存过时保持 <html> 上的默认主题。
+    try {
+      const theme = localStorage.getItem('lumen-theme');
+      if (theme === 'light' || theme === 'dark') document.documentElement.dataset.theme = theme;
+    } catch { /* localStorage 不可用时用默认主题 */ }
+  </script>
   <link rel="stylesheet" href="/styles.css" />
 </head>
 <body>
@@ -26,7 +33,7 @@
       <button type="button" role="tab" data-tab="graph" aria-selected="false">图谱</button>
       <button type="button" role="tab" data-tab="usage" aria-selected="false">Token</button>
       <span class="tabs-sep" aria-hidden="true"></span>
-      <button type="button" role="tab" data-tab="settings" aria-selected="false" class="tab-gear" title="设置(plans / 凭据 / LLM)">⚙</button>
+      <button type="button" role="tab" data-tab="settings" aria-selected="false" class="tab-gear" title="设置(plans / 凭据 / LLM)" aria-label="设置"><svg class="lm-icon" viewBox="0 0 24 24" aria-hidden="true"><circle cx="12" cy="12" r="3"/><path d="m19 13.7 1.1 1.8-2.1 2.1-1.8-1.1a7.7 7.7 0 0 1-2 .8l-.5 2.1h-3.4l-.5-2.1a7.7 7.7 0 0 1-2-.8L6 17.6l-2.1-2.1L5 13.7a7.8 7.8 0 0 1 0-3.4L3.9 8.5 6 6.4l1.8 1.1a7.7 7.7 0 0 1 2-.8l.5-2.1h3.4l.5 2.1a7.7 7.7 0 0 1 2 .8L18 6.4l2.1 2.1-1.1 1.8a7.8 7.8 0 0 1 0 3.4Z"/></svg></button>
     </nav>
     <div class="header-meta">
       <span id="buildIdentity" class="build-identity" title="当前运行构建"></span>
@@ -39,6 +46,7 @@
       <button id="restoreHidden" class="secondary-btn" type="button" hidden
         title="恢复被隐藏的卡片（首页与菜单栏同步恢复）">已隐藏 <span id="hiddenCount">0</span> 个卡片 (恢复)</button>
       <button id="refreshBtn" class="button-primary" type="button">刷新全部</button>
+      <button id="themeToggle" class="theme-toggle" type="button"></button>
     </div>
   </header>
 
@@ -322,8 +330,8 @@
             <button type="button" class="secondary-btn" data-mcp-copy="url">复制 MCP 端点 URL</button>
           </div>
           <div class="handoff-actions" style="margin-top:8px">
-            <button type="button" class="secondary-btn" data-mcp-deeplink="cursor">⚡ 在 Cursor 中安装</button>
-            <button type="button" class="secondary-btn" data-mcp-deeplink="vscode">⚡ 在 VS Code 中安装</button>
+            <button type="button" class="secondary-btn" data-mcp-deeplink="cursor">在 Cursor 中安装</button>
+            <button type="button" class="secondary-btn" data-mcp-deeplink="vscode">在 VS Code 中安装</button>
           </div>
           <div class="muted" id="mcpCopyHint"></div>
         </div>
