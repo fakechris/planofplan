@@ -2511,7 +2511,7 @@ function bindKnowledgeReaderActions(readerEl, cardId) {
     if (!reviewer) { result().textContent = '审核需要署名。'; return; }
     try {
       await request(`/api/knowledge/cards/${encodeURIComponent(cardId)}/status`, {
-        method: 'POST', body: { status: 'reviewed', reviewer },
+        method: 'POST', body: JSON.stringify({ status: 'reviewed', reviewer }),
       });
       result().textContent = '已审核通过。';
       void refreshKnowledge();
@@ -2520,7 +2520,7 @@ function bindKnowledgeReaderActions(readerEl, cardId) {
   readerEl.querySelector('[data-kc-reject]')?.addEventListener('click', async () => {
     try {
       await request(`/api/knowledge/cards/${encodeURIComponent(cardId)}/status`, {
-        method: 'POST', body: { status: 'rejected' },
+        method: 'POST', body: JSON.stringify({ status: 'rejected' }),
       });
       result().textContent = '已驳回(保留存档,不再作为建议)。';
       void refreshKnowledge();
@@ -2529,7 +2529,7 @@ function bindKnowledgeReaderActions(readerEl, cardId) {
   readerEl.querySelector('[data-kc-reopen]')?.addEventListener('click', async () => {
     try {
       await request(`/api/knowledge/cards/${encodeURIComponent(cardId)}/status`, {
-        method: 'POST', body: { status: 'candidate' },
+        method: 'POST', body: JSON.stringify({ status: 'candidate' }),
       });
       result().textContent = '已退回待审核。';
       void refreshKnowledge();
@@ -2540,7 +2540,7 @@ function bindKnowledgeReaderActions(readerEl, cardId) {
     if (!text) return;
     try {
       await request(`/api/knowledge/cards/${encodeURIComponent(cardId)}/counterexamples`, {
-        method: 'POST', body: { text },
+        method: 'POST', body: JSON.stringify({ text }),
       });
       result().textContent = '已记录反例。';
       void refreshKnowledge();
@@ -2563,7 +2563,7 @@ async function submitKnowledgeForm(readerEl, extra = {}) {
   try {
     const res = await request('/api/knowledge/cards', {
       method: 'POST',
-      body: {
+      body: JSON.stringify({
         kind,
         problem,
         action,
@@ -2572,7 +2572,7 @@ async function submitKnowledgeForm(readerEl, extra = {}) {
         versionRange: readerEl.querySelector('#kcVersionRange')?.value?.trim() || undefined,
         sourceRefs: sources.map((ref) => ({ ref, note: extra.note })),
         expiresAt: expiresDays >= 1 ? Date.now() + expiresDays * 86_400_000 : undefined,
-      },
+      }),
     });
     result.textContent = `已创建候选卡 ${res?.card?.id || ''},待人工审核。`;
     void refreshKnowledge();
