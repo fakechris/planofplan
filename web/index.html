@@ -1,15 +1,19 @@
 <!doctype html>
-<html lang="zh-CN" data-theme="dark">
+<html lang="zh-CN" data-theme="light">
 <head>
   <meta charset="utf-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1" />
   <title>planofplan</title>
   <script>
-    // 首屏绘制前套用已保存的主题,避免闪烁。没有保存过时保持 <html> 上的默认主题。
-    try {
-      const theme = localStorage.getItem('lumen-theme');
-      if (theme === 'light' || theme === 'dark') document.documentElement.dataset.theme = theme;
-    } catch { /* localStorage 不可用时用默认主题 */ }
+    // 首屏绘制前定好主题,避免闪烁:先用保存过的选择,没有就跟随系统的深浅色设置。
+    {
+      let theme = null;
+      try { theme = localStorage.getItem('lumen-theme'); } catch { /* localStorage 不可用时跟随系统 */ }
+      if (theme !== 'light' && theme !== 'dark') {
+        theme = matchMedia('(prefers-color-scheme: dark)').matches ? 'dark' : 'light';
+      }
+      document.documentElement.dataset.theme = theme;
+    }
   </script>
   <link rel="stylesheet" href="/styles.css" />
 </head>
