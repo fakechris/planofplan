@@ -352,14 +352,21 @@ export function normalizeKimiMonthly(raw: unknown): QuotaWindow | null {
   return monthlyWindow(ratio, parseResetTime(balance.expireTime ?? undefined));
 }
 
-/** CLI /coding/v1/usages 里的月额度；旧形状或 used_ratio 不可用时返回 null，由调用方回退网页会话 */
+/** CLI /coding/v1/usages 里的月额度；旧形状或字段不可用时返回 null，由调用方回退网页会话。
+ *  任何形状的输入都不抛错：月额度是附加信息，不能拖垮同一响应里的 周/5h。 */
 export function normalizeKimiMonthlyFromUsages(raw: unknown): QuotaWindow | null {
   if (raw == null || typeof raw !== 'object') return null;
   const month = (raw as KimiResponse).usages?.limit_month_total;
   if (!month || typeof month !== 'object') return null;
-  const ratio = toNum(month.used_ratio ?? undefined);
+  // 只接受数字或非空白字符串：空串经 Number() 会变成 0，不能把「没给」当成 0%
+  const rawRatio = month.used_ratio;
+  if (typeof rawRatio !== 'number' && typeof rawRatio !== 'string') return null;
+  if (typeof rawRatio === 'string' && rawRatio.trim() === '') return null;
+  const ratio = toNum(rawRatio);
   if (ratio == null) return null;
-  return monthlyWindow(ratio, parseResetTime(month.reset_time ?? undefined));
+  // reset_time 只接受字符串：畸形值只丢 resetAt
+  const resetAt = typeof month.reset_time === 'string' ? parseResetTime(month.reset_time) : null;
+  return monthlyWindow(ratio, resetAt);
 }
 
 /** 已知会以明文存 kimi-auth 的 Chromium 系应用目录（kimi-desktop 实测明文在 value 列） */

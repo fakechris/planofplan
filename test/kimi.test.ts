@@ -225,6 +225,26 @@ describe('normalizeKimiMonthlyFromUsages（CLI /coding/v1/usages → usages.limi
       resetAt: null,
     });
   });
+
+  test('used_ratio 为空白字符串或非数值类型 → null（空串经 Number() 会变成 0，不能把「没给」当成 0%）；0 与 "0" 仍是有效值', () => {
+    const monthly = (used_ratio: unknown) =>
+      normalizeKimiMonthlyFromUsages({ usages: { limit_month_total: { used_ratio } } });
+    expect(monthly('')).toBeNull();
+    expect(monthly('  ')).toBeNull();
+    expect(monthly(true)).toBeNull();
+    expect(monthly([])).toBeNull();
+    expect(monthly({})).toBeNull();
+    expect(monthly(0)!.percentage).toBe(0);
+    expect(monthly('0')!.percentage).toBe(0);
+  });
+
+  test('reset_time 不是字符串（如数字）→ 只丢 resetAt，不抛错', () => {
+    const w = normalizeKimiMonthlyFromUsages({
+      usages: { limit_month_total: { used_ratio: 0.5, reset_time: 123 } },
+    })!;
+    expect(w.percentage).toBe(50);
+    expect(w.resetAt).toBeNull();
+  });
 });
 
 describe('Kimi CLI 凭据路径的月额度来源', () => {
@@ -327,6 +347,36 @@ describe('Kimi CLI 凭据路径的月额度来源', () => {
         expect(windows.map((window) => window.window)).toEqual(['weekly', 'rolling_5h', 'monthly']);
         expect(windows[2]!.percentage).toBeCloseTo(42, 5);
         expect(urls.filter(isSubscriptionStats)).toHaveLength(1);
+      },
+    );
+  });
+
+  test('used_ratio 是空白字符串 → 不当成 0%，回退网页会话', async () => {
+    await runWithCliResponse(
+      (pathname) =>
+        isSubscriptionStats(pathname)
+          ? { subscriptionBalance: { amountUsedRatio: 0.42 } }
+          : { ...KIMI_CLI_USAGES_2026_12_25, usages: { limit_month_total: { used_ratio: '' } } },
+      async (urls) => {
+        const windows = await fetchCli();
+        expect(windows[2]!.percentage).toBeCloseTo(42, 5);
+        expect(urls.filter(isSubscriptionStats)).toHaveLength(1);
+      },
+    );
+  });
+
+  test('reset_time 畸形 → 月额度只缺 resetAt，周/5h 照常返回（月额度的问题不能拖垮整次轮询）', async () => {
+    await runWithCliResponse(
+      () => ({
+        ...KIMI_CLI_USAGES_2026_12_25,
+        usages: { limit_month_total: { used_ratio: 0.5, reset_time: 123 } },
+      }),
+      async (urls) => {
+        const windows = await fetchCli();
+        expect(windows.map((window) => window.window)).toEqual(['weekly', 'rolling_5h', 'monthly']);
+        expect(windows[2]!.percentage).toBe(50);
+        expect(windows[2]!.resetAt).toBeNull();
+        expect(urls).toHaveLength(1);
       },
     );
   });
