@@ -15,6 +15,8 @@
       document.documentElement.dataset.theme = theme;
     }
   </script>
+  <script src="/i18n-en.js"></script>
+  <script src="/i18n.js"></script>
   <link rel="stylesheet" href="/styles.css" />
 </head>
 <body>
@@ -47,9 +49,10 @@
         title="登录时自动启动菜单栏应用与本地后台服务。关闭后注销/重启不再自启，当前服务不受影响。">开机自启</button>
       <button id="resetOrder" class="secondary-btn" type="button" hidden
         title="清掉拖拽排序记忆，回到默认顺序">恢复默认顺序</button>
-      <button id="restoreHidden" class="secondary-btn" type="button" hidden
+      <button id="restoreHidden" data-i18n-context="cards" class="secondary-btn" type="button" hidden
         title="恢复被隐藏的卡片（首页与菜单栏同步恢复）">已隐藏 <span id="hiddenCount">0</span> 个卡片 (恢复)</button>
       <button id="refreshBtn" class="button-primary" type="button">刷新全部</button>
+      <button id="langToggle" class="lang-toggle" type="button"></button>
       <button id="themeToggle" class="theme-toggle" type="button"></button>
     </div>
   </header>
@@ -281,7 +284,7 @@
                 <div class="dialog-kicker">CREDENTIAL</div>
                 <div class="dialog-title" id="planKeyTitle">—</div>
               </div>
-              <button type="button" class="dialog-close" id="planKeyClose" aria-label="关闭">×</button>
+              <button type="button" class="dialog-close" id="planKeyClose" data-i18n-context="action" aria-label="关闭">×</button>
             </div>
             <div class="settings">
               <div class="settings-section">
@@ -415,6 +418,7 @@
     </div>
   </template>
 
+  <script>localizePage();</script>
   <script src="/app.js"></script>
 </body>
 </html>

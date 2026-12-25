@@ -21,6 +21,8 @@ session 索引只读 agent 原生日志（L0 不可变），索引库可随时�
 
 界面按 **Lumen Design System** 实现：Atelier 浅色与 Vault 深色双主题，首次打开跟随系统设置，顶栏按钮可切换（`data-theme`，选择保存在浏览器），IBM Plex Sans/Sans SC/Mono 字体随页面自带（`web/fonts/`），4px 网格，额度阈值 75%/90% 染色。
 
+界面有英文和中文两套，首次打开是英文，顶栏按钮切换，选择保存在浏览器。中文原文写在 `web/index.html` 与 `web/app.js` 里，英文译文在 `web/i18n-en.js`（用法见 `web/i18n.js`）；新增文案漏了译文，`test/web-i18n.test.ts` 会失败。菜单栏 app、CLI、MCP 与导出的交接包仍是中文。
+
 ### 额度预测（本地计算）
 
 预测引擎已实现并留档：逐窗口计算消耗速度、预计用尽时间、重置前预计剩余、置信度、来源和 reset 语义，JSON API 会返回完整 `forecast` 字段。当前 Web、CLI 和 MCP **只计算、不渲染预测**，界面保持原样；预测只读取已有快照，不新增供应商请求，也不把 token 日志换算成订阅额度。Droid Standard/Core 与 AGY Gemini/Claude-GPT 始终分开计算。

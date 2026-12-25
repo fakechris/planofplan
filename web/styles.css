@@ -312,6 +312,10 @@ button:hover { border-color: var(--border-strong); background: var(--surface-hov
 .startup-toggle:disabled { opacity: 0.55; cursor: wait; }
 .theme-toggle { display: inline-grid; place-items: center; flex: none; width: 34px; height: 34px; padding: 0; border-color: transparent; color: var(--text-secondary); background: transparent; }
 .theme-toggle:hover { border-color: transparent; background: var(--surface-hover); }
+/* 语言切换:按钮上写的是另一种语言的名字 */
+.lang-toggle { flex: none; height: 34px; padding: 0 var(--space-2); border-color: transparent; color: var(--text-secondary); background: transparent; font-size: var(--text-xs); white-space: nowrap; }
+.lang-toggle:hover { border-color: transparent; background: var(--surface-hover); }
+[data-localizing] body { visibility: hidden; }
 .lm-icon { width: 1.25em; height: 1.25em; vertical-align: -0.25em; fill: none; stroke: currentColor; stroke-width: 1.8; stroke-linecap: round; stroke-linejoin: round; }
 .button-quiet { color: var(--muted); background: transparent; padding: 7px 10px; }
 .inline-action { border: 0; padding: 0; color: var(--accent-2); background: transparent; font-size: var(--text-xs); }
@@ -375,6 +379,7 @@ h1 { margin: 0; font-size: clamp(26px, 3.6vw, var(--text-3xl)); letter-spacing: 
 .usage-actions { display: flex; align-items: center; gap: var(--space-3); }
 .usage-range { display: flex; align-items: center; gap: var(--space-2); color: var(--muted); font-size: var(--text-xs); }
 .usage-actions .secondary-btn { min-height: 40px; padding: 0 10px; }
+:root:lang(en) .usage-actions .secondary-btn { flex: none; white-space: nowrap; }
 .usage-report { border: var(--border-width) solid var(--border); border-radius: var(--radius-card); background: var(--surface); overflow: hidden; }
 .usage-topline {
   display: grid; grid-template-columns: repeat(4, minmax(100px, 1fr)) minmax(180px, 1.5fr);
@@ -555,6 +560,7 @@ td { font-variant-numeric: tabular-nums; }
   border: var(--border-width) solid var(--border); border-radius: var(--radius-card); padding: var(--space-4) var(--space-5); background: var(--surface);
 }
 .session-detail-grid { display: grid; grid-template-columns: 88px 1fr; gap: 4px 12px; font-size: var(--text-xs); }
+:root:lang(en) .session-detail-grid { grid-template-columns: 116px 1fr; }
 .session-detail-grid dt { color: var(--muted); font-size: var(--text-xs); letter-spacing: var(--tracking-wide); text-transform: uppercase; }
 .session-detail-grid dd { margin: 0 0 8px; font-family: var(--font-mono); color: var(--text); word-break: break-all; }
 .session-actions { display: flex; align-items: center; gap: 8px; margin-top: 10px; }
@@ -675,6 +681,9 @@ a.attr-sha:hover { text-decoration: underline; }
 .card-action-btn:hover { color: var(--text); border-color: var(--border-strong); }
 .settings-trigger { padding: 4px 9px; border-color: var(--border); color: var(--muted); background: transparent; font-size: var(--text-xs); border-radius: var(--radius-input); }
 .settings-trigger:hover { color: var(--accent-2); border-color: var(--border-strong); }
+/* 英文按钮和徽标更长,一行放不下:徽标另起一行,免得被卡片裁掉 */
+:root:lang(en) .card-head { flex-wrap: wrap; }
+:root:lang(en) .badges { flex-basis: 100%; justify-content: flex-start; }
 .empty-hidden-prompt { grid-column: 1 / -1; display: flex; flex-direction: column; align-items: center; justify-content: center; gap: 12px; padding: 48px 24px; border: var(--border-width) dashed var(--border); border-radius: var(--radius-card); color: var(--muted); font-size: var(--text-sm); }
 .empty-hidden-actions { display: flex; gap: 8px; }
 .settings-hidden-notice { display: flex; justify-content: space-between; align-items: center; padding: 8px 14px; margin-bottom: 12px; background: var(--accent-soft); border: var(--border-width) solid color-mix(in srgb, var(--accent) 25%, var(--border)); border-radius: var(--radius-input); font-size: var(--text-xs); color: var(--text); }
@@ -837,6 +846,7 @@ textarea {
 .lineage-summary span { color: var(--muted); font-size: var(--text-xs); }
 .lineage-item { display: flex; align-items: baseline; gap: 8px; flex-wrap: wrap; }
 .lineage-landed { font-style: normal; font-size: var(--text-xs); width: 1.2em; text-align: center; }
+:root:lang(en) .lineage-drift .lineage-landed { width: auto; }
 .lineage-landed.ok { color: var(--success); }
 .lineage-landed.pending { color: var(--muted); }
 .lineage-text { color: var(--text); font-size: var(--text-xs); }

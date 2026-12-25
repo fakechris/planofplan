@@ -7,6 +7,7 @@ import { DEFAULT_PLANS } from '../src/config.ts';
 // 页面代码 → 真实 server:直接执行 app.js 里的 request() 与经验卡段落,
 // 点击按钮后看 store 的结果,保证两端对请求体的约定一致。
 const appJs = readFileSync(new URL('../web/app.js', import.meta.url), 'utf8');
+const i18nJs = readFileSync(new URL('../web/i18n.js', import.meta.url), 'utf8').replace("'use strict';", '');
 
 function slice(from: string, to: string): string {
   const start = appJs.indexOf(from);
@@ -54,11 +55,17 @@ function setup(dom: Record<string, unknown> = {}) {
     pending.push(res);
     return res;
   };
-  const page = new Function('fetch', 'document', 'escapeHtml', 'lumenIcon', 'fmtAgo', `
+  const page = new Function('fetch', 'document', 'escapeHtml', 'lumenIcon', 'fmtAgo', 'localStorage', `
+    ${i18nJs}
     ${slice('async function request(path', 'async function load(')}
     ${slice('let latestKnowledge = null;', '// 需求详情 → 沉淀经验卡')}
     return { bindKnowledgeReaderActions, bindKnowledgeCreateForm, openCard: (id) => { openKnowledgeId = id; } };
-  `)(browserFetch, { getElementById: (id: string) => dom[id] ?? null }, String, String, String) as PageCode;
+  `)(
+    browserFetch,
+    { getElementById: (id: string) => dom[id] ?? null, documentElement: { dataset: {} } },
+    String, String, String,
+    { getItem: () => 'zh' }, // 断言按中文原文写
+  ) as PageCode;
 
   // 保存之后页面还会再拉一次列表,等到没有新请求为止
   async function settle() {
