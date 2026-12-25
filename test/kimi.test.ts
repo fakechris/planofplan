@@ -3,6 +3,7 @@ import {
   kimiAdapter,
   normalizeKimi,
   normalizeKimiMonthly,
+  normalizeKimiMonthlyFromUsages,
   acceptKimiBrowserCookies,
   readKimiAuthToken,
   shouldRefreshCliToken,
@@ -161,6 +162,223 @@ describe('normalizeKimiMonthly（GetSubscriptionStats → subscriptionBalance）
     expect(normalizeKimiMonthly({ data: {} })).toBeNull();
     expect(normalizeKimiMonthly(null)).toBeNull();
     expect(normalizeKimiMonthly('x')).toBeNull();
+  });
+});
+
+// 实测（2026-12-25）CLI GET /coding/v1/usages：周/5h 之外多出 usages 对象，按限额名直接给已用比例。
+// limit_month_total 与同一时刻网页 GetSubscriptionStats 的月额度一致（19.11%，重置时间相同）。
+const KIMI_CLI_USAGES_2026_12_25 = {
+  usage: { limit: '100', remaining: '100', resetTime: '2027-01-01T02:03:40Z' },
+  limits: [
+    {
+      window: { duration: 300, timeUnit: 'TIME_UNIT_MINUTE' },
+      detail: { limit: '100', remaining: '100', resetTime: '2026-12-25T18:03:40Z' },
+    },
+  ],
+  usages: {
+    limit_5h: { used_ratio: 0, reset_time: '2026-12-25T18:03:39Z' },
+    limit_month_total: { used_ratio: 0.1911, reset_time: '2027-01-17T02:03:40Z' },
+    limit_month_code: { used_ratio: 0.1311, reset_time: '2027-01-17T02:03:40Z' },
+  },
+};
+
+describe('normalizeKimiMonthlyFromUsages（CLI /coding/v1/usages → usages.limit_month_total）', () => {
+  test('实测（2026-12-25）：used_ratio(0-1) ×100，reset_time 作为 resetAt', () => {
+    const w = normalizeKimiMonthlyFromUsages(KIMI_CLI_USAGES_2026_12_25)!;
+    expect(w.window).toBe('monthly');
+    expect(w.percentage).toBeCloseTo(19.11, 5);
+    expect(w.resetAt).toBe(Date.parse('2027-01-17T02:03:40Z'));
+  });
+
+  test('与网页 GetSubscriptionStats 产出同一条序列：同一比例下整个窗口相等', () => {
+    // 库和历史图按 window + label 分序列，两个来源的形状必须一致，否则月额度会被拆成两个窗口
+    const fromUsages = normalizeKimiMonthlyFromUsages({
+      usages: { limit_month_total: { used_ratio: 0.42, reset_time: '2027-01-17T02:03:40Z' } },
+    });
+    const fromWeb = normalizeKimiMonthly({
+      subscriptionBalance: { amountUsedRatio: 0.42, expireTime: '2027-01-17T02:03:40Z' },
+    });
+    expect(fromUsages).toEqual(fromWeb);
+    expect(fromUsages).toMatchObject({ label: 'Month', unit: 'percent', used: null, total: null });
+  });
+
+  test('used_ratio 已为百分制（>1.5）→ 不再 ×100；超界钳制到 0-100（与 normalizeKimiMonthly 同规则）', () => {
+    const percentage = (used_ratio: number) =>
+      normalizeKimiMonthlyFromUsages({ usages: { limit_month_total: { used_ratio } } })!.percentage;
+    expect(percentage(19.11)).toBe(19.11);
+    expect(percentage(1.2)).toBe(100);
+    expect(percentage(150)).toBe(100);
+    expect(percentage(-0.3)).toBe(0);
+  });
+
+  test('没有 usages / 没有 limit_month_total / used_ratio 不是数字 → null；缺 reset_time 只缺 resetAt', () => {
+    const oldShape = { usage: KIMI_CLI_USAGES_2026_12_25.usage, limits: KIMI_CLI_USAGES_2026_12_25.limits };
+    expect(normalizeKimiMonthlyFromUsages(oldShape)).toBeNull();
+    expect(normalizeKimiMonthlyFromUsages({ usages: {} })).toBeNull();
+    expect(
+      normalizeKimiMonthlyFromUsages({ usages: { limit_month_total: { reset_time: '2027-01-17T02:03:40Z' } } }),
+    ).toBeNull();
+    expect(normalizeKimiMonthlyFromUsages({ usages: { limit_month_total: { used_ratio: 'abc' } } })).toBeNull();
+    expect(normalizeKimiMonthlyFromUsages(null)).toBeNull();
+    expect(normalizeKimiMonthlyFromUsages({ usages: { limit_month_total: { used_ratio: 0.5 } } })).toMatchObject({
+      percentage: 50,
+      resetAt: null,
+    });
+  });
+
+  test('used_ratio 为空白字符串或非数值类型 → null（空串经 Number() 会变成 0，不能把「没给」当成 0%）；0 与 "0" 仍是有效值', () => {
+    const monthly = (used_ratio: unknown) =>
+      normalizeKimiMonthlyFromUsages({ usages: { limit_month_total: { used_ratio } } });
+    expect(monthly('')).toBeNull();
+    expect(monthly('  ')).toBeNull();
+    expect(monthly(true)).toBeNull();
+    expect(monthly([])).toBeNull();
+    expect(monthly({})).toBeNull();
+    expect(monthly(0)!.percentage).toBe(0);
+    expect(monthly('0')!.percentage).toBe(0);
+  });
+
+  test('reset_time 不是字符串（如数字）→ 只丢 resetAt，不抛错', () => {
+    const w = normalizeKimiMonthlyFromUsages({
+      usages: { limit_month_total: { used_ratio: 0.5, reset_time: 123 } },
+    })!;
+    expect(w.percentage).toBe(50);
+    expect(w.resetAt).toBeNull();
+  });
+});
+
+describe('Kimi CLI 凭据路径的月额度来源', () => {
+  // 隔离：KIMI_CODE_HOME 指向空目录（不读真实 device_id）；KIMI_AUTH_TOKEN 给占位值，
+  // 回退分支一进网页会话读取就从 env 返回，不碰 Safari localStorage 与持久化会话文件
+  async function runWithCliResponse(
+    respond: (pathname: string) => unknown,
+    run: (urls: string[]) => Promise<void>,
+  ): Promise<void> {
+    const root = await Bun.$`mktemp -d`.text();
+    const home = root.trim();
+    const envKeys = ['KIMI_CODE_HOME', 'KIMI_CODE_CREDENTIALS', 'KIMI_AUTH_TOKEN'];
+    const previous = new Map(envKeys.map((key) => [key, process.env[key]]));
+    process.env.KIMI_CODE_HOME = home;
+    delete process.env.KIMI_CODE_CREDENTIALS;
+    process.env.KIMI_AUTH_TOKEN = 'env-web-session';
+    const previousFetch = globalThis.fetch;
+    const urls: string[] = [];
+    globalThis.fetch = (async (input: string | Request | URL, init?: RequestInit) => {
+      const request = input instanceof Request ? new Request(input, init) : new Request(input.toString(), init);
+      const pathname = new URL(request.url).pathname;
+      urls.push(pathname);
+      return Response.json(respond(pathname));
+    }) as typeof fetch;
+    try {
+      await run(urls);
+    } finally {
+      globalThis.fetch = previousFetch;
+      for (const key of envKeys) {
+        const value = previous.get(key);
+        if (value == null) delete process.env[key];
+        else process.env[key] = value;
+      }
+      await Bun.$`rm -rf ${home}`.quiet();
+    }
+  }
+
+  const fetchCli = () =>
+    kimiAdapter.fetchUsage(
+      {
+        plan: { ...DEFAULT_PLANS.find((plan) => plan.slug === 'kimi')!, extra: {} },
+        now: Date.now,
+        log: () => {},
+      },
+      { kind: 'bearer', value: 'cli-access', source: 'auto' },
+    );
+  const isSubscriptionStats = (pathname: string) => pathname.endsWith('/GetSubscriptionStats');
+  const isUsage = (pathname: string) => pathname.endsWith('/coding/v1/usages');
+
+  test('实测（2026-12-25）响应带 usages.limit_month_total → 月额度取自同一响应，不请求 GetSubscriptionStats', async () => {
+    await runWithCliResponse(() => KIMI_CLI_USAGES_2026_12_25, async (urls) => {
+      const windows = await fetchCli();
+      expect(windows.map((window) => window.window)).toEqual(['weekly', 'rolling_5h', 'monthly']);
+      expect(windows[2]).toMatchObject({
+        label: 'Month',
+        unit: 'percent',
+        resetAt: Date.parse('2027-01-17T02:03:40Z'),
+      });
+      expect(windows[2]!.percentage).toBeCloseTo(19.11, 5);
+      expect(urls.filter(isUsage)).toHaveLength(1);
+      expect(urls).toHaveLength(1);
+    });
+  });
+
+  test('旧形状（无 usages）→ 回退网页会话：请求 GetSubscriptionStats，月额度取 amountUsedRatio（行为不变）', async () => {
+    await runWithCliResponse(
+      (pathname) =>
+        isSubscriptionStats(pathname)
+          ? {
+              subscriptionBalance: {
+                feature: 'FEATURE_OMNI',
+                type: 'SUBSCRIPTION',
+                amountUsedRatio: 0.42,
+                expireTime: '2027-01-17T02:03:40Z',
+              },
+            }
+          : { usage: KIMI_CLI_USAGES_2026_12_25.usage, limits: KIMI_CLI_USAGES_2026_12_25.limits },
+      async (urls) => {
+        const windows = await fetchCli();
+        expect(windows.map((window) => window.window)).toEqual(['weekly', 'rolling_5h', 'monthly']);
+        expect(windows[2]!.percentage).toBeCloseTo(42, 5);
+        expect(windows[2]!.resetAt).toBe(Date.parse('2027-01-17T02:03:40Z'));
+        expect(urls.filter(isUsage)).toHaveLength(1);
+        expect(urls.filter(isSubscriptionStats)).toHaveLength(1);
+      },
+    );
+  });
+
+  test('usages.limit_month_total 的 used_ratio 不可用 → 同样回退网页会话', async () => {
+    await runWithCliResponse(
+      (pathname) =>
+        isSubscriptionStats(pathname)
+          ? { subscriptionBalance: { amountUsedRatio: 0.42 } }
+          : {
+              ...KIMI_CLI_USAGES_2026_12_25,
+              usages: { limit_month_total: { reset_time: '2027-01-17T02:03:40Z' } },
+            },
+      async (urls) => {
+        const windows = await fetchCli();
+        expect(windows.map((window) => window.window)).toEqual(['weekly', 'rolling_5h', 'monthly']);
+        expect(windows[2]!.percentage).toBeCloseTo(42, 5);
+        expect(urls.filter(isSubscriptionStats)).toHaveLength(1);
+      },
+    );
+  });
+
+  test('used_ratio 是空白字符串 → 不当成 0%，回退网页会话', async () => {
+    await runWithCliResponse(
+      (pathname) =>
+        isSubscriptionStats(pathname)
+          ? { subscriptionBalance: { amountUsedRatio: 0.42 } }
+          : { ...KIMI_CLI_USAGES_2026_12_25, usages: { limit_month_total: { used_ratio: '' } } },
+      async (urls) => {
+        const windows = await fetchCli();
+        expect(windows[2]!.percentage).toBeCloseTo(42, 5);
+        expect(urls.filter(isSubscriptionStats)).toHaveLength(1);
+      },
+    );
+  });
+
+  test('reset_time 畸形 → 月额度只缺 resetAt，周/5h 照常返回（月额度的问题不能拖垮整次轮询）', async () => {
+    await runWithCliResponse(
+      () => ({
+        ...KIMI_CLI_USAGES_2026_12_25,
+        usages: { limit_month_total: { used_ratio: 0.5, reset_time: 123 } },
+      }),
+      async (urls) => {
+        const windows = await fetchCli();
+        expect(windows.map((window) => window.window)).toEqual(['weekly', 'rolling_5h', 'monthly']);
+        expect(windows[2]!.percentage).toBe(50);
+        expect(windows[2]!.resetAt).toBeNull();
+        expect(urls).toHaveLength(1);
+      },
+    );
   });
 });
 

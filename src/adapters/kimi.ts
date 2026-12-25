@@ -11,7 +11,8 @@
  * - 三档限额：
  *   ① 7 天周额度：usage（limit=100；2026-12-24 起无 used，用 remaining 反推）
  *   ② 5h 滑动窗口：limits[0].detail（limit/remaining，无 used；用 remaining 反推）
- *   ③ 月额度（共享订阅池）：不在 usages API（totalQuota 为空占位 {}），仅网页会话
+ *   ③ 月额度（共享订阅池）：CLI 响应 usages.limit_month_total.used_ratio（0-1 ×100）+ reset_time
+ *      （2026-12-24 起实测，与 周/5h 同一请求）；旧形状没有该字段时回退网页会话
  *      GetSubscriptionStats → subscriptionBalance.amountUsedRatio（0-1 ×100）+ expireTime
  * - CLI/API 凭据需带设备头：x-msh-device-id（JWT device_id 或 ~/.kimi-code/device_id）、
  *   x-msh-session-id（JWT ssid）、x-traffic-id（JWT sub）
@@ -233,6 +234,8 @@ interface StriDetail {
 interface KimiResponse {
   usage?: StriDetail;
   limits?: Array<{ window?: { duration?: number; timeUnit?: string }; detail?: StriDetail }>;
+  /** 2026-12-24 起实测：按限额名给出的已用比例，月额度在 limit_month_total */
+  usages?: Record<string, { used_ratio?: number | string | null; reset_time?: string | null } | null | undefined>;
 }
 
 function toNum(v: string | number | undefined): number | null {
@@ -305,15 +308,32 @@ export function normalizeKimi(raw: unknown): QuotaWindow[] {
   return windows;
 }
 
-// ── 月限额（第三档）：网页会话 ─────────────────────────────────────────
-// 不在 /coding/v1/usages（totalQuota 为空占位 {}），参考 CodexBar KimiUsageSnapshot：
-// membership GetSubscriptionStats → subscriptionBalance.amountUsedRatio（共享订阅池占比）。
+// ── 月限额（第三档）：共享订阅池占比 ──────────────────────────────────
+// 两个来源给出同一个数（2026-12-25 实测均为 19.11%，重置时间相同）：
+//   ① CLI /coding/v1/usages 的 usages.limit_month_total（与 周/5h 同一响应，首选）
+//   ② 网页会话 GetSubscriptionStats 的 subscriptionBalance.amountUsedRatio（旧形状时兜底，
+//      参考 CodexBar KimiUsageSnapshot）
+// 两个来源产出同一条序列（label / unit / note 一致），库与历史图不会把月额度拆成两个窗口。
 
 interface KimiSubscriptionBalance {
   feature?: string | null;
   type?: string | null;
   amountUsedRatio?: number | null;
   expireTime?: string | null;
+}
+
+function monthlyWindow(ratio: number, resetAt: number | null): QuotaWindow {
+  // 正常为 0-1 系数 ×100；个别环境直接给百分比（>1.5）时不再放大
+  return {
+    window: 'monthly',
+    label: 'Month',
+    used: null,
+    total: null,
+    unit: 'percent',
+    percentage: clampPct(ratio > 1.5 ? ratio : ratio * 100),
+    resetAt,
+    note: '共享订阅池 Total usage',
+  };
 }
 
 export function normalizeKimiMonthly(raw: unknown): QuotaWindow | null {
@@ -329,19 +349,24 @@ export function normalizeKimiMonthly(raw: unknown): QuotaWindow | null {
   if (balance.type != null && balance.type !== 'SUBSCRIPTION') return null;
   const ratio = toNum(balance.amountUsedRatio ?? undefined);
   if (ratio == null) return null;
-  // 正常为 0-1 系数 ×100；个别环境直接给百分比（>1.5）时不再放大
-  const percentage = clampPct(ratio > 1.5 ? ratio : ratio * 100);
-  const resetAt = parseResetTime(balance.expireTime ?? undefined);
-  return {
-    window: 'monthly',
-    label: 'Month',
-    used: null,
-    total: null,
-    unit: 'percent',
-    percentage,
-    resetAt,
-    note: '共享订阅池 Total usage',
-  };
+  return monthlyWindow(ratio, parseResetTime(balance.expireTime ?? undefined));
+}
+
+/** CLI /coding/v1/usages 里的月额度；旧形状或字段不可用时返回 null，由调用方回退网页会话。
+ *  任何形状的输入都不抛错：月额度是附加信息，不能拖垮同一响应里的 周/5h。 */
+export function normalizeKimiMonthlyFromUsages(raw: unknown): QuotaWindow | null {
+  if (raw == null || typeof raw !== 'object') return null;
+  const month = (raw as KimiResponse).usages?.limit_month_total;
+  if (!month || typeof month !== 'object') return null;
+  // 只接受数字或非空白字符串：空串经 Number() 会变成 0，不能把「没给」当成 0%
+  const rawRatio = month.used_ratio;
+  if (typeof rawRatio !== 'number' && typeof rawRatio !== 'string') return null;
+  if (typeof rawRatio === 'string' && rawRatio.trim() === '') return null;
+  const ratio = toNum(rawRatio);
+  if (ratio == null) return null;
+  // reset_time 只接受字符串：畸形值只丢 resetAt
+  const resetAt = typeof month.reset_time === 'string' ? parseResetTime(month.reset_time) : null;
+  return monthlyWindow(ratio, resetAt);
 }
 
 /** 已知会以明文存 kimi-auth 的 Chromium 系应用目录（kimi-desktop 实测明文在 value 列） */
@@ -845,7 +870,7 @@ export const kimiAdapter: PlanAdapter = {
     if (apiKey && apiKey.trim()) return { kind: 'bearer', value: apiKey.trim(), source: 'env' };
 
     // 与 CodexBar 一致：auto 模式先 API key，再 kimi-code CLI OAuth，最后网页会话。
-    // CLI /coding/v1/usages 没有月度字段，但网页会话是最后兜底，不应抢走 CLI OAuth。
+    // 网页会话是最后兜底，不应抢走 CLI OAuth（月额度优先取 CLI 响应，缺字段时才回退网页会话）。
     const configuredBrowser = ctx.plan.extra.browser as KimiBrowser | undefined;
     const cli = readCliCredential();
     const cliExpSec = cli?.access_token ? toNum(cli.expires_at) : null;
@@ -950,7 +975,13 @@ export const kimiAdapter: PlanAdapter = {
     const json = result.json;
     const windows = normalizeKimi(json);
 
-    // 月限额为第三档：仅网页会话可读；失败只记日志，不影响 周/5h 主数据
+    // 月额度为第三档：优先取同一响应里的 usages.limit_month_total（不碰网页会话）；
+    // 旧形状没有时才回退网页会话。失败只记日志，不影响 周/5h 主数据
+    const monthly = normalizeKimiMonthlyFromUsages(json);
+    if (monthly) {
+      windows.push(monthly);
+      return windows;
+    }
     const auth = await readKimiWebSession(ctx.plan.slug, !ctx.plan.extra.browser, !ctx.plan.extra.browser);
     if (!auth) {
       ctx.log(
