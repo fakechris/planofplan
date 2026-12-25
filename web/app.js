@@ -2,12 +2,12 @@
 'use strict';
 
 const STATUS_TEXT = {
-  ok: '正常运行',
-  stale: '数据过期',
-  error: '拉取失败',
-  not_configured: '待配置',
-  auth_error: '凭据失效',
-  unavailable: '未接入',
+  ok: tr('正常运行'),
+  stale: tr('数据过期'),
+  error: tr('拉取失败'),
+  not_configured: tr('待配置'),
+  auth_error: tr('凭据失效'),
+  unavailable: tr('未接入'),
 };
 
 const BROWSER_NAMES = {
@@ -49,7 +49,7 @@ function renderThemeToggle() {
   if (!btn) return;
   const dark = currentTheme() === 'dark';
   btn.innerHTML = lumenIcon(dark ? 'sun' : 'moon');
-  btn.title = dark ? '切换到浅色主题' : '切换到深色主题';
+  btn.title = dark ? tr('切换到浅色主题') : tr('切换到深色主题');
   btn.setAttribute('aria-label', btn.title);
 }
 
@@ -65,6 +65,12 @@ document.getElementById('themeToggle')?.addEventListener('click', () => {
 });
 renderThemeToggle();
 
+// ── 语言切换:English ⇄ 中文 ──────────────────────────────────────
+// 译文在 i18n-en.js,选择逻辑在 i18n.js。文案散落在各处渲染函数里,换语言直接重载页面。
+document.getElementById('langToggle')?.addEventListener('click', () => {
+  if (saveLanguage(UI_LANG === 'zh' ? 'en' : 'zh')) location.reload();
+});
+
 let latestOverview = null;
 let latestBuildInfo = null;
 let latestUsage = null;
@@ -77,7 +83,8 @@ let sessionView = 'list';
 function fmtTime(ms, withSeconds = false) {
   if (ms == null) return '--';
   const d = new Date(ms);
-  return new Intl.DateTimeFormat('zh-CN', {
+  return new Intl.DateTimeFormat(UI_LOCALE, {
+    hourCycle: 'h23',
     year: 'numeric',
     month: '2-digit',
     day: '2-digit',
@@ -88,30 +95,30 @@ function fmtTime(ms, withSeconds = false) {
 }
 
 function fmtCountdown(resetAt, now) {
-  if (resetAt == null) return '恢复时间未知';
+  if (resetAt == null) return tr('恢复时间未知');
   const diff = resetAt - now;
-  if (diff <= 0) return '已恢复';
+  if (diff <= 0) return tr('已恢复');
   const totalMinutes = Math.max(1, Math.ceil(diff / 60_000));
   const hours = Math.floor(totalMinutes / 60);
   const minutes = totalMinutes % 60;
-  if (hours === 0) return `${minutes}分钟后`;
-  if (hours < 24) return `${hours}小时${minutes}分钟后`;
+  if (hours === 0) return tr`${minutes}分钟后`;
+  if (hours < 24) return tr`${hours}小时${minutes}分钟后`;
   const days = Math.floor(hours / 24);
   const restHours = hours % 24;
-  return restHours > 0 ? `${days}天${restHours}小时后` : `${days}天后`;
+  return restHours > 0 ? tr`${days}天${restHours}小时后` : tr`${days}天后`;
 }
 
 function fmtAgo(ms, now) {
   if (ms == null) return '';
   const diff = Math.max(0, now - ms);
   const m = Math.round(diff / 60_000);
-  if (m < 1) return '刚刚';
-  if (m < 60) return `${m} 分钟前`;
+  if (m < 1) return tr('刚刚');
+  if (m < 60) return tr`${m} 分钟前`;
   const h = Math.round(m / 60);
-  if (h < 24) return `${h} 小时前`;
+  if (h < 24) return tr`${h} 小时前`;
   const days = Math.floor(h / 24);
   const restHours = h % 24;
-  return restHours > 0 ? `${days} 天 ${restHours} 小时前` : `${days} 天前`;
+  return restHours > 0 ? tr`${days} 天 ${restHours} 小时前` : tr`${days} 天前`;
 }
 
 function groupedNumber(n, digits) {
@@ -197,22 +204,22 @@ async function setPlanHidden(plan, hidden) {
 async function hidePlan(slug, name) {
   try {
     await setPlanHidden({ slug }, true);
-    showToast(`已隐藏 ${name || slug}（首页与菜单栏），可在「设置」中找回`);
+    showToast(tr`已隐藏 ${name || slug}（首页与菜单栏），可在「设置」中找回`);
     refreshHome();
     if (typeof refreshSettings === 'function') void refreshSettings();
   } catch (error) {
-    showToast(`隐藏失败:${error.message}`, true);
+    showToast(tr`隐藏失败:${error.message}`, true);
   }
 }
 
 async function unhidePlan(slug, name) {
   try {
     await setPlanHidden({ slug }, false);
-    showToast(`已恢复显示 ${name || slug}`);
+    showToast(tr`已恢复显示 ${name || slug}`);
     refreshHome();
     if (typeof refreshSettings === 'function') void refreshSettings();
   } catch (error) {
-    showToast(`恢复显示失败:${error.message}`, true);
+    showToast(tr`恢复显示失败:${error.message}`, true);
   }
 }
 
@@ -222,7 +229,7 @@ async function unhideAllPlans() {
   try {
     hiddenPlans = (await request('/api/overview')).plans.filter((p) => p.hidden);
   } catch (error) {
-    showToast(`恢复显示失败:${error.message}`, true);
+    showToast(tr`恢复显示失败:${error.message}`, true);
     return;
   }
   for (const plan of hiddenPlans) {
@@ -232,7 +239,7 @@ async function unhideAllPlans() {
       /* 单个失败不阻塞其余 */
     }
   }
-  showToast('已恢复所有隐藏卡片');
+  showToast(tr('已恢复所有隐藏卡片'));
   refreshHome();
   if (typeof refreshSettings === 'function') void refreshSettings();
 }
@@ -265,11 +272,11 @@ async function setPlanEnabled(plan, enabled) {
       method: 'PUT',
       body: JSON.stringify({ slug: plan.slug, name: plan.name, adapter: plan.adapter, enabled }),
     });
-    showToast(enabled ? `已启用 ${plan.name}` : `已停用 ${plan.name}，可在「设置」中重新启用`);
+    showToast(enabled ? tr`已启用 ${plan.name}` : tr`已停用 ${plan.name}，可在「设置」中重新启用`);
     refreshHome();
     if (typeof refreshSettings === 'function') void refreshSettings();
   } catch (error) {
-    showToast(`失败:${error.message}`, true);
+    showToast(tr`失败:${error.message}`, true);
   }
 }
 
@@ -322,11 +329,11 @@ function timePacePercentage(w, now) {
 
 function authLabel(status) {
   return {
-    manual: '手动 key',
-    auto: '自动凭据',
-    missing: '无凭据',
-    invalid: '凭据失效',
-    unknown: '未检测',
+    manual: tr('手动 key'),
+    auto: tr('自动凭据'),
+    missing: tr('无凭据'),
+    invalid: tr('凭据失效'),
+    unknown: tr('未检测'),
   }[status] ?? status;
 }
 
@@ -335,7 +342,7 @@ function tierGlyph(tier) {
 }
 
 function tierLabel(tier) {
-  return tier === 'peak' ? '高峰' : '空闲';
+  return tier === 'peak' ? tr('高峰') : tr('空闲');
 }
 
 function tierMultiplierText(multiplier) {
@@ -347,15 +354,15 @@ function tierMultiplierText(multiplier) {
 function tierCountdownText(nextChangeAt, now) {
   if (nextChangeAt == null) return '';
   const diff = nextChangeAt - now;
-  if (diff <= 0) return '即将切换';
+  if (diff <= 0) return tr('即将切换');
   const totalMinutes = Math.max(1, Math.ceil(diff / 60_000));
   const hours = Math.floor(totalMinutes / 60);
   const minutes = totalMinutes % 60;
-  if (hours === 0) return `${minutes} 分后切换`;
-  if (hours < 24) return `${hours} 小时${minutes > 0 ? ` ${minutes} 分` : ''}后切换`;
+  if (hours === 0) return tr`${minutes} 分后切换`;
+  if (hours < 24) return tr`${hours} 小时${minutes > 0 ? tr` ${minutes} 分` : ''}后切换`;
   const days = Math.floor(hours / 24);
   const restHours = hours % 24;
-  return restHours > 0 ? `${days} 天 ${restHours} 小时后切换` : `${days} 天后切换`;
+  return restHours > 0 ? tr`${days} 天 ${restHours} 小时后切换` : tr`${days} 天后切换`;
 }
 
 function renderTierPill(plan, now) {
@@ -363,9 +370,9 @@ function renderTierPill(plan, now) {
   if (!tier || !tier.tier) return '';
   const countdown = tierCountdownText(tier.nextChangeAt, now);
   const tooltipParts = [
-    tier.label,
-    tier.timezone ? `（${tier.timezone}）` : '',
-    tier.multiplier != null ? `  费率 ${tierMultiplierText(tier.multiplier)}` : '',
+    trServer(tier.label),
+    tier.timezone ? tr`（${tier.timezone}）` : '',
+    tier.multiplier != null ? tr`  费率 ${tierMultiplierText(tier.multiplier)}` : '',
     countdown ? `\n${countdown}` : '',
   ].filter(Boolean);
   return `<span class="badge tier tier-${escapeHtml(tier.tier)}" title="${escapeHtml(tooltipParts.join(''))}">
@@ -384,8 +391,8 @@ function renderFableIdlePill(plan, now) {
   const label = idleMs < 48 * 60 * 60 * 1000
     ? `${Math.round(idleMs / (60 * 60 * 1000))}h`
     : `${Math.round(idleMs / (24 * 60 * 60 * 1000))}d`;
-  return `<span class="badge fable-idle" title="fable 系模型已 ${escapeHtml(label)} 未使用">
-    <i></i>${lumenIcon('alert')} fable 空闲 ${escapeHtml(label)}
+  return `<span class="badge fable-idle" title="${tr`fable 系模型已 ${escapeHtml(label)} 未使用`}">
+    <i></i>${lumenIcon('alert')} ${tr`fable 空闲 ${escapeHtml(label)}`}
   </span>`;
 }
 
@@ -398,10 +405,10 @@ function escapeHtml(s) {
 /** 限流冷却剩余时间的紧凑文案（INV-466：限流是预期态不是故障）。 */
 function cooldownText(untilMs) {
   const sec = Math.max(0, Math.round((untilMs - Date.now()) / 1000));
-  if (sec < 60) return `${sec} 秒`;
+  if (sec < 60) return tr`${sec} 秒`;
   const min = Math.floor(sec / 60);
-  if (min < 60) return `${min} 分 ${sec % 60} 秒`;
-  return `${Math.floor(min / 60)} 小时 ${min % 60} 分`;
+  if (min < 60) return tr`${min} 分 ${sec % 60} 秒`;
+  return tr`${Math.floor(min / 60)} 小时 ${min % 60} 分`;
 }
 
 async function request(path, options = {}) {
@@ -411,7 +418,7 @@ async function request(path, options = {}) {
   });
   const data = await res.json().catch(() => ({}));
   if (!res.ok || data.ok === false) {
-    throw new Error(data.error || `请求失败（${res.status}）`);
+    throw new Error(trServer(data.error) || tr`请求失败（${res.status}）`);
   }
   return data;
 }
@@ -496,20 +503,20 @@ function fillSessionFilters(list) {
     if (session.cwd) byCwd.set(session.cwd, (byCwd.get(session.cwd) ?? 0) + 1);
   }
   const sortDesc = (a, b) => b[1] - a[1] || String(a[0]).localeCompare(String(b[0]));
-  providerSel.innerHTML = '<option value="">全部来源</option>' + [...byProvider.entries()].sort(sortDesc).map(([name, count]) => (
+  providerSel.innerHTML = `<option value="">${tr('全部来源')}</option>` + [...byProvider.entries()].sort(sortDesc).map(([name, count]) => (
     `<option value="${escapeHtml(name)}">${escapeHtml(name)} (${count})</option>`
   )).join('');
-  projectSel.innerHTML = '<option value="">全部项目</option>' + [...byProject.entries()].sort(sortDesc).map(([name, count]) => (
+  projectSel.innerHTML = `<option value="">${tr('全部项目')}</option>` + [...byProject.entries()].sort(sortDesc).map(([name, count]) => (
     `<option value="${escapeHtml(name)}">${escapeHtml(name)} (${count})</option>`
   )).join('');
   if (cwdSel) {
     // 目录:按 session 数倒排,超 50 截断;显示最后两段路径,全路径放 title
     const cwdLabel = (path) => path.replace(/[/\\]+$/, '').split('/').slice(-2).join('/') || path;
     const cwdEntries = [...byCwd.entries()].sort(sortDesc);
-    cwdSel.innerHTML = '<option value="">全部目录</option>' + cwdEntries.slice(0, 50).map(([path, count]) => (
+    cwdSel.innerHTML = `<option value="">${tr('全部目录')}</option>` + cwdEntries.slice(0, 50).map(([path, count]) => (
       `<option value="${escapeHtml(path)}" title="${escapeHtml(path)}">${escapeHtml(cwdLabel(path))} (${count})</option>`
     )).join('') + (cwdEntries.length > 50
-      ? `<option value="" disabled>… 还有 ${cwdEntries.length - 50} 个目录,用搜索收窄</option>`
+      ? `<option value="" disabled>${tr`… 还有 ${cwdEntries.length - 50} 个目录,用搜索收窄`}</option>`
       : '');
     if ([...cwdSel.options].some((option) => option.value === cwd)) cwdSel.value = cwd;
     else cwdSel.value = '';
@@ -561,17 +568,17 @@ function renderSessions(list) {
   if (!listEl || !readerEl) return;
   fillSessionFilters(list);
   const indexing = list?.indexStatus === 'running';
-  const indexedLabel = list?.indexedAt ? `上次索引 ${fmtAgo(list.indexedAt, Date.now())}` : '尚未索引';
+  const indexedLabel = list?.indexedAt ? tr`上次索引 ${fmtAgo(list.indexedAt, Date.now())}` : tr('尚未索引');
   if (foot) {
     foot.textContent = indexing
-      ? '正在索引本机对话目录… 不用盯着扫。编好后会出现在左边。'
-      : `${indexedLabel} · 已监听本机目录，新对话自动出现 · 本机只读 ~/.claude / ~/.codex / ~/.grok / ~/.dsh 等目录 · Token 数字请看 Token 页`;
+      ? tr('正在索引本机对话目录… 不用盯着扫。编好后会出现在左边。')
+      : tr`${indexedLabel} · 已监听本机目录，新对话自动出现 · 本机只读 ~/.claude / ~/.codex / ~/.grok / ~/.dsh 等目录 · Token 数字请看 Token 页`;
   }
   if (!list || !list.sessions || list.sessions.length === 0) {
     listEl.innerHTML = `
       <div class="usage-empty">
-        <strong>${list === null ? '正在读取对话…' : indexing ? '正在建立目录' : '还没有对话'}</strong>
-        <span>${list === null ? '正在载入本地会话列表，稍候片刻。' : indexing ? '第一次大约几十秒，之后只扫有改动的文件。' : '确认 daemon 在跑。打开这页或重启 planofplan 会自动索引。'}</span>
+        <strong>${list === null ? tr('正在读取对话…') : indexing ? tr('正在建立目录') : tr('还没有对话')}</strong>
+        <span>${list === null ? tr('正在载入本地会话列表，稍候片刻。') : indexing ? tr('第一次大约几十秒，之后只扫有改动的文件。') : tr('确认 daemon 在跑。打开这页或重启 planofplan 会自动索引。')}</span>
       </div>
     `;
     return;
@@ -580,8 +587,8 @@ function renderSessions(list) {
   if (sessions.length === 0) {
     listEl.innerHTML = `
       <div class="usage-empty">
-        <strong>没有匹配的对话</strong>
-        <span>试试关掉「隐藏无标题」，或清空搜索。</span>
+        <strong>${tr('没有匹配的对话')}</strong>
+        <span>${tr('试试关掉「隐藏无标题」，或清空搜索。')}</span>
       </div>
     `;
     return;
@@ -627,7 +634,7 @@ function renderSessions(list) {
       const id = event.currentTarget.getAttribute('data-reveal');
       try {
         await request(`/api/sessions/${encodeURIComponent(id)}/reveal`, { method: 'POST' });
-        showToast('已在 Finder 中显示日志');
+        showToast(tr('已在 Finder 中显示日志'));
       } catch (error) {
         showToast(error.message, true);
       }
@@ -647,8 +654,8 @@ function renderSessions(list) {
   } else {
     readerEl.innerHTML = `
       <div class="usage-empty">
-        <strong>${sessionView === 'projects' ? '从左边选一个项目里的需求' : '从左边选一条对话'}</strong>
-        <span>需求来自用户消息流抽取，项目来自 git 仓库。有 CLI 时可以 Resume。</span>
+        <strong>${sessionView === 'projects' ? tr('从左边选一个项目里的需求') : tr('从左边选一条对话')}</strong>
+        <span>${tr('需求来自用户消息流抽取，项目来自 git 仓库。有 CLI 时可以 Resume。')}</span>
       </div>
     `;
   }
@@ -666,7 +673,7 @@ function bindSessionUserActions(readerEl) {
         method: 'POST', headers: { 'content-type': 'application/json' },
         body: JSON.stringify({ starred: on }),
       });
-      showToast(on ? '已星标' : '已取消星标');
+      showToast(on ? tr('已星标') : tr('已取消星标'));
       await reloadSessionsList();
     } catch (error) { showToast(error.message, true); }
   });
@@ -679,7 +686,7 @@ function bindSessionUserActions(readerEl) {
         method: 'POST', headers: { 'content-type': 'application/json' },
         body: JSON.stringify({ hidden: on }),
       });
-      showToast(on ? '已隐藏,勾选「显示已隐藏」可找回' : '已取消隐藏');
+      showToast(on ? tr('已隐藏,勾选「显示已隐藏」可找回') : tr('已取消隐藏'));
       await reloadSessionsList();
     } catch (error) { showToast(error.message, true); }
   });
@@ -687,11 +694,11 @@ function bindSessionUserActions(readerEl) {
     event.stopPropagation();
     const btn = event.currentTarget;
     const id = btn.getAttribute('data-delete');
-    if (!confirm('删除这条对话?只从 planofplan 移除(源日志文件不动),可在「显示已隐藏」里恢复。')) return;
+    if (!confirm(tr('删除这条对话?只从 planofplan 移除(源日志文件不动),可在「显示已隐藏」里恢复。'))) return;
     try {
       await request(`/api/sessions/${encodeURIComponent(id)}`, { method: 'DELETE' });
       if (openSessionId === id) openSessionId = null;
-      showToast('已删除');
+      showToast(tr('已删除'));
       await reloadSessionsList();
     } catch (error) { showToast(error.message, true); }
   });
@@ -709,12 +716,12 @@ async function loadDeletedSessions(listEl) {
   const box = document.createElement('div');
   box.className = 'session-deleted';
   box.innerHTML = `
-    <h3>已删除(${deleted.length})——源日志未动,可恢复</h3>
+    <h3>${tr`已删除(${deleted.length})——源日志未动,可恢复`}</h3>
     ${deleted.map((row) => `
       <div class="session-deleted-row">
         <strong>${escapeHtml(row.sessionId)}</strong>
         <span>${escapeHtml(row.filePath || '')}</span>
-        <button class="secondary-btn" type="button" data-restore="${escapeHtml(row.sessionId)}">恢复</button>
+        <button class="secondary-btn" type="button" data-restore="${escapeHtml(row.sessionId)}">${tr('恢复')}</button>
       </div>
     `).join('')}
   `;
@@ -723,7 +730,7 @@ async function loadDeletedSessions(listEl) {
     btn.addEventListener('click', async () => {
       try {
         await request(`/api/sessions/${encodeURIComponent(btn.getAttribute('data-restore'))}/restore`, { method: 'POST' });
-        showToast('已恢复,正在重新扫描');
+        showToast(tr('已恢复,正在重新扫描'));
         await reloadSessionsList();
       } catch (error) { showToast(error.message, true); }
     });
@@ -733,7 +740,7 @@ async function loadDeletedSessions(listEl) {
 // origin 徽标文案(仅非 user 时显示;判定见 src/session-origin.ts)
 const ORIGIN_LABELS = {
   subagent: 'subagent',
-  'plugin:claude': 'claude 插件',
+  'plugin:claude': tr('claude 插件'),
   exec: 'exec',
   herdr: 'herdr',
 };
@@ -741,15 +748,15 @@ const ORIGIN_LABELS = {
 function sessionItemHtml(session, nested = false) {
   const hit = session.messageHit;
   const hitHtml = hit
-    ? `<span class="session-hit">${highlightHit(hit.snippet)} · ${hit.count} 处命中</span>`
+    ? `<span class="session-hit">${tr`${highlightHit(hit.snippet)} · ${hit.count} 处命中`}</span>`
     : '';
   const originLabel = ORIGIN_LABELS[session.origin] || '';
   const originHtml = originLabel ? ` · <i class="session-origin">${originLabel}</i>` : '';
-  const star = session.starred ? `<i class="session-star" title="星标">${lumenIcon('star')}</i>` : '';
-  const hiddenTag = session.hidden ? ' · <i class="session-origin">已隐藏</i>' : '';
+  const star = session.starred ? `<i class="session-star" title="${tr('星标')}">${lumenIcon('star')}</i>` : '';
+  const hiddenTag = session.hidden ? ` · <i class="session-origin">${tr('已隐藏')}</i>` : '';
   return `
     <button type="button" class="session-item${session.id === openSessionId ? ' active' : ''}${nested ? ' session-item-sub' : ''}" data-session-id="${escapeHtml(session.id)}">
-      <strong>${star}${nested ? '↳ ' : ''}${escapeHtml(session.requirement || session.title || '无标题')}</strong>
+      <strong>${star}${nested ? '↳ ' : ''}${escapeHtml(session.requirement || session.title || tr('无标题'))}</strong>
       <span>${escapeHtml(session.provider)} · ${escapeHtml(sessionProjectName(session))} · ${fmtAgo(session.updatedAt, Date.now())}${session.totalTokens ? ` · ${fmtTokens(session.totalTokens)}` : ''}${originHtml}${hiddenTag}</span>
       ${hitHtml}
     </button>
@@ -783,13 +790,13 @@ function sessionListHtml(visible, total) {
     const kids = childrenOf.get(session.id);
     if (kids?.length) {
       const open = expandedParents.has(session.id);
-      html += `<button type="button" class="session-subagent-toggle" data-toggle-subagents="${escapeHtml(session.id)}" aria-expanded="${open}">${open ? '▾' : '▸'} ${kids.length} 个子代理</button>`;
+      html += `<button type="button" class="session-subagent-toggle" data-toggle-subagents="${escapeHtml(session.id)}" aria-expanded="${open}">${tr`${open ? '▾' : '▸'} ${kids.length} 个子代理`}</button>`;
       if (open) html += kids.map((kid) => sessionItemHtml(kid, true)).join('');
     }
     return html;
   }).join('');
   return rows + (total > visible.length
-    ? `<button type="button" class="session-more" data-more>还有 ${total - visible.length} 条，显示更多</button>`
+    ? `<button type="button" class="session-more" data-more>${tr`还有 ${total - visible.length} 条，显示更多`}</button>`
     : '');
 }
 
@@ -811,19 +818,19 @@ function projectListHtml(visible, total) {
     <div class="session-group">
       <button type="button" class="session-group-head" data-filter-project="${escapeHtml(group.name)}">
         <strong>${escapeHtml(group.name)}</strong>
-        <span>${group.sessions.length} 条需求</span>
+        <span>${tr`${group.sessions.length} 条需求`}</span>
       </button>
       ${group.sessions.map(sessionItemHtml).join('')}
     </div>
   `).join('') + (total > visible.length
-    ? `<button type="button" class="session-more" data-more>还有 ${total - visible.length} 条，显示更多</button>`
+    ? `<button type="button" class="session-more" data-more>${tr`还有 ${total - visible.length} 条，显示更多`}</button>`
     : '');
 }
 
 async function loadSessionTranscript(id) {
   const box = document.getElementById('sessionTranscript');
   if (!box) return;
-  box.innerHTML = '<div class="muted">读取对话…</div>';
+  box.innerHTML = `<div class="muted">${tr('读取对话…')}</div>`;
   try {
     const data = await request(`/api/sessions/${encodeURIComponent(id)}/transcript`);
     box.innerHTML = transcriptHtml(data);
@@ -831,7 +838,7 @@ async function loadSessionTranscript(id) {
       event.stopPropagation();
       try {
         await request(`/api/sessions/${encodeURIComponent(id)}/resume`, { method: 'POST' });
-        showToast(data.resume?.kind === 'url' || data.resume?.kind === 'app' ? '已打开' : '已在 Terminal 中 resume');
+        showToast(data.resume?.kind === 'url' || data.resume?.kind === 'app' ? tr('已打开') : tr('已在 Terminal 中 resume'));
       } catch (error) {
         showToast(error.message, true);
       }
@@ -849,12 +856,12 @@ function transcriptHtml(data) {
     return `<div class="turn turn-${escapeHtml(turn.role)}"><span>${escapeHtml(label)}</span><p>${escapeHtml(turn.text || '')}</p></div>`;
   }).join('');
   const resume = data.resume?.available
-    ? `<button class="button-primary" type="button" data-resume>${escapeHtml(data.resume.label || 'Resume')}</button>`
-    : `<span class="muted">${escapeHtml(data.resume?.reason || '此来源不能 resume')}</span>`;
+    ? `<button class="button-primary" type="button" data-resume>${escapeHtml(trServer(data.resume.label) || 'Resume')}</button>`
+    : `<span class="muted">${escapeHtml(trServer(data.resume?.reason) || tr('此来源不能 resume'))}</span>`;
   return `
     <div class="session-actions">${resume}</div>
-    <div class="transcript">${turns || '<div class="muted">没有可读的对话正文</div>'}</div>
-    ${data.truncated ? '<div class="muted">正文已截断（大日志只读前若干轮）</div>' : ''}
+    <div class="transcript">${turns || `<div class="muted">${tr('没有可读的对话正文')}</div>`}</div>
+    ${data.truncated ? `<div class="muted">${tr('正文已截断（大日志只读前若干轮）')}</div>` : ''}
   `;
 }
 
@@ -914,7 +921,7 @@ async function loadSessionPlans(sessionId) {
       </button>
     `).join('');
     el.innerHTML = `
-      <div class="session-attrs"><h3>相关计划 <span class="muted">本会话触碰的 plan 文件</span></h3>${plansHtml}</div>
+      <div class="session-attrs"><h3>${tr('相关计划')} <span class="muted">${tr('本会话触碰的 plan 文件')}</span></h3>${plansHtml}</div>
     `;
     el.querySelectorAll('[data-nav]').forEach((row) => {
       row.addEventListener('click', () => {
@@ -952,8 +959,8 @@ async function loadSessionTodos(sessionId) {
       const unverified = doneCount > 0 && commitCount === 0;
       const auditHtml = doneCount > 0
         ? `<div class="attr-row${unverified ? ' plan-audit-warn' : ''}">
-             <span class="attr-path">对账</span>
-             <span class="attr-meta">${unverified ? lumenIcon('alert') + ' 自报完成 ' + doneCount + ' 项 · 无 commit 佐证' : '自报完成 ' + doneCount + ' 项 · 归因 commit ' + commitCount}</span>
+             <span class="attr-path">${tr('对账')}</span>
+             <span class="attr-meta">${unverified ? `${lumenIcon('alert')} ${tr`自报完成 ${doneCount} 项 · 无 commit 佐证`}` : tr`自报完成 ${doneCount} 项 · 归因 commit ${commitCount}`}</span>
            </div>`
         : '';
       const itemsHtml = items.map((item) => {
@@ -966,13 +973,13 @@ async function loadSessionTodos(sessionId) {
         </div>`;
       }).join('');
       todoHtml = `
-      <div class="session-attrs"><h3>Todo 轨迹 <span class="muted">最新快照 of ${todos.length} · TodoWrite 自报</span></h3>${auditHtml}${itemsHtml}</div>
+      <div class="session-attrs"><h3>${tr('Todo 轨迹')} <span class="muted">${tr`最新快照 of ${todos.length} · TodoWrite 自报`}</span></h3>${auditHtml}${itemsHtml}</div>
       `;
     }
     const latestNote = notes[notes.length - 1];
     const noteHtml = latestNote
       ? `
-      <div class="session-attrs"><h3>进展自报 <span class="muted">最新 of ${notes.length} · assistant 总结(inferred)</span></h3>
+      <div class="session-attrs"><h3>${tr('进展自报')} <span class="muted">${tr`最新 of ${notes.length} · assistant 总结(inferred)`}</span></h3>
         <div class="plan-note-text">${escapeHtml(latestNote.text.slice(0, 600))}</div>
       </div>`
       : '';
@@ -994,10 +1001,10 @@ async function loadSessionLaunch(session) {  const el = document.getElementById(
     if (parent) {
       const evidence = ` <i class="session-origin">${escapeHtml(parent.evidenceKind)}</i>`;
       if (parent.dangling) {
-        el.innerHTML = `由 ${escapeHtml(parent.sessionId)}(已不在库)发起${evidence}`;
+        el.innerHTML = tr`由 ${escapeHtml(parent.sessionId)}(已不在库)发起${evidence}`;
       } else {
         const label = `${parent.provider}:${parent.title || parent.sessionId}`;
-        el.innerHTML = `由 <button type="button" class="inline-link" data-launch-parent="${escapeHtml(parent.sessionId)}">${escapeHtml(label)}</button> 发起${evidence}`;
+        el.innerHTML = tr`由 ${`<button type="button" class="inline-link" data-launch-parent="${escapeHtml(parent.sessionId)}">${escapeHtml(label)}</button>`} 发起${evidence}`;
         el.querySelector('[data-launch-parent]')?.addEventListener('click', (event) => {
           event.stopPropagation();
           openSessionId = event.currentTarget.getAttribute('data-launch-parent');
@@ -1033,7 +1040,7 @@ function displayPath(filePath, session) {
 function attrFoldHtml(restHtml, restCount, label) {
   if (restCount === 0) return '';
   return `<div data-attr-rest hidden>${restHtml}</div>
-    <button type="button" class="session-more" data-attr-expand>还有 ${restCount} ${label},展开</button>`;
+    <button type="button" class="session-more" data-attr-expand>${tr`还有 ${restCount} ${label},展开`}</button>`;
 }
 
 function filesBlockHtml(touches, session) {
@@ -1054,12 +1061,12 @@ function filesBlockHtml(touches, session) {
   const rowHtml = ([filePath, agg]) => `
     <div class="attr-row" title="${escapeHtml(filePath)}">
       <span class="attr-path">${escapeHtml(displayPath(filePath, session))}</span>
-      <span class="attr-meta">${escapeHtml([...agg.ops].sort().join('/'))} · ${agg.count} 次${agg.lastTs ? ` · ${fmtAgo(agg.lastTs, Date.now())}` : ''}</span>
+      <span class="attr-meta">${tr`${escapeHtml([...agg.ops].sort().join('/'))} · ${agg.count} 次${agg.lastTs ? ` · ${fmtAgo(agg.lastTs, Date.now())}` : ''}`}</span>
     </div>`;
   const shown = rows.slice(0, ATTR_FOLD_LIMIT).map(rowHtml).join('');
   const restRows = rows.slice(ATTR_FOLD_LIMIT);
   const rest = restRows.map(rowHtml).join('');
-  return `<h3>文件</h3>${shown}${attrFoldHtml(rest, restRows.length, '个文件')}`;
+  return `<h3>${tr('文件')}</h3>${shown}${attrFoldHtml(rest, restRows.length, tr('个文件'))}`;
 }
 
 // repo 可能是本地路径、git@host:org/repo.git 或 https://host/org/repo.git;
@@ -1086,7 +1093,7 @@ function commitsBlockHtml(commits) {
     const shaHtml = url
       ? `<a class="attr-sha" href="${escapeHtml(url)}" target="_blank" rel="noreferrer">${sha}</a>`
       : `<span class="attr-sha${commit.pushed === false ? ' attr-dim' : ''}">${sha}</span>`;
-    const titleSuffix = commit.pushed === false ? ' · 本地提交,未推送' : '';
+    const titleSuffix = commit.pushed === false ? tr(' · 本地提交,未推送') : '';
     return `
     <div class="attr-row${strong ? '' : ' attr-dim'}" title="${escapeHtml(commit.sha)} · ${escapeHtml(commit.repo)}${titleSuffix}">
       <span class="attr-dot${strong ? ' attr-dot-strong' : ''}">${strong ? '●' : '○'}</span>
@@ -1098,7 +1105,7 @@ function commitsBlockHtml(commits) {
   const shown = rows.slice(0, ATTR_FOLD_LIMIT).map(rowHtml).join('');
   const restRows = rows.slice(ATTR_FOLD_LIMIT);
   const rest = restRows.map(rowHtml).join('');
-  return `<h3>提交 <span class="muted">● 声明/文件交集 · ○ 时间窗</span></h3>${shown}${attrFoldHtml(rest, restRows.length, '条提交')}`;
+  return `<h3>${tr('提交')} <span class="muted">${tr('● 声明/文件交集 · ○ 时间窗')}</span></h3>${shown}${attrFoldHtml(rest, restRows.length, tr('条提交'))}`;
 }
 
 // ── 图谱页:work graph 全局可视化 ──────────────────────────────
@@ -1143,10 +1150,10 @@ function renderLineageReport(report) {
   const landedPct = Math.round((t.landed / t.requirements) * 100);
   const cost = t.estimatedCostUsd != null ? `$${t.estimatedCostUsd.toFixed(2)}${t.costUnknownSessions ? '+' : ''}` : '--';
   const badge = (item) => {
-    if (item.landed) return `<span class="lineage-landed ok" title="范围内 ${item.commits.length} 个 commit(声明 ${item.declaredCommits}/目击 ${item.witnessedCommits});未验证验收">${lumenIcon('check')}</span>`;
-    if (item.landedBasis === 'candidate-only') return `<span class="lineage-landed pending" title="仅时间窗推断关联 ${item.candidateCommits} 个 commit,不算落地">?</span>`;
-    if (item.landedBasis === 'unknown-time') return `<span class="lineage-landed pending" title="时间边界不完整,commit 归属 Unknown">!</span>`;
-    return `<span class="lineage-landed pending" title="尚未落地(未验证≠未完成)">…</span>`;
+    if (item.landed) return `<span class="lineage-landed ok" title="${tr`范围内 ${item.commits.length} 个 commit(声明 ${item.declaredCommits}/目击 ${item.witnessedCommits});未验证验收`}">${lumenIcon('check')}</span>`;
+    if (item.landedBasis === 'candidate-only') return `<span class="lineage-landed pending" title="${tr`仅时间窗推断关联 ${item.candidateCommits} 个 commit,不算落地`}">?</span>`;
+    if (item.landedBasis === 'unknown-time') return `<span class="lineage-landed pending" title="${tr('时间边界不完整,commit 归属 Unknown')}">!</span>`;
+    return `<span class="lineage-landed pending" title="${tr('尚未落地(未验证≠未完成)')}">…</span>`;
   };
   const top = (report.items || []).slice(0, 6).map((item) => `
     <div class="lineage-item">
@@ -1159,20 +1166,20 @@ function renderLineageReport(report) {
   // 用全量计数 findings_total,不用本页数组长度(否则截断后会少数)。
   const findings = report.findings || [];
   const findingsTotal = report.findings_total ?? findings.length;
-  const rulingLabel = { 'PROPOSE FIX': '修', CONTEST: '驳', ESCALATE: '升', DECLINE: '略' };
+  const rulingLabel = { 'PROPOSE FIX': tr('修'), CONTEST: tr('驳'), ESCALATE: tr('升'), DECLINE: tr('略') };
   const driftHtml = findings.length === 0 && findingsTotal === 0
-    ? `<div class="lineage-drift muted" title="${escapeHtml('未检测到漂移(No drift detected):窗口内需求均有 declared/witnessed 级落地见证,且无未分配 commit、时间边界缺口与成本未知记录;验证/验收状态仍为 Unknown')}">未检测到漂移(No drift detected)</div>`
-    : `<div class="lineage-drift"><strong>偏差(只报差异 · 四分类裁决)</strong>${findings.slice(0, 5).map((finding) => `
-      <div class="lineage-item" title="${escapeHtml(finding.note)}">
+    ? `<div class="lineage-drift muted" title="${escapeHtml(tr('未检测到漂移(No drift detected):窗口内需求均有 declared/witnessed 级落地见证,且无未分配 commit、时间边界缺口与成本未知记录;验证/验收状态仍为 Unknown'))}">${tr('未检测到漂移(No drift detected)')}</div>`
+    : `<div class="lineage-drift"><strong>${tr('偏差(只报差异 · 四分类裁决)')}</strong>${findings.slice(0, 5).map((finding) => `
+      <div class="lineage-item" title="${escapeHtml(trServer(finding.note))}">
         <span class="lineage-landed pending">[${escapeHtml(rulingLabel[finding.ruling] || finding.ruling)}]</span>
         <span class="lineage-text">${escapeHtml((finding.text || '').slice(0, 60))}</span>
-        <span class="muted">${escapeHtml(finding.ruling)}${finding.evidenceRefs?.length ? ` · 证据 ${escapeHtml(finding.evidenceRefs[0])}` : ''}</span>
-      </div>`).join('')}${findingsTotal > 5 ? `<div class="muted">… 另有 ${findingsTotal - 5} 条</div>` : ''}</div>`;
+        <span class="muted">${escapeHtml(finding.ruling)}${finding.evidenceRefs?.length ? tr` · 证据 ${escapeHtml(finding.evidenceRefs[0])}` : ''}</span>
+      </div>`).join('')}${findingsTotal > 5 ? `<div class="muted">${tr`… 另有 ${findingsTotal - 5} 条`}</div>` : ''}</div>`;
   box.hidden = false;
   box.innerHTML = `
     <div class="lineage-summary">
-      <strong>本周谱系</strong>
-      <span>${t.requirements} 个需求 · ${landedPct}% 落地(${t.commits} commit,${t.declaredCommits} 声明,${t.witnessedCommits ?? 0} 目击,${t.candidateCommits ?? 0} 时间窗推断) · ${fmtTokens(t.totalTokens)} tokens · ${cost}${t.costUnknownSessions ? ` 估算(另有 ${t.costUnknownSessions} 会话成本未知)` : ' 估算'}</span>
+      <strong>${tr('本周谱系')}</strong>
+      <span>${tr`${t.requirements} 个需求 · ${landedPct}% 落地(${t.commits} commit,${t.declaredCommits} 声明,${t.witnessedCommits ?? 0} 目击,${t.candidateCommits ?? 0} 时间窗推断) · ${fmtTokens(t.totalTokens)} tokens · ${cost}${t.costUnknownSessions ? tr` 估算(另有 ${t.costUnknownSessions} 会话成本未知)` : tr(' 估算')}`}</span>
     </div>
     ${top}
     ${driftHtml}
@@ -1206,7 +1213,7 @@ function renderGraph(list) {
   const stats = document.getElementById('graphStats');
   const graph = list?.graph;
   if (!graph || !(graph.nodes || []).length) {
-    el.innerHTML = '<div class="usage-empty"><strong>还没有图数据</strong><span>先让 daemon 完成一轮 session 索引。</span></div>';
+    el.innerHTML = `<div class="usage-empty"><strong>${tr('还没有图数据')}</strong><span>${tr('先让 daemon 完成一轮 session 索引。')}</span></div>`;
     if (stats) stats.textContent = '';
     return;
   }
@@ -1236,7 +1243,7 @@ function renderGraph(list) {
   const sel = document.getElementById('graphProject');
   const prevSel = sel?.value || 'all';
   if (sel) {
-    sel.innerHTML = '<option value="all">全部项目</option>'
+    sel.innerHTML = `<option value="all">${tr('全部项目')}</option>`
       + (graph.projects || []).map((p) => `<option value="${escapeHtml(p.id)}">${escapeHtml(p.name)}</option>`).join('');
     sel.value = [...sel.options].some((o) => o.value === prevSel) ? prevSel : 'all';
   }
@@ -1271,7 +1278,7 @@ function renderGraph(list) {
   let guardNote = '';
   if (effectiveCandidates && countFor(true) > GRAPH_NODE_GUARD) {
     effectiveCandidates = false;
-    guardNote = '节点过多,已收敛到高置信';
+    guardNote = tr('节点过多,已收敛到高置信');
   }
   const cb = document.getElementById('graphCandidates');
   if (cb) cb.disabled = !!guardNote;
@@ -1284,7 +1291,7 @@ function renderGraph(list) {
   let commitShown = 0;
   let commitTotal = 0;
   for (const [pid, sessions] of laneEntries) {
-    const name = pid ? (projectById.get(pid)?.name || pid) : '未归属';
+    const name = pid ? (projectById.get(pid)?.name || pid) : tr('未归属');
     laneHeaders.push({ name, y });
     y += GRAPH_LANE_HEAD;
     for (const s of sessions) {
@@ -1318,7 +1325,7 @@ function renderGraph(list) {
         moreLabels.push({
           x: GRAPH_COL_X.commit,
           y: y + shown.length * GRAPH_ROW_H + GRAPH_ROW_H / 2,
-          text: `+${commits.length - shown.length} 条`,
+          text: tr`+${commits.length - shown.length} 条`,
         });
       }
       y += rowH;
@@ -1327,7 +1334,7 @@ function renderGraph(list) {
   }
   const drawnSessions = [...pos.values()].filter((p) => p.kind === 'session').length;
   if (stats) {
-    stats.textContent = `${laneEntries.length} 个项目 · ${drawnSessions} 对话 · commit ${commitShown}/${commitTotal}${guardNote ? ` · ${guardNote}` : ''}`;
+    stats.textContent = tr`${laneEntries.length} 个项目 · ${drawnSessions} 对话 · commit ${commitShown}/${commitTotal}${guardNote ? ` · ${guardNote}` : ''}`;
   }
 
   // 绘制(先边后节点,边压在节点下)
@@ -1484,12 +1491,12 @@ function renderCalendar() {
   const el = document.getElementById('calendarCanvas');
   if (!el) return;
   if (!latestCalendar) {
-    el.innerHTML = '<div class="usage-empty"><strong>日历数据不可用</strong><span>daemon 连接失败。</span></div>';
+    el.innerHTML = `<div class="usage-empty"><strong>${tr('日历数据不可用')}</strong><span>${tr('daemon 连接失败。')}</span></div>`;
     return;
   }
   const data = latestCalendar;
   if (!data.requirements || data.requirements.length === 0) {
-    el.innerHTML = '<div class="usage-empty"><strong>窗口内没有需求</strong><span>调大天数或先让 agent 干活。</span></div>';
+    el.innerHTML = `<div class="usage-empty"><strong>${tr('窗口内没有需求')}</strong><span>${tr('调大天数或先让 agent 干活。')}</span></div>`;
     return;
   }
 
@@ -1566,7 +1573,7 @@ function renderCalendar() {
     const text = document.createElementNS(svgNs, 'text');
     text.setAttribute('x', '8'); text.setAttribute('y', String(laneY(i) + 3));
     text.setAttribute('class', 'cal-lane-label');
-    text.textContent = lane === 'unk' ? '未归属' : lane.length > 12 ? lane.slice(0, 12) + '…' : lane;
+    text.textContent = lane === 'unk' ? tr('未归属') : lane.length > 12 ? lane.slice(0, 12) + '…' : lane;
     svg.appendChild(text);
   });
   // 天分隔线 + 日期标签(每 3 天)
@@ -1648,7 +1655,7 @@ function renderCalendar() {
 
   el.replaceChildren(svg);
   const stats = document.getElementById('graphStats');
-  if (stats) stats.textContent = `${lanes.length} 个项目 · ${data.requirements.length} 需求 · ${threads.length} 纱线 · 切换 ${switchCount}`;
+  if (stats) stats.textContent = tr`${lanes.length} 个项目 · ${data.requirements.length} 需求 · ${threads.length} 纱线 · 切换 ${switchCount}`;
 }
 
 // ── 项目页(IA 重设计第一步)────────────────────────────────────
@@ -1673,7 +1680,7 @@ async function refreshFileEdits() {
     latestFileEdits = await request('/api/recent-edits?days=7&limit=80');
     renderFileEdits(latestFileEdits);
   } catch {
-    box.innerHTML = '<div class="usage-empty"><strong>文件流加载失败</strong><span>daemon 可能正在重启。</span></div>';
+    box.innerHTML = `<div class="usage-empty"><strong>${tr('文件流加载失败')}</strong><span>${tr('daemon 可能正在重启。')}</span></div>`;
   }
 }
 
@@ -1683,10 +1690,10 @@ function renderFileEdits(data) {
   if (!box) return;
   const files = data?.files || [];
   if (foot) foot.textContent = files.length
-    ? `最近 7 天 · ${files.length} 个文件 · 数据来自对话里的文件 touch,不是 git diff`
-    : '最近 7 天没有文件改动记录。跑几轮带编辑工具的对话就有数据。';
+    ? tr`最近 7 天 · ${files.length} 个文件 · 数据来自对话里的文件 touch,不是 git diff`
+    : tr('最近 7 天没有文件改动记录。跑几轮带编辑工具的对话就有数据。');
   if (files.length === 0) {
-    box.innerHTML = '<div class="usage-empty"><strong>还没有文件改动</strong><span>文件流来自 session 的 tool_use 入参解析。</span></div>';
+    box.innerHTML = `<div class="usage-empty"><strong>${tr('还没有文件改动')}</strong><span>${tr('文件流来自 session 的 tool_use 入参解析。')}</span></div>`;
     return;
   }
   box.innerHTML = files.map((file) => {
@@ -1699,7 +1706,7 @@ function renderFileEdits(data) {
         ${escapeHtml(session.provider)} · ${escapeHtml((session.title || session.id).slice(0, 40))}
       </button>`).join('');
     const more = file.sessionCount > (file.sessions || []).length
-      ? `<span class="muted">+${file.sessionCount - file.sessions.length} 条</span>`
+      ? `<span class="muted">${tr`+${file.sessionCount - file.sessions.length} 条`}</span>`
       : '';
     return `
       <div class="file-edit-row">
@@ -1753,17 +1760,17 @@ function projectItemHtml(project) {
     .map((agent) => escapeHtml(agent.provider))
     .join(' · ');
   const aliasBadge = (project.aliasNames || []).length > 0
-    ? ` <span class="muted" title="已合并: ${escapeHtml(project.aliasNames.join(', '))}">+${project.aliasNames.length}</span>`
+    ? ` <span class="muted" title="${tr`已合并: ${escapeHtml(project.aliasNames.join(', '))}`}">+${project.aliasNames.length}</span>`
     : '';
-  const commitHint = project.commitSource === 'provenance' ? '来自真实 Git 历史归因缓存' : '来自会话去重归因';
+  const commitHint = project.commitSource === 'provenance' ? tr('来自真实 Git 历史归因缓存') : tr('来自会话去重归因');
   const totalExtra = project.totalCommitCount && project.totalCommitCount > project.commitCount
-    ? ` (全量 ${project.totalCommitCount})`
+    ? tr` (全量 ${project.totalCommitCount})`
     : '';
   return `
     <button type="button" class="session-item${project.id === openProjectId ? ' active' : ''}" data-project-id="${escapeHtml(project.id)}">
       <strong>${escapeHtml(project.name)}${aliasBadge}</strong>
-      <span>${agents || '(窗口内无活动)'}</span>
-      <span title="${commitHint}">${project.sessionCount} 对话(${project.userSessionCount} 用户) · ${project.commitCount} commit${totalExtra}${project.lastActive ? ` · ${fmtAgo(project.lastActive, Date.now())}` : ''}</span>
+      <span>${agents || tr('(窗口内无活动)')}</span>
+      <span title="${commitHint}">${tr`${project.sessionCount} 对话(${project.userSessionCount} 用户) · ${project.commitCount} commit${totalExtra}${project.lastActive ? ` · ${fmtAgo(project.lastActive, Date.now())}` : ''}`}</span>
     </button>
   `;
 }
@@ -1776,7 +1783,7 @@ function renderProjects(forceDetail = false) {
   const allProjects = latestProjects?.projects || [];
   if (!latestProjects) {
     renderedProjectKey = null;
-    listEl.innerHTML = '<div class="usage-empty"><strong>项目数据不可用</strong><span>daemon 连接失败。</span></div>';
+    listEl.innerHTML = `<div class="usage-empty"><strong>${tr('项目数据不可用')}</strong><span>${tr('daemon 连接失败。')}</span></div>`;
     return;
   }
   const q = (document.getElementById('projectSearch')?.value || '').trim().toLowerCase();
@@ -1791,11 +1798,11 @@ function renderProjects(forceDetail = false) {
     const total = latestProjects.totalProjects ?? allProjects.length;
     const collapsed = Math.max(0, total - allProjects.length);
     const daysVal = currentProjectDays();
-    const winLabel = daysVal === 'all' ? '全量窗口' : `近 ${daysVal} 天`;
-    footEl.textContent = `${winLabel} · 显示 ${projects.length} 个项目（共 ${total} 个归并项目${codeOnly && collapsed > 0 ? `，已折叠 ${collapsed} 个无 git / 工具 / 零活动目录` : ''}）· 已自动过滤跨仓广播 touch。`;
+    const winLabel = daysVal === 'all' ? tr('全量窗口') : tr`近 ${daysVal} 天`;
+    footEl.textContent = tr`${winLabel} · 显示 ${projects.length} 个项目（共 ${total} 个归并项目${codeOnly && collapsed > 0 ? tr`，已折叠 ${collapsed} 个无 git / 工具 / 零活动目录` : ''}）· 已自动过滤跨仓广播 touch。`;
   }
   if (projects.length === 0) {
-    listEl.innerHTML = `<div class="usage-empty"><strong>${q ? '没有匹配的项目' : '还没有项目'}</strong><span>${q ? '换个关键词或取消勾选「仅看活跃代码仓」。' : 'session 索引出 git 归属后会出现在这里。'}</span></div>`;
+    listEl.innerHTML = `<div class="usage-empty"><strong>${q ? tr('没有匹配的项目') : tr('还没有项目')}</strong><span>${q ? tr('换个关键词或取消勾选「仅看活跃代码仓」。') : tr('session 索引出 git 归属后会出现在这里。')}</span></div>`;
     return;
   }
   listEl.innerHTML = projects.map(projectItemHtml).join('');
@@ -1812,7 +1819,7 @@ function renderProjects(forceDetail = false) {
       openProjectId = nextId;
       const days = currentProjectDays();
       const wantKey = `${nextId}:${days}`;
-      readerEl.innerHTML = '<div class="muted">读取项目详情…</div>';
+      readerEl.innerHTML = `<div class="muted">${tr('读取项目详情…')}</div>`;
       renderedProjectKey = wantKey;
       void loadProjectDetail(nextId, days, wantKey);
     });
@@ -1825,7 +1832,7 @@ function renderProjects(forceDetail = false) {
     // 避免详情区反复闪回「读取项目详情…」或打断历史考古扫描与筛选操作(INV-2197)。
     if (!forceDetail && renderedProjectKey === wantKey) return;
     if (renderedProjectKey !== wantKey) {
-      readerEl.innerHTML = '<div class="muted">读取项目详情…</div>';
+      readerEl.innerHTML = `<div class="muted">${tr('读取项目详情…')}</div>`;
     }
     renderedProjectKey = wantKey;
     void loadProjectDetail(open.id, days, wantKey);
@@ -1833,8 +1840,8 @@ function renderProjects(forceDetail = false) {
     renderedProjectKey = null;
     readerEl.innerHTML = `
       <div class="usage-empty">
-        <strong>从左边选一个项目</strong>
-        <span>看 agent × 活动、需求流、产出 commit 和 session 时间线。</span>
+        <strong>${tr('从左边选一个项目')}</strong>
+        <span>${tr('看 agent × 活动、需求流、产出 commit 和 session 时间线。')}</span>
       </div>
     `;
   }
@@ -1869,7 +1876,7 @@ async function loadProjectDetail(id, daysParam, wantKey) {
   } catch {
     if (seq !== projectDetailSeq || openProjectId !== id) return;
     renderedProjectKey = null;
-    readerEl.innerHTML = '<div class="usage-empty"><strong>详情加载失败</strong><span>稍后再试。</span></div>';
+    readerEl.innerHTML = `<div class="usage-empty"><strong>${tr('详情加载失败')}</strong><span>${tr('稍后再试。')}</span></div>`;
   }
 }
 
@@ -1912,20 +1919,20 @@ function mountProjectHistory(projectId, detail, initialReport, initialDays) {
     const hasData = Boolean(report?.cached && s && s.totalCommits > 0);
     const headerHtml = `
       <div class="rh-header">
-        <h3 style="margin:0">开发历史考古 <span class="muted">Commit 级 Agent × Model × 接力（零 LLM · 增量缓存）</span></h3>
+        <h3 style="margin:0">${tr('开发历史考古')} <span class="muted">${tr('Commit 级 Agent × Model × 接力（零 LLM · 增量缓存）')}</span></h3>
         <div class="rh-actions">
-          <button type="button" class="secondary-btn" data-rh-scan="30" ${scanning ? 'disabled' : ''}>${scanning ? '扫描中…' : '扫描近 30 天'}</button>
-          <button type="button" class="secondary-btn" data-rh-scan="all" ${scanning ? 'disabled' : ''}>扫描全量历史</button>
-          <button type="button" class="secondary-btn" data-rh-scan="all" data-rh-refresh="1" ${scanning ? 'disabled' : ''} title="忽略缓存重新计算全部 commit 归因（含合并别名日志）">强制重扫全量</button>
+          <button type="button" class="secondary-btn" data-rh-scan="30" ${scanning ? 'disabled' : ''}>${scanning ? tr('扫描中…') : tr('扫描近 30 天')}</button>
+          <button type="button" class="secondary-btn" data-rh-scan="all" ${scanning ? 'disabled' : ''}>${tr('扫描全量历史')}</button>
+          <button type="button" class="secondary-btn" data-rh-scan="all" data-rh-refresh="1" ${scanning ? 'disabled' : ''} title="${tr('忽略缓存重新计算全部 commit 归因（含合并别名日志）')}">${tr('强制重扫全量')}</button>
         </div>
       </div>
     `;
     if (!hasData) {
       const hint = !detail.root
-        ? '该项目未关联本地 .git 目录，无法扫描 commit 历史。'
+        ? tr('该项目未关联本地 .git 目录，无法扫描 commit 历史。')
         : (detail.totalCommitCount > 0 && currentDays !== 'all'
-          ? `当前时间窗（近 ${escapeHtml(currentDays)} 天）内无 commit，全量缓存已有 ${detail.totalCommitCount} 条记录。<button type="button" class="secondary-btn" data-rh-show-all style="margin-left:8px">查看全量 ${detail.totalCommitCount} 条</button>`
-          : '尚无缓存记录，点击上方按钮按需扫描本地 L0 日志与 Git 历史（首次约数秒，后续增量毫秒级）。');
+          ? `${tr`当前时间窗（近 ${escapeHtml(currentDays)} 天）内无 commit，全量缓存已有 ${detail.totalCommitCount} 条记录。`}<button type="button" class="secondary-btn" data-rh-show-all style="margin-left:8px">${tr`查看全量 ${detail.totalCommitCount} 条`}</button>`
+          : tr('尚无缓存记录，点击上方按钮按需扫描本地 L0 日志与 Git 历史（首次约数秒，后续增量毫秒级）。'));
       container.innerHTML = `${headerHtml}<div class="muted">${hint}</div>`;
       bindScanButtons();
       container.querySelector('[data-rh-show-all]')?.addEventListener('click', async () => {
@@ -1942,10 +1949,10 @@ function mountProjectHistory(projectId, detail, initialReport, initialDays) {
     const totalRelays = (s.relayCounts?.crossAgentCode || 0) + (s.relayCounts?.crossModelCode || 0) + (s.relayCounts?.multiSessionCode || 0) + (s.relayCounts?.writeThenMerge || 0);
     const kpiHtml = `
       <div class="rh-kpis">
-        <div class="rh-kpi"><div class="rh-kpi-label">作者归因覆盖</div><div class="rh-kpi-val">${s.authorAttributed}/${s.totalCommits}</div><div class="rh-kpi-hint">${s.authorPct}% · PR ${s.prCount}</div></div>
-        <div class="rh-kpi"><div class="rh-kpi-label">行级精确匹配</div><div class="rh-kpi-val">${s.matchedLinesPct}%</div><div class="rh-kpi-hint">${(s.matchedLines || 0).toLocaleString()}/${(s.totalLines || 0).toLocaleString()}L</div></div>
-        <div class="rh-kpi"><div class="rh-kpi-label">参与 Agent</div><div class="rh-kpi-val">${(s.activeProviders || []).length} 类</div><div class="rh-kpi-hint">${escapeHtml((s.activeProviders || []).slice(0, 4).join(', '))}</div></div>
-        <div class="rh-kpi"><div class="rh-kpi-label">多方接力</div><div class="rh-kpi-val">${totalRelays}</div><div class="rh-kpi-hint">跨Agent ${s.relayCounts?.crossAgentCode || 0} · 跨模型 ${s.relayCounts?.crossModelCode || 0}</div></div>
+        <div class="rh-kpi"><div class="rh-kpi-label">${tr('作者归因覆盖')}</div><div class="rh-kpi-val">${s.authorAttributed}/${s.totalCommits}</div><div class="rh-kpi-hint">${s.authorPct}% · PR ${s.prCount}</div></div>
+        <div class="rh-kpi"><div class="rh-kpi-label">${tr('行级精确匹配')}</div><div class="rh-kpi-val">${s.matchedLinesPct}%</div><div class="rh-kpi-hint">${(s.matchedLines || 0).toLocaleString()}/${(s.totalLines || 0).toLocaleString()}L</div></div>
+        <div class="rh-kpi"><div class="rh-kpi-label">${tr('参与 Agent')}</div><div class="rh-kpi-val">${tr`${(s.activeProviders || []).length} 类`}</div><div class="rh-kpi-hint">${escapeHtml((s.activeProviders || []).slice(0, 4).join(', '))}</div></div>
+        <div class="rh-kpi"><div class="rh-kpi-label">${tr('多方接力')}</div><div class="rh-kpi-val">${totalRelays}</div><div class="rh-kpi-hint">${tr`跨Agent ${s.relayCounts?.crossAgentCode || 0} · 跨模型 ${s.relayCounts?.crossModelCode || 0}`}</div></div>
       </div>
     `;
 
@@ -1974,7 +1981,7 @@ function mountProjectHistory(projectId, detail, initialReport, initialDays) {
         <div class="rh-mod-bar"><div style="width:${(m.lines / maxM * 100).toFixed(1)}%;background:${RH_COLORS[m.provider] || 'var(--c-8)'}"></div></div>
         <div class="rh-mod-val">${m.lines.toLocaleString()}L</div>
       </div>
-    `).join('') || '<div class="muted">暂无精确行级匹配</div>';
+    `).join('') || `<div class="muted">${tr('暂无精确行级匹配')}</div>`;
 
     const dirs = s.dirOwnership || [];
     const dirHtml = dirs.slice(0, 8).map((d) => {
@@ -2009,20 +2016,20 @@ function mountProjectHistory(projectId, detail, initialReport, initialDays) {
     const totalRecs = report.recordsTotal ?? allRecs.length;
     const isTruncated = Boolean(report.recordsTruncated && totalRecs > allRecs.length);
     const loadAllBtn = isTruncated
-      ? `<button type="button" class="secondary-btn" data-rh-load-all ${loadingAll ? 'disabled' : ''}>${loadingAll ? '加载中…' : `加载全部 ${totalRecs} 条`}</button>`
+      ? `<button type="button" class="secondary-btn" data-rh-load-all ${loadingAll ? 'disabled' : ''}>${loadingAll ? tr('加载中…') : tr`加载全部 ${totalRecs} 条`}</button>`
       : '';
     const countLabel = isTruncated
-      ? `显示 ${Math.min(filtered.length, 80)} / ${filtered.length}（已拉取最近 ${allRecs.length} / 共 ${totalRecs} 条）`
-      : `显示 ${Math.min(filtered.length, 80)} / ${filtered.length}`;
+      ? tr`显示 ${Math.min(filtered.length, 80)} / ${filtered.length}（已拉取最近 ${allRecs.length} / 共 ${totalRecs} 条）`
+      : tr`显示 ${Math.min(filtered.length, 80)} / ${filtered.length}`;
     const filtersHtml = `
       <div class="rh-filters">
-        <input type="search" data-rh-q value="${escapeHtml(filterQuery)}" placeholder="搜索 SHA / PR / 标题 / 模型 / 文件…" />
-        <select data-rh-prov><option value="">全部 Agent</option>${provOpts}</select>
+        <input type="search" data-rh-q value="${escapeHtml(filterQuery)}" placeholder="${tr('搜索 SHA / PR / 标题 / 模型 / 文件…')}" />
+        <select data-rh-prov><option value="">${tr('全部 Agent')}</option>${provOpts}</select>
         <select data-rh-tier>
-          <option value="">全部证据档</option>
+          <option value="">${tr('全部证据档')}</option>
           ${['hunk-matched', 'declared', 'witnessed-author', 'bash-write', 'write-touch', 'merged-only', 'unattributed'].map((t) => `<option value="${t}"${filterTier === t ? ' selected' : ''}>${t}</option>`).join('')}
         </select>
-        <label class="session-check"><input type="checkbox" data-rh-relay ${filterRelay ? 'checked' : ''} /> 仅看接力</label>
+        <label class="session-check"><input type="checkbox" data-rh-relay ${filterRelay ? 'checked' : ''} /> ${tr('仅看接力')}</label>
         <span class="muted">${countLabel}</span>
         ${loadAllBtn}
       </div>
@@ -2045,12 +2052,12 @@ function mountProjectHistory(projectId, detail, initialReport, initialDays) {
             <span class="attr-meta">${escapeHtml(cov)}</span>
           </div>
           <div class="rh-commit-detail" hidden>
-            <div>文件 (${r.filesCount}): <span class="mono">${escapeHtml((r.files || []).slice(0, 8).join(', '))}${(r.files || []).length > 8 ? ' …' : ''}</span></div>
+            <div>${tr`文件 (${r.filesCount}):`} <span class="mono">${escapeHtml((r.files || []).slice(0, 8).join(', '))}${(r.files || []).length > 8 ? ' …' : ''}</span></div>
             ${(r.declared || []).length ? `<div>Git Trailer: <span class="mono">${escapeHtml(r.declared.join(' | '))}</span></div>` : ''}
-            ${(r.witnessedAuthor || []).length ? `<div>作者目击: <span class="mono">${escapeHtml(r.witnessedAuthor.join(', '))}</span></div>` : ''}
-            ${(r.mergedBy || []).length ? `<div>合入目击: <span class="mono">${escapeHtml(r.mergedBy.join(', '))}</span></div>` : ''}
-            ${(r.reviewers || []).length ? `<div>只读审阅: <span class="mono">${escapeHtml(r.reviewers.join(', '))}</span></div>` : ''}
-            ${(r.sessions || []).length ? `<div>行级命中会话:${r.sessions.map((ss) => `<div class="mono">  • ${escapeHtml(ss.provider)}/${escapeHtml(ss.model)}: ${ss.lines}L (${ss.strongLines}sL) · ${escapeHtml(ss.sessionId)} · ${escapeHtml(ss.title || '')}</div>`).join('')}</div>` : ''}
+            ${(r.witnessedAuthor || []).length ? `<div>${tr('作者目击:')} <span class="mono">${escapeHtml(r.witnessedAuthor.join(', '))}</span></div>` : ''}
+            ${(r.mergedBy || []).length ? `<div>${tr('合入目击:')} <span class="mono">${escapeHtml(r.mergedBy.join(', '))}</span></div>` : ''}
+            ${(r.reviewers || []).length ? `<div>${tr('只读审阅:')} <span class="mono">${escapeHtml(r.reviewers.join(', '))}</span></div>` : ''}
+            ${(r.sessions || []).length ? `<div>${tr('行级命中会话:')}${r.sessions.map((ss) => `<div class="mono">  • ${escapeHtml(ss.provider)}/${escapeHtml(ss.model)}: ${ss.lines}L (${ss.strongLines}sL) · ${escapeHtml(ss.sessionId)} · ${escapeHtml(ss.title || '')}</div>`).join('')}</div>` : ''}
           </div>
         </div>
       `;
@@ -2061,11 +2068,11 @@ function mountProjectHistory(projectId, detail, initialReport, initialDays) {
       ${kpiHtml}
       ${timelineHtml}
       <div class="rh-two-col">
-        <div><div class="rh-subhead">Agent × Model 行级产出</div>${modelHtml}</div>
-        <div><div class="rh-subhead">目录模块归属</div>${dirHtml}</div>
+        <div><div class="rh-subhead">${tr('Agent × Model 行级产出')}</div>${modelHtml}</div>
+        <div><div class="rh-subhead">${tr('目录模块归属')}</div>${dirHtml}</div>
       </div>
       ${filtersHtml}
-      <div class="rh-commit-list">${listHtml || '<div class="muted">当前筛选无匹配 commit</div>'}</div>
+      <div class="rh-commit-list">${listHtml || `<div class="muted">${tr('当前筛选无匹配 commit')}</div>`}</div>
     `;
     bindScanButtons();
     container.querySelector('[data-rh-q]')?.addEventListener('input', (e) => {
@@ -2136,7 +2143,7 @@ function projectDetailHtml(detail) {
   const agentsHtml = (detail.agents || []).map((agent) => `
     <div class="attr-row">
       <span class="attr-path">${escapeHtml(agent.provider)}</span>
-      <span class="attr-meta">${agent.sessions} 对话(${agent.userSessions} 用户${agent.automatedSessions ? ` + ${agent.automatedSessions} 自动化` : ''}) · ${fmtTokens(agent.tokens)}${agent.lastActive ? ` · ${fmtAgo(agent.lastActive, Date.now())}` : ''}</span>
+      <span class="attr-meta">${tr`${agent.sessions} 对话(${agent.userSessions} 用户${agent.automatedSessions ? tr` + ${agent.automatedSessions} 自动化` : ''}) · ${fmtTokens(agent.tokens)}${agent.lastActive ? ` · ${fmtAgo(agent.lastActive, Date.now())}` : ''}`}</span>
     </div>
   `).join('');
 
@@ -2145,9 +2152,9 @@ function projectDetailHtml(detail) {
   const requirementsHtml = allReqs.slice(0, REQ_CAP).map((req) => `
     <button type="button" class="session-related-req" data-nav="requirements" data-nav-id="${escapeHtml(req.id || '')}" data-nav-session="${escapeHtml(req.sessionId)}">
       ${escapeHtml(req.text)}
-      <span><i class="req-origin req-origin-${escapeHtml(req.originLevel || 'system_inferred')}">${req.originLevel === 'user_explicit' ? '用户原话' : '推断'}</i> · ${escapeHtml(req.provider)} · ${fmtAgo(req.updatedAt, Date.now())}</span>
+      <span><i class="req-origin req-origin-${escapeHtml(req.originLevel || 'system_inferred')}">${req.originLevel === 'user_explicit' ? tr('用户原话') : tr('推断')}</i> · ${escapeHtml(req.provider)} · ${fmtAgo(req.updatedAt, Date.now())}</span>
     </button>
-  `).join('') + (allReqs.length > REQ_CAP ? `<div class="muted">仅展示最近 ${REQ_CAP} / 共 ${allReqs.length} 条需求</div>` : '');
+  `).join('') + (allReqs.length > REQ_CAP ? `<div class="muted">${tr`仅展示最近 ${REQ_CAP} / 共 ${allReqs.length} 条需求`}</div>` : '');
 
   const allCommits = detail.commits || [];
   const COMMIT_CAP = 50;
@@ -2165,7 +2172,7 @@ function projectDetailHtml(detail) {
       <span class="attr-summary">${escapeHtml(commit.summary || '(no subject)')}</span>
       <span class="attr-meta">${commit.ts ? fmtAgo(commit.ts, Date.now()) : ''}</span>
     </div>`;
-  }).join('') + (allCommits.length > COMMIT_CAP ? `<div class="muted">仅展示最近 ${COMMIT_CAP} / 共 ${allCommits.length} 条归因 commit（完整历史见上方「开发历史考古」）</div>` : '');
+  }).join('') + (allCommits.length > COMMIT_CAP ? `<div class="muted">${tr`仅展示最近 ${COMMIT_CAP} / 共 ${allCommits.length} 条归因 commit（完整历史见上方「开发历史考古」）`}</div>` : '');
 
   // session 时间线:倒排,上限 50 条防大项目 DOM 膨胀(INV-2208)
   const allSessions = detail.sessions || [];
@@ -2177,10 +2184,10 @@ function projectDetailHtml(detail) {
     const nested = session.parentId && ids.has(session.parentId);
     return `
     <div class="attr-row${nested ? ' project-subagent' : ''}" title="${escapeHtml(session.id)}">
-      <span class="attr-path">${nested ? '↳ ' : ''}${escapeHtml(session.title || '无标题')}</span>
+      <span class="attr-path">${nested ? '↳ ' : ''}${escapeHtml(session.title || tr('无标题'))}</span>
       <span class="attr-meta">${escapeHtml(session.provider)}${origin ? ` · ${escapeHtml(origin)}` : ''} · ${fmtAgo(session.updatedAt, Date.now())}</span>
     </div>`;
-  }).join('') + (allSessions.length > SESSION_CAP ? `<div class="muted">仅展示最近 ${SESSION_CAP} / 共 ${allSessions.length} 条对话</div>` : '');
+  }).join('') + (allSessions.length > SESSION_CAP ? `<div class="muted">${tr`仅展示最近 ${SESSION_CAP} / 共 ${allSessions.length} 条对话`}</div>` : '');
 
   // 计划区(项目 → 计划):该 repo 下的 plan 文件,跳计划详情
   const plansHtml = (detail.plans || []).slice(0, 12).map((plan) => `
@@ -2190,29 +2197,29 @@ function projectDetailHtml(detail) {
     </button>
   `).join('');
   const aliasRow = (detail.aliasNames || []).length > 0
-    ? `<dt>合并别名</dt><dd>${escapeHtml(detail.aliasNames.join(' · '))}</dd>`
+    ? `<dt>${tr('合并别名')}</dt><dd>${escapeHtml(detail.aliasNames.join(' · '))}</dd>`
     : '';
   return `
     <div class="session-detail-grid">
-      <dt>项目</dt><dd>${escapeHtml(detail.name)}</dd>
+      <dt>${trc('field', '项目')}</dt><dd>${escapeHtml(detail.name)}</dd>
       <dt>url</dt><dd>${escapeHtml(detail.url)}</dd>
-      <dt>本地根</dt><dd>${escapeHtml(detail.root || '--')}</dd>
+      <dt>${tr('本地根')}</dt><dd>${escapeHtml(detail.root || '--')}</dd>
       ${aliasRow}
     </div>
-    <div class="session-attrs" id="projectHistoryBox"><h3>开发历史考古</h3><div class="muted">加载缓存…</div></div>
-    <div class="session-attrs"><h3>Agent × 活动</h3>${agentsHtml || '<div class="muted">窗口内无活动</div>'}</div>
-    <div class="session-attrs"><h3>需求流</h3>${requirementsHtml || '<div class="muted">窗口内没有可推导的需求</div>'}</div>
-    <div class="session-attrs"><h3>计划 <span class="muted">${(detail.plans || []).length} 个 plan 文件</span></h3>${plansHtml || '<div class="muted">该 repo 下没有计划文件</div>'}</div>
-    <div class="session-attrs"><h3>产出 commit <span class="muted">● 声明/文件交集 · ○ 时间窗</span></h3>${commitsHtml || '<div class="muted">窗口内无归因 commit</div>'}</div>
-    <div class="session-attrs"><h3>Session 时间线</h3>${sessionsHtml || '<div class="muted">窗口内无 session</div>'}</div>
+    <div class="session-attrs" id="projectHistoryBox"><h3>${tr('开发历史考古')}</h3><div class="muted">${tr('加载缓存…')}</div></div>
+    <div class="session-attrs"><h3>${tr('Agent × 活动')}</h3>${agentsHtml || `<div class="muted">${tr('窗口内无活动')}</div>`}</div>
+    <div class="session-attrs"><h3>${tr('需求流')}</h3>${requirementsHtml || `<div class="muted">${tr('窗口内没有可推导的需求')}</div>`}</div>
+    <div class="session-attrs"><h3>${tr('计划')} <span class="muted">${tr`${(detail.plans || []).length} 个 plan 文件`}</span></h3>${plansHtml || `<div class="muted">${tr('该 repo 下没有计划文件')}</div>`}</div>
+    <div class="session-attrs"><h3>${tr('产出 commit')} <span class="muted">${tr('● 声明/文件交集 · ○ 时间窗')}</span></h3>${commitsHtml || `<div class="muted">${tr('窗口内无归因 commit')}</div>`}</div>
+    <div class="session-attrs"><h3>${tr('Session 时间线')}</h3>${sessionsHtml || `<div class="muted">${tr('窗口内无 session')}</div>`}</div>
   `;
 }
 
 // ── 需求页(IA 第三步,ia-redesign §2.3)──────────────────────────
 
 const REQ_LEVEL_LABELS = {
-  user_explicit: '用户原话',
-  system_inferred: '推断',
+  user_explicit: tr('用户原话'),
+  system_inferred: tr('推断'),
 };
 
 function reqLevelBadge(level) {
@@ -2275,13 +2282,13 @@ function fillRequirementFilters(data) {
       .join('');
     sel.value = [...sel.options].some((option) => option.value === current) ? current : '';
   };
-  fill(projectSel, toFacets(data.byProject), '全部项目', (name) => name);
-  fill(providerSel, toFacets(data.byProvider), '全部来源', (name) => name);
-  fill(levelSel, toFacets(data.byLevel), '全部证据', (name) => REQ_LEVEL_LABELS[name] || name);
+  fill(projectSel, toFacets(data.byProject), tr('全部项目'), (name) => name);
+  fill(providerSel, toFacets(data.byProvider), tr('全部来源'), (name) => name);
+  fill(levelSel, toFacets(data.byLevel), tr('全部证据'), (name) => REQ_LEVEL_LABELS[name] || name);
 }
 
 function requirementItemHtml(item) {
-  const projects = (item.repoNames || []).slice(0, 2).map(escapeHtml).join(' · ') || '(未落到项目)';
+  const projects = (item.repoNames || []).slice(0, 2).map(escapeHtml).join(' · ') || tr('(未落到项目)');
   return `
     <button type="button" class="session-item${item.id === openRequirementId ? ' active' : ''}" data-req-open="${escapeHtml(item.id)}">
       <strong>${escapeHtml(item.text)}</strong>
@@ -2295,7 +2302,7 @@ function renderRequirements() {
   const readerEl = document.getElementById('reqReader');
   if (!listEl || !readerEl) return;
   if (!latestRequirements) {
-    listEl.innerHTML = '<div class="usage-empty"><strong>需求数据不可用</strong><span>daemon 连接失败。</span></div>';
+    listEl.innerHTML = `<div class="usage-empty"><strong>${tr('需求数据不可用')}</strong><span>${tr('daemon 连接失败。')}</span></div>`;
     return;
   }
   // 服务端已按当前筛选返回(先筛选后分页),这里不再二次筛选
@@ -2309,10 +2316,10 @@ function renderRequirements() {
     return;
   }
   if (visible.length === 0) {
-    listEl.innerHTML = '<div class="usage-empty"><strong>窗口内没有需求</strong><span>调大天数或放松过滤。</span></div>';
+    listEl.innerHTML = `<div class="usage-empty"><strong>${tr('窗口内没有需求')}</strong><span>${tr('调大天数或放松过滤。')}</span></div>`;
   } else {
     listEl.innerHTML = visible.slice(0, 200).map(requirementItemHtml).join('')
-      + (total > 200 ? `<div class="session-more" disabled>… 还有 ${total - 200} 条,用过滤收窄</div>` : '');
+      + (total > 200 ? `<div class="session-more" disabled>${tr`… 还有 ${total - 200} 条,用过滤收窄`}</div>` : '');
     listEl.querySelectorAll('[data-req-open]').forEach((row) => {
       row.addEventListener('click', () => {
         openRequirementId = row.getAttribute('data-req-open');
@@ -2322,13 +2329,13 @@ function renderRequirements() {
   }
   const open = (latestRequirements.requirements || []).find((item) => item.id === openRequirementId);
   if (open) {
-    readerEl.innerHTML = '<div class="muted">读取需求详情…</div>';
+    readerEl.innerHTML = `<div class="muted">${tr('读取需求详情…')}</div>`;
     void loadRequirementDetail(open.id);
   } else {
     readerEl.innerHTML = `
       <div class="usage-empty">
-        <strong>从左边选一条需求</strong>
-        <span>看原话、span 内触碰的文件和产出的 commit。</span>
+        <strong>${tr('从左边选一条需求')}</strong>
+        <span>${tr('看原话、span 内触碰的文件和产出的 commit。')}</span>
       </div>
     `;
   }
@@ -2353,7 +2360,7 @@ async function loadRequirementDetail(id) {
     bindHandoffButton(readerEl);
     bindKnowledgeCaptureButton(readerEl, detail);
   } catch {
-    readerEl.innerHTML = '<div class="usage-empty"><strong>详情加载失败</strong><span>稍后再试。</span></div>';
+    readerEl.innerHTML = `<div class="usage-empty"><strong>${tr('详情加载失败')}</strong><span>${tr('稍后再试。')}</span></div>`;
   }
 }
 
@@ -2362,7 +2369,7 @@ function requirementDetailHtml(detail) {
   const session = detail.session || {};
   const reposHtml = (req.repoNames || []).length
     ? req.repoNames.map(escapeHtml).join(' · ')
-    : '(span 内没碰到已知 repo)';
+    : tr('(span 内没碰到已知 repo)');
   const filesHtml = (detail.files || []).map((file) => `
     <div class="attr-row" title="${escapeHtml(file.path)}">
       <span class="attr-path">${escapeHtml(file.path.split('/').slice(-2).join('/'))}</span>
@@ -2374,7 +2381,7 @@ function requirementDetailHtml(detail) {
       <span class="attr-dot${commit.kind !== 'candidate' ? ' attr-dot-strong' : ''}">${commit.kind !== 'candidate' ? '●' : '○'}</span>
       <span class="attr-sha">${escapeHtml((commit.sha || '').slice(0, 8))}</span>
       <span class="attr-summary">${escapeHtml(commit.summary || '(no subject)')}</span>
-      <span class="attr-meta">${commit.pushed === false ? '未推送' : ''}</span>
+      <span class="attr-meta">${commit.pushed === false ? tr('未推送') : ''}</span>
     </div>
   `).join('');
   const plansHtml = (detail.plans || []).map((plan) => `
@@ -2385,17 +2392,17 @@ function requirementDetailHtml(detail) {
   `).join('');
   return `
     <div class="session-detail-grid">
-      <dt>需求</dt><dd>${escapeHtml(req.text || '')}</dd>
-      <dt>证据</dt><dd>${reqLevelBadge(req.originLevel)}</dd>
-      <dt>项目</dt><dd>${escapeHtml(reposHtml)}</dd>
-      <dt>源对话</dt><dd><button type="button" class="inline-link" data-nav="sessions" data-nav-id="${escapeHtml(session.id || '')}">${escapeHtml(session.provider || '')}:${escapeHtml(session.title || session.id || '')}</button></dd>
-      <dt>时间</dt><dd>${req.ts ? fmtAgo(req.ts, Date.now()) : '--'}</dd>
+      <dt>${trc('field', '需求')}</dt><dd>${escapeHtml(req.text || '')}</dd>
+      <dt>${tr('证据')}</dt><dd>${reqLevelBadge(req.originLevel)}</dd>
+      <dt>${trc('field', '项目')}</dt><dd>${escapeHtml(reposHtml)}</dd>
+      <dt>${tr('源对话')}</dt><dd><button type="button" class="inline-link" data-nav="sessions" data-nav-id="${escapeHtml(session.id || '')}">${escapeHtml(session.provider || '')}:${escapeHtml(session.title || session.id || '')}</button></dd>
+      <dt>${tr('时间')}</dt><dd>${req.ts ? fmtAgo(req.ts, Date.now()) : '--'}</dd>
     </div>
-    <div class="session-attrs"><h3>相关计划 <span class="muted">span 内触碰的 plan 文件</span></h3>${plansHtml || '<div class="muted">span 内没有触碰计划文件</div>'}</div>
-    <div class="session-attrs"><h3>span 内文件 <span class="muted">${detail.filesTotal || 0} 个,按触碰次数</span></h3>${filesHtml || '<div class="muted">span 内没有文件触碰</div>'}</div>
-    <div class="session-attrs"><h3>span 内 commit <span class="muted">● 声明 · ○ 时间窗</span></h3>${commitsHtml || '<div class="muted">span 内没有归因 commit</div>'}</div>
-    <button type="button" class="secondary-btn handoff-btn" data-handoff="requirement" data-handoff-id="${escapeHtml(req.id || '')}">交接…</button>
-    <button type="button" class="secondary-btn handoff-btn" data-knowledge-capture>存为经验卡</button>
+    <div class="session-attrs"><h3>${tr('相关计划')} <span class="muted">${tr('span 内触碰的 plan 文件')}</span></h3>${plansHtml || `<div class="muted">${tr('span 内没有触碰计划文件')}</div>`}</div>
+    <div class="session-attrs"><h3>${tr('span 内文件')} <span class="muted">${tr`${detail.filesTotal || 0} 个,按触碰次数`}</span></h3>${filesHtml || `<div class="muted">${tr('span 内没有文件触碰')}</div>`}</div>
+    <div class="session-attrs"><h3>${tr('span 内 commit')} <span class="muted">${tr('● 声明 · ○ 时间窗')}</span></h3>${commitsHtml || `<div class="muted">${tr('span 内没有归因 commit')}</div>`}</div>
+    <button type="button" class="secondary-btn handoff-btn" data-handoff="requirement" data-handoff-id="${escapeHtml(req.id || '')}">${tr('交接…')}</button>
+    <button type="button" class="secondary-btn handoff-btn" data-knowledge-capture>${tr('存为经验卡')}</button>
     <div id="handoffPanel"></div>
     <div id="knowledgeCapturePanel"></div>
   `;
@@ -2411,7 +2418,7 @@ function requirementDetailHtml(detail) {
 
 let latestKnowledge = null;
 let openKnowledgeId = null;
-const KNOWLEDGE_KIND_LABELS = { constraint: '约束', decision: '决定', 'failed-attempt': '失败尝试' };
+const KNOWLEDGE_KIND_LABELS = { constraint: tr('约束'), decision: tr('决定'), 'failed-attempt': tr('失败尝试') };
 
 // notice:操作成功的提示。重渲染会换掉 #kcResult,所以渲染完再写一次。
 async function refreshKnowledge(notice = '') {
@@ -2428,10 +2435,10 @@ async function refreshKnowledge(notice = '') {
 }
 
 function knowledgeStatusBadge(card, now = Date.now()) {
-  if (card.status === 'reviewed' && card.expiresAt && card.expiresAt <= now) return '<span class="muted">已过期</span>';
-  if (card.status === 'reviewed') return `<span class="lineage-landed ok" title="已人工审核">${lumenIcon('check')}</span>`;
-  if (card.status === 'rejected') return '<span class="muted">驳回</span>';
-  return '<span class="plan-audit-warn">待审核</span>';
+  if (card.status === 'reviewed' && card.expiresAt && card.expiresAt <= now) return `<span class="muted">${tr('已过期')}</span>`;
+  if (card.status === 'reviewed') return `<span class="lineage-landed ok" title="${tr('已人工审核')}">${lumenIcon('check')}</span>`;
+  if (card.status === 'rejected') return `<span class="muted">${trc('state', '驳回')}</span>`;
+  return `<span class="plan-audit-warn">${tr('待审核')}</span>`;
 }
 
 function knowledgeCardHtml(card) {
@@ -2446,32 +2453,32 @@ function knowledgeCardHtml(card) {
   const actionsHtml = card.status === 'candidate'
     ? `
       <div class="handoff-actions">
-        <input id="kcReviewer" type="text" placeholder="审核人署名" size="10" />
-        <button type="button" class="secondary-btn" data-kc-review>审核通过</button>
-        <button type="button" class="secondary-btn" data-kc-reject>驳回</button>
+        <input id="kcReviewer" type="text" placeholder="${tr('审核人署名')}" size="10" />
+        <button type="button" class="secondary-btn" data-kc-review>${tr('审核通过')}</button>
+        <button type="button" class="secondary-btn" data-kc-reject>${tr('驳回')}</button>
       </div>`
     : card.status === 'reviewed'
       ? `
       <div class="handoff-actions">
-        <button type="button" class="secondary-btn" data-kc-reopen>退回待审核</button>
+        <button type="button" class="secondary-btn" data-kc-reopen>${tr('退回待审核')}</button>
       </div>`
       : '';
   return `
     <div class="session-detail-grid">
-      <dt>类型</dt><dd>${KNOWLEDGE_KIND_LABELS[card.kind] || card.kind} ${knowledgeStatusBadge(card)}</dd>
-      <dt>问题/场景</dt><dd>${escapeHtml(card.problem)}</dd>
-      <dt>结论/动作</dt><dd>${escapeHtml(card.action)}</dd>
-      ${card.preconditions ? `<dt>前置条件</dt><dd>${escapeHtml(card.preconditions)}</dd>` : ''}
-      ${scope ? `<dt>适用范围</dt><dd>${escapeHtml(scope)}</dd>` : ''}
-      ${card.expiresAt ? `<dt>到期</dt><dd>${fmtAgo(card.expiresAt, now)}${card.expiresAt <= now ? '(已过期,不再作为建议)' : ''}</dd>` : ''}
-      <dt>审核</dt><dd>${card.reviewer ? `${escapeHtml(card.reviewer)} · ${card.reviewedAt ? fmtAgo(card.reviewedAt, now) : '--'}` : '未审核'}</dd>
+      <dt>${tr('类型')}</dt><dd>${KNOWLEDGE_KIND_LABELS[card.kind] || card.kind} ${knowledgeStatusBadge(card)}</dd>
+      <dt>${tr('问题/场景')}</dt><dd>${escapeHtml(card.problem)}</dd>
+      <dt>${tr('结论/动作')}</dt><dd>${escapeHtml(card.action)}</dd>
+      ${card.preconditions ? `<dt>${tr('前置条件')}</dt><dd>${escapeHtml(card.preconditions)}</dd>` : ''}
+      ${scope ? `<dt>${tr('适用范围')}</dt><dd>${escapeHtml(scope)}</dd>` : ''}
+      ${card.expiresAt ? `<dt>${tr('到期')}</dt><dd>${fmtAgo(card.expiresAt, now)}${card.expiresAt <= now ? tr('(已过期,不再作为建议)') : ''}</dd>` : ''}
+      <dt>${tr('审核')}</dt><dd>${card.reviewer ? `${escapeHtml(card.reviewer)} · ${card.reviewedAt ? fmtAgo(card.reviewedAt, now) : '--'}` : tr('未审核')}</dd>
     </div>
-    <div class="session-attrs"><h3>来源证据 <span class="muted">${(card.sourceRefs || []).length} 条</span></h3>${sourcesHtml || '<div class="muted">无</div>'}</div>
-    ${counterHtml ? `<div class="session-attrs"><h3>反例 <span class="muted">${card.counterexamples.length} 条</span></h3>${counterHtml}</div>` : ''}
+    <div class="session-attrs"><h3>${tr('来源证据')} <span class="muted">${tr`${(card.sourceRefs || []).length} 条`}</span></h3>${sourcesHtml || `<div class="muted">${tr('无')}</div>`}</div>
+    ${counterHtml ? `<div class="session-attrs"><h3>${tr('反例')} <span class="muted">${tr`${card.counterexamples.length} 条`}</span></h3>${counterHtml}</div>` : ''}
     ${actionsHtml}
     <div class="handoff-actions">
-      <input id="kcCounterText" type="text" placeholder="记录反例:什么情况下这条不成立" size="28" />
-      <button type="button" class="secondary-btn" data-kc-counter>加反例</button>
+      <input id="kcCounterText" type="text" placeholder="${tr('记录反例:什么情况下这条不成立')}" size="28" />
+      <button type="button" class="secondary-btn" data-kc-counter>${tr('加反例')}</button>
     </div>
     <div id="kcResult" class="muted"></div>
   `;
@@ -2480,27 +2487,27 @@ function knowledgeCardHtml(card) {
 function knowledgeFormHtml(prefill = {}) {
   return `
     <div class="session-attrs">
-      <h3>新建经验卡 <span class="muted">创建后为待审核,不进默认建议</span></h3>
+      <h3>${tr('新建经验卡')} <span class="muted">${tr('创建后为待审核,不进默认建议')}</span></h3>
       <div class="handoff-llm">
-        <select id="kcKind" aria-label="类型">
-          <option value="constraint"${prefill.kind === 'constraint' ? ' selected' : ''}>约束(什么不允许)</option>
-          <option value="decision"${prefill.kind === 'decision' ? ' selected' : ''}>决定(为什么选 A 不选 B)</option>
-          <option value="failed-attempt"${prefill.kind === 'failed-attempt' ? ' selected' : ''}>失败尝试(什么条件下不行)</option>
+        <select id="kcKind" aria-label="${tr('类型')}">
+          <option value="constraint"${prefill.kind === 'constraint' ? ' selected' : ''}>${tr('约束(什么不允许)')}</option>
+          <option value="decision"${prefill.kind === 'decision' ? ' selected' : ''}>${tr('决定(为什么选 A 不选 B)')}</option>
+          <option value="failed-attempt"${prefill.kind === 'failed-attempt' ? ' selected' : ''}>${tr('失败尝试(什么条件下不行)')}</option>
         </select>
       </div>
       <div class="session-attrs" style="margin-top:8px">
-        <textarea id="kcProblem" rows="2" placeholder="问题/场景:什么情况下查这张卡" style="width:100%">${escapeHtml(prefill.problem || '')}</textarea>
-        <textarea id="kcAction" rows="3" placeholder="结论/动作:约束是什么、决定了什么、什么尝试失败" style="width:100%">${escapeHtml(prefill.action || '')}</textarea>
-        <textarea id="kcPreconditions" rows="2" placeholder="前置条件/适用范围说明(可空)" style="width:100%">${escapeHtml(prefill.preconditions || '')}</textarea>
+        <textarea id="kcProblem" rows="2" placeholder="${tr('问题/场景:什么情况下查这张卡')}" style="width:100%">${escapeHtml(prefill.problem || '')}</textarea>
+        <textarea id="kcAction" rows="3" placeholder="${tr('结论/动作:约束是什么、决定了什么、什么尝试失败')}" style="width:100%">${escapeHtml(prefill.action || '')}</textarea>
+        <textarea id="kcPreconditions" rows="2" placeholder="${tr('前置条件/适用范围说明(可空)')}" style="width:100%">${escapeHtml(prefill.preconditions || '')}</textarea>
         <div class="handoff-llm">
-          <input id="kcRepo" type="text" placeholder="适用仓库(可空=不限)" value="${escapeHtml(prefill.repo || '')}" size="18" />
-          <input id="kcVersionRange" type="text" placeholder="适用版本(可空)" size="14" />
-          <input id="kcExpiresDays" type="number" placeholder="N 天后到期(可空)" min="1" size="10" />
+          <input id="kcRepo" type="text" placeholder="${tr('适用仓库(可空=不限)')}" value="${escapeHtml(prefill.repo || '')}" size="18" />
+          <input id="kcVersionRange" type="text" placeholder="${tr('适用版本(可空)')}" size="14" />
+          <input id="kcExpiresDays" type="number" placeholder="${tr('N 天后到期(可空)')}" min="1" size="10" />
         </div>
-        <textarea id="kcSources" rows="2" placeholder="来源(必填,每行一条:session id / 需求 id / commit sha)" style="width:100%">${escapeHtml((prefill.sources || []).join('\n'))}</textarea>
+        <textarea id="kcSources" rows="2" placeholder="${tr('来源(必填,每行一条:session id / 需求 id / commit sha)')}" style="width:100%">${escapeHtml((prefill.sources || []).join('\n'))}</textarea>
       </div>
       <div class="handoff-actions">
-        <button type="button" class="button-primary" data-kc-create>创建候选卡</button>
+        <button type="button" class="button-primary" data-kc-create>${tr('创建候选卡')}</button>
         <span id="kcResult" class="muted"></span>
       </div>
     </div>
@@ -2511,35 +2518,35 @@ function bindKnowledgeReaderActions(readerEl, cardId) {
   const result = () => readerEl.querySelector('#kcResult');
   readerEl.querySelector('[data-kc-review]')?.addEventListener('click', async () => {
     const reviewer = readerEl.querySelector('#kcReviewer')?.value?.trim();
-    if (!reviewer) { result().textContent = '审核需要署名。'; return; }
+    if (!reviewer) { result().textContent = tr('审核需要署名。'); return; }
     try {
       await request(`/api/knowledge/cards/${encodeURIComponent(cardId)}/status`, {
         method: 'POST', body: JSON.stringify({ status: 'reviewed', reviewer }),
       });
-      const notice = '已审核通过。';
+      const notice = tr('已审核通过。');
       result().textContent = notice;
       void refreshKnowledge(notice);
-    } catch (error) { result().textContent = `审核失败:${error?.message || error}`; }
+    } catch (error) { result().textContent = tr`审核失败:${error?.message || error}`; }
   });
   readerEl.querySelector('[data-kc-reject]')?.addEventListener('click', async () => {
     try {
       await request(`/api/knowledge/cards/${encodeURIComponent(cardId)}/status`, {
         method: 'POST', body: JSON.stringify({ status: 'rejected' }),
       });
-      const notice = '已驳回(保留存档,不再作为建议)。';
+      const notice = tr('已驳回(保留存档,不再作为建议)。');
       result().textContent = notice;
       void refreshKnowledge(notice);
-    } catch (error) { result().textContent = `驳回失败:${error?.message || error}`; }
+    } catch (error) { result().textContent = tr`驳回失败:${error?.message || error}`; }
   });
   readerEl.querySelector('[data-kc-reopen]')?.addEventListener('click', async () => {
     try {
       await request(`/api/knowledge/cards/${encodeURIComponent(cardId)}/status`, {
         method: 'POST', body: JSON.stringify({ status: 'candidate' }),
       });
-      const notice = '已退回待审核。';
+      const notice = tr('已退回待审核。');
       result().textContent = notice;
       void refreshKnowledge(notice);
-    } catch (error) { result().textContent = `退回失败:${error?.message || error}`; }
+    } catch (error) { result().textContent = tr`退回失败:${error?.message || error}`; }
   });
   readerEl.querySelector('[data-kc-counter]')?.addEventListener('click', async () => {
     const text = readerEl.querySelector('#kcCounterText')?.value?.trim();
@@ -2548,10 +2555,10 @@ function bindKnowledgeReaderActions(readerEl, cardId) {
       await request(`/api/knowledge/cards/${encodeURIComponent(cardId)}/counterexamples`, {
         method: 'POST', body: JSON.stringify({ text }),
       });
-      const notice = '已记录反例。';
+      const notice = tr('已记录反例。');
       result().textContent = notice;
       void refreshKnowledge(notice);
-    } catch (error) { result().textContent = `记录失败:${error?.message || error}`; }
+    } catch (error) { result().textContent = tr`记录失败:${error?.message || error}`; }
   });
 }
 
@@ -2563,7 +2570,7 @@ async function submitKnowledgeForm(readerEl, extra = {}) {
   const sources = (readerEl.querySelector('#kcSources')?.value || '')
     .split('\n').map((line) => line.trim()).filter(Boolean);
   if (!problem || !action || sources.length === 0) {
-    result.textContent = '问题、结论、来源都必填(经验卡必须可回溯)。';
+    result.textContent = tr('问题、结论、来源都必填(经验卡必须可回溯)。');
     return;
   }
   const expiresDays = Number(readerEl.querySelector('#kcExpiresDays')?.value);
@@ -2581,11 +2588,11 @@ async function submitKnowledgeForm(readerEl, extra = {}) {
         expiresAt: expiresDays >= 1 ? Date.now() + expiresDays * 86_400_000 : undefined,
       }),
     });
-    const notice = `已创建候选卡 ${res?.card?.id || ''},待人工审核。`;
+    const notice = tr`已创建候选卡 ${res?.card?.id || ''},待人工审核。`;
     result.textContent = notice;
     void refreshKnowledge(notice);
   } catch (error) {
-    result.textContent = `创建失败:${error?.message || error}`;
+    result.textContent = tr`创建失败:${error?.message || error}`;
   }
 }
 
@@ -2601,21 +2608,21 @@ function renderKnowledge() {
   if (!listEl || !readerEl) return;
   const footEl = document.getElementById('knowledgeFoot');
   if (!latestKnowledge) {
-    listEl.innerHTML = '<div class="usage-empty"><strong>经验卡数据不可用</strong><span>daemon 连接失败。</span></div>';
+    listEl.innerHTML = `<div class="usage-empty"><strong>${tr('经验卡数据不可用')}</strong><span>${tr('daemon 连接失败。')}</span></div>`;
     return;
   }
   const counts = latestKnowledge.counts || {};
   if (footEl) {
-    footEl.textContent = `有效 ${counts.reviewed || 0} · 待审核 ${counts.candidate || 0} · 已过期 ${counts.expired || 0} · 已驳回 ${counts.rejected || 0}。未审核卡不进 agent 默认查询。`;
+    footEl.textContent = tr`有效 ${counts.reviewed || 0} · 待审核 ${counts.candidate || 0} · 已过期 ${counts.expired || 0} · 已驳回 ${counts.rejected || 0}。未审核卡不进 agent 默认查询。`;
   }
   const cards = latestKnowledge.cards || [];
   listEl.innerHTML = cards.length > 0
     ? cards.map((card) => `
       <button type="button" class="session-item${card.id === openKnowledgeId ? ' active' : ''}" data-knowledge-open="${escapeHtml(card.id)}">
         <strong>${knowledgeStatusBadge(card)} ${escapeHtml((card.problem || '').slice(0, 70))}</strong>
-        <span>${KNOWLEDGE_KIND_LABELS[card.kind] || card.kind} · ${escapeHtml(card.repo || '不限仓库')} · ${fmtAgo(card.updatedAt, Date.now())}</span>
+        <span>${KNOWLEDGE_KIND_LABELS[card.kind] || card.kind} · ${escapeHtml(card.repo || tr('不限仓库'))} · ${fmtAgo(card.updatedAt, Date.now())}</span>
       </button>`).join('')
-    : '<div class="usage-empty"><strong>这个视图没有卡片</strong><span>从需求详情「存为经验卡」,或点右上「新建」。</span></div>';
+    : `<div class="usage-empty"><strong>${tr('这个视图没有卡片')}</strong><span>${tr('从需求详情「存为经验卡」,或点右上「新建」。')}</span></div>`;
   listEl.querySelectorAll('[data-knowledge-open]').forEach((row) => {
     row.addEventListener('click', () => {
       openKnowledgeId = row.getAttribute('data-knowledge-open');
@@ -2629,8 +2636,8 @@ function renderKnowledge() {
   } else {
     readerEl.innerHTML = `
       <div class="usage-empty">
-        <strong>从左边选一张卡</strong>
-        <span>或在这里新建。</span>
+        <strong>${tr('从左边选一张卡')}</strong>
+        <span>${tr('或在这里新建。')}</span>
       </div>
       ${knowledgeFormHtml()}
     `;
@@ -2679,9 +2686,9 @@ async function loadHandoffPanel(type, sourceId) {
       request(`/api/handoff/${encodeURIComponent(type)}/${encodeURIComponent(sourceId)}`),
       request('/api/llm/config').catch(() => null),
     ]);
-    const providerOptions = ['<option value="">关闭</option>']
+    const providerOptions = [`<option value="">${tr('关闭')}</option>`]
       .concat((llm?.providers || []).map((p) => (
-        `<option value="${escapeHtml(p.id)}"${llm?.llm?.provider === p.id ? ' selected' : ''}>${escapeHtml(p.label)}${p.hasKey ? '' : '(无 key)'}</option>`
+        `<option value="${escapeHtml(p.id)}"${llm?.llm?.provider === p.id ? ' selected' : ''}>${escapeHtml(p.label)}${p.hasKey ? '' : tr('(无 key)')}</option>`
       )))
       .join('');
     // 额度感知(INV-1427):按可用度排序(ok → tight → unknown),下拉带窗口
@@ -2692,41 +2699,41 @@ async function loadHandoffPanel(type, sourceId) {
       .map((p) => ({ provider: p, quota: quotaByProvider.get(p) || { availability: 'unknown', quotaLabel: '', windows: [] } }))
       .sort((a, b) => (QUOTA_RANK[a.quota.availability] ?? 2) - (QUOTA_RANK[b.quota.availability] ?? 2));
     const quotaTip = (q) => (q.windows || []).map((w) =>
-      `${escapeHtml(w.plan || '')} ${escapeHtml(w.label)}:${w.percentage != null ? `${Math.round(w.percentage)}%` : '?'}${w.resetAt ? ` · ${fmtAgo(w.resetAt, Date.now())}重置` : ''}`).join('\n');
+      `${escapeHtml(w.plan || '')} ${escapeHtml(trServer(w.label))}:${w.percentage != null ? `${Math.round(w.percentage)}%` : '?'}${w.resetAt ? tr` · ${fmtAgo(w.resetAt, Date.now())}重置` : ''}`).join('\n');
     const injectOptions = injectProviders.map(({ provider, quota }) => {
-      const badge = quota.availability === 'ok' ? '' : quota.availability === 'tight' ? ' (紧张)' : '';
-      return `<option value="${escapeHtml(provider)}"${quota.availability === 'unknown' ? ' data-unknown="1"' : ''}>${escapeHtml(provider)} · ${escapeHtml(quota.quotaLabel || '额度未知')}${badge}</option>`;
+      const badge = quota.availability === 'ok' ? '' : quota.availability === 'tight' ? tr(' (紧张)') : '';
+      return `<option value="${escapeHtml(provider)}"${quota.availability === 'unknown' ? ' data-unknown="1"' : ''}>${escapeHtml(provider)} · ${escapeHtml(trServer(quota.quotaLabel) || tr('额度未知'))}${badge}</option>`;
     }).join('');
     const historyRow = data.history?.[0];
     const historyHtml = data.history?.length ? `
       <div class="muted">
-        交接记录 ${data.history.length} 次(最近 ${fmtAgo(historyRow.createdAt, Date.now())} · ${escapeHtml(historyRow.mode)}${historyRow.provider ? ` · ${escapeHtml(historyRow.provider)}` : ''})
+        ${tr`交接记录 ${data.history.length} 次(最近 ${fmtAgo(historyRow.createdAt, Date.now())} · ${escapeHtml(historyRow.mode)}${historyRow.provider ? ` · ${escapeHtml(historyRow.provider)}` : ''})`}
         ${historyRow.targetSessionId
-          ? ` · 已接手:<button type="button" class="inline-link" data-nav="sessions" data-nav-id="${escapeHtml(historyRow.targetSessionId)}">${escapeHtml(historyRow.targetSessionId.slice(0, 24))}…</button>`
-          : ' · 接手会话:待扫描回链'}
+          ? ` ${tr('· 已接手:')}<button type="button" class="inline-link" data-nav="sessions" data-nav-id="${escapeHtml(historyRow.targetSessionId)}">${escapeHtml(historyRow.targetSessionId.slice(0, 24))}…</button>`
+          : tr(' · 接手会话:待扫描回链')}
       </div>` : '';
     wrap.innerHTML = `
       <div class="session-attrs">
-        <h3>交接 <span class="muted">指针 + 摘要,不搬运 transcript</span></h3>
+        <h3>${tr('交接')} <span class="muted">${tr('指针 + 摘要,不搬运 transcript')}</span></h3>
         <div class="handoff-llm">
-          <span class="muted">AI 摘要:</span>
+          <span class="muted">${tr('AI 摘要:')}</span>
           <select id="llmProvider" aria-label="LLM provider">${providerOptions}</select>
-          <input id="llmModel" type="text" placeholder="模型 id" value="${escapeHtml(llm?.llm?.model || '')}" size="14" />
-          <button type="button" class="secondary-btn" data-llm-save>保存并重生成</button>
-          ${data.summaryError ? `<span class="plan-audit-warn">${escapeHtml(data.summaryError)}</span>` : (data.llmUsed ? '<span class="muted">已启用</span>' : '')}
+          <input id="llmModel" type="text" placeholder="${tr('模型 id')}" value="${escapeHtml(llm?.llm?.model || '')}" size="14" />
+          <button type="button" class="secondary-btn" data-llm-save>${tr('保存并重生成')}</button>
+          ${data.summaryError ? `<span class="plan-audit-warn">${escapeHtml(trServer(data.summaryError))}</span>` : (data.llmUsed ? `<span class="muted">${tr('已启用')}</span>` : '')}
         </div>
         <div class="handoff-actions">
-          <button type="button" class="secondary-btn" data-handoff-copy>复制包</button>
-          <button type="button" class="secondary-btn" data-handoff-file>导出 .md</button>
-          <select id="handoffProvider" aria-label="注入的 agent(按额度可用度排序)" title="${escapeHtml(injectProviders.map(({ provider, quota }) => `${provider}: ${quotaTip(quota) || '无窗口'}`).join('\n\n'))}">
+          <button type="button" class="secondary-btn" data-handoff-copy>${tr('复制包')}</button>
+          <button type="button" class="secondary-btn" data-handoff-file>${tr('导出 .md')}</button>
+          <select id="handoffProvider" aria-label="${tr('注入的 agent(按额度可用度排序)')}" title="${escapeHtml(injectProviders.map(({ provider, quota }) => `${provider}: ${quotaTip(quota) || tr('无窗口')}`).join('\n\n'))}">
             ${injectOptions}
           </select>
-          <input id="handoffDir" type="text" placeholder="目标目录" value="${escapeHtml(data.defaultDir || '~/Downloads')}" size="24" />
-          <button type="button" class="secondary-btn" data-handoff-agent>起新会话</button>
+          <input id="handoffDir" type="text" placeholder="${tr('目标目录')}" value="${escapeHtml(data.defaultDir || '~/Downloads')}" size="24" />
+          <button type="button" class="secondary-btn" data-handoff-agent>${tr('起新会话')}</button>
         </div>
         <div id="handoffResult" class="muted"></div>
         <details class="handoff-preview">
-          <summary>预览包内容</summary>
+          <summary>${tr('预览包内容')}</summary>
           <pre>${escapeHtml(data.markdown)}</pre>
         </details>
         ${historyHtml}
@@ -2748,20 +2755,20 @@ async function loadHandoffPanel(type, sourceId) {
             model: document.getElementById('llmModel')?.value || '',
           }),
         });
-        result().textContent = '已保存,重新生成交接包…';
+        result().textContent = tr('已保存,重新生成交接包…');
         wrap.dataset.open = '1';
         void loadHandoffPanel(type, sourceId);
       } catch (error) {
-        result().textContent = `保存失败:${error.message}`;
+        result().textContent = tr`保存失败:${error.message}`;
       }
     });
     const result = () => document.getElementById('handoffResult');
     wrap.querySelector('[data-handoff-copy]')?.addEventListener('click', async () => {
       try {
         await navigator.clipboard.writeText(data.markdown);
-        result().textContent = '已复制到剪贴板。';
+        result().textContent = tr('已复制到剪贴板。');
       } catch {
-        result().textContent = '复制失败(浏览器权限),用导出。';
+        result().textContent = tr('复制失败(浏览器权限),用导出。');
       }
     });
     wrap.querySelector('[data-handoff-file]')?.addEventListener('click', async () => {
@@ -2771,7 +2778,7 @@ async function loadHandoffPanel(type, sourceId) {
         headers: { 'content-type': 'application/json' },
         body: JSON.stringify({ mode: 'file', targetDir: dir || undefined }),
       });
-      result().textContent = res.ok ? `已导出:${res.path}` : `导出失败:${res.error}`;
+      result().textContent = res.ok ? tr`已导出:${res.path}` : tr`导出失败:${trServer(res.error)}`;
     });
     wrap.querySelector('[data-handoff-agent]')?.addEventListener('click', async () => {
       const dir = document.getElementById('handoffDir')?.value?.trim();
@@ -2783,14 +2790,14 @@ async function loadHandoffPanel(type, sourceId) {
           body: JSON.stringify({ mode: 'agent', provider, targetDir: dir || undefined }),
         });
         result().textContent = res.ok
-          ? `已在 Terminal 启动 ${provider}(包作为首条消息注入)。`
-          : `启动失败:${res.error}`;
+          ? tr`已在 Terminal 启动 ${provider}(包作为首条消息注入)。`
+          : tr`启动失败:${trServer(res.error)}`;
       } catch (errorRes) {
-        result().textContent = `启动失败:${errorRes?.error || '未知错误'}(包文件已生成,可手动注入)`;
+        result().textContent = tr`启动失败:${trServer(errorRes?.error) || tr('未知错误')}(包文件已生成,可手动注入)`;
       }
     });
   } catch {
-    wrap.innerHTML = '<div class="session-attrs"><h3>交接</h3><div class="muted">包生成失败</div></div>';
+    wrap.innerHTML = `<div class="session-attrs"><h3>${tr('交接')}</h3><div class="muted">${tr('包生成失败')}</div></div>`;
   }
 }
 
@@ -2806,7 +2813,7 @@ function bindHandoffButton(readerEl) {
       return;
     }
     panel.dataset.open = '1';
-    panel.innerHTML = '<div class="muted">生成交接包…</div>';
+    panel.innerHTML = `<div class="muted">${tr('生成交接包…')}</div>`;
     void loadHandoffPanel(btn.getAttribute('data-handoff'), btn.getAttribute('data-handoff-id'));
   });
 }
@@ -2863,7 +2870,7 @@ function planItemHtml(plan) {
   return `
     <button type="button" class="session-item${plan.id === openPlanId ? ' active' : ''}" data-plan-open="${escapeHtml(plan.id)}" title="${escapeHtml(plan.path)}">
       <strong>${escapeHtml(plan.title || plan.path.split('/').pop() || plan.path)}</strong>
-      <span><i class="req-origin req-origin-${plan.missingSince ? 'system_inferred' : 'user_explicit'}">${plan.missingSince ? '已消失' : kind}</i>${progress} · ${escapeHtml(dir.split('/').slice(-2).join('/'))} · ${fmtAgo(plan.activeAt ?? plan.lastSeenAt, Date.now())}</span>
+      <span><i class="req-origin req-origin-${plan.missingSince ? 'system_inferred' : 'user_explicit'}">${plan.missingSince ? tr('已消失') : kind}</i>${progress} · ${escapeHtml(dir.split('/').slice(-2).join('/'))} · ${fmtAgo(plan.activeAt ?? plan.lastSeenAt, Date.now())}</span>
     </button>
   `;
 }
@@ -2883,8 +2890,8 @@ function fillPlanFilters(data) {
       .join('');
     sel.value = [...sel.options].some((option) => option.value === current) ? current : '';
   };
-  fill(repoSel, toFacets(data.byRepo), '全部项目', (name) => name);
-  fill(kindSel, toFacets(data.byKind), '全部类型', (value) => PLAN_KIND_LABELS[value] || value);
+  fill(repoSel, toFacets(data.byRepo), tr('全部项目'), trServer);
+  fill(kindSel, toFacets(data.byKind), tr('全部类型'), (value) => PLAN_KIND_LABELS[value] || value);
 }
 
 function renderPlans() {
@@ -2892,7 +2899,7 @@ function renderPlans() {
   const readerEl = document.getElementById('planReader');
   if (!listEl || !readerEl) return;
   if (!latestPlans) {
-    listEl.innerHTML = '<div class="usage-empty"><strong>计划数据不可用</strong><span>daemon 连接失败。</span></div>';
+    listEl.innerHTML = `<div class="usage-empty"><strong>${tr('计划数据不可用')}</strong><span>${tr('daemon 连接失败。')}</span></div>`;
     return;
   }
   // 服务端已按当前筛选返回(先筛选后分页,最近活跃在前),这里不再二次筛选
@@ -2905,7 +2912,7 @@ function renderPlans() {
     return;
   }
   if (visible.length === 0) {
-    listEl.innerHTML = '<div class="usage-empty"><strong>窗口内没有计划文件</strong><span>agent 用 planning-with-files 写计划后会出现在这里。</span></div>';
+    listEl.innerHTML = `<div class="usage-empty"><strong>${tr('窗口内没有计划文件')}</strong><span>${tr('agent 用 planning-with-files 写计划后会出现在这里。')}</span></div>`;
   } else if (repo) {
     // 已选项目:平铺,最近活跃在前
     listEl.innerHTML = visible.slice(0, 300).map(planItemHtml).join('');
@@ -2932,13 +2939,13 @@ function renderPlans() {
       rendered += shown;
       const groupTotal = repoTotals.get(name) ?? items.length;
       chunks.push(`
-        <div class="plan-group-head" title="${items[0]?.repo || ''}">${escapeHtml(name)}<span>${groupTotal} 个文件</span></div>
+        <div class="plan-group-head" title="${items[0]?.repo || ''}">${escapeHtml(trServer(name))}<span>${tr`${groupTotal} 个文件`}</span></div>
         ${items.slice(0, shown).map(planItemHtml).join('')}
-        ${groupTotal > shown ? `<div class="session-more" disabled>… 该项目还有 ${groupTotal - shown} 个,选项目或类型收窄</div>` : ''}
+        ${groupTotal > shown ? `<div class="session-more" disabled>${tr`… 该项目还有 ${groupTotal - shown} 个,选项目或类型收窄`}</div>` : ''}
       `);
     }
     if (visible.length > rendered) {
-      chunks.push(`<div class="session-more" disabled>… 窗口内共 ${latestPlans.total ?? visible.length} 个计划文件,已展示前 ${rendered} 个</div>`);
+      chunks.push(`<div class="session-more" disabled>${tr`… 窗口内共 ${latestPlans.total ?? visible.length} 个计划文件,已展示前 ${rendered} 个`}</div>`);
     }
     listEl.innerHTML = chunks.join('');
   }
@@ -2953,13 +2960,13 @@ function renderPlans() {
   }
   const open = (latestPlans.plans || []).find((plan) => plan.id === openPlanId);
   if (open) {
-    readerEl.innerHTML = '<div class="muted">读取计划详情…</div>';
+    readerEl.innerHTML = `<div class="muted">${tr('读取计划详情…')}</div>`;
     void loadPlanDetail(open.id);
   } else {
     readerEl.innerHTML = `
       <div class="usage-empty">
-        <strong>从左边选一个计划文件</strong>
-        <span>看快照时间线、当前阶段和谁在推进。</span>
+        <strong>${tr('从左边选一个计划文件')}</strong>
+        <span>${tr('看快照时间线、当前阶段和谁在推进。')}</span>
       </div>
     `;
   }
@@ -2987,7 +2994,7 @@ async function loadPlanDetail(id) {
     });
     bindHandoffButton(readerEl);
   } catch {
-    readerEl.innerHTML = '<div class="usage-empty"><strong>详情加载失败</strong><span>稍后再试。</span></div>';
+    readerEl.innerHTML = `<div class="usage-empty"><strong>${tr('详情加载失败')}</strong><span>${tr('稍后再试。')}</span></div>`;
   }
 }
 
@@ -3020,7 +3027,7 @@ function planDetailHtml(detail) {
   const requirementsHtml = (detail.requirements || []).slice(0, 8).map((req) => `
     <button type="button" class="session-related-req" data-nav="requirements" data-nav-id="${escapeHtml(req.id)}">
       ${escapeHtml(req.text)}
-      <span><i class="req-origin req-origin-${escapeHtml(req.originLevel)}">${req.originLevel === 'user_explicit' ? '用户原话' : '推断'}</i> · ${escapeHtml(req.provider)}</span>
+      <span><i class="req-origin req-origin-${escapeHtml(req.originLevel)}">${req.originLevel === 'user_explicit' ? tr('用户原话') : tr('推断')}</i> · ${escapeHtml(req.provider)}</span>
     </button>
   `).join('');
   const planCommitsHtml = (detail.commits || []).slice(0, 10).map((commit) => `
@@ -3028,27 +3035,27 @@ function planDetailHtml(detail) {
       <span class="attr-dot${commit.kind !== 'candidate' ? ' attr-dot-strong' : ''}">${commit.kind !== 'candidate' ? '●' : '○'}</span>
       <span class="attr-sha">${escapeHtml((commit.sha || '').slice(0, 8))}</span>
       <span class="attr-summary">${escapeHtml(commit.summary || '(no subject)')}</span>
-      <span class="attr-meta">${commit.pushed === false ? '未推送' : ''}</span>
+      <span class="attr-meta">${commit.pushed === false ? tr('未推送') : ''}</span>
     </div>
   `).join('');
   const projectHtml = detail.project
-    ? `<dt>项目</dt><dd><button type="button" class="inline-link" data-nav="projects" data-nav-id="${escapeHtml(detail.project.id)}">${escapeHtml(detail.project.name)}</button></dd>`
-    : (plan.repo ? `<dt>项目</dt><dd>${escapeHtml(plan.repo)}(未物化)</dd>` : '');
+    ? `<dt>${trc('field', '项目')}</dt><dd><button type="button" class="inline-link" data-nav="projects" data-nav-id="${escapeHtml(detail.project.id)}">${escapeHtml(detail.project.name)}</button></dd>`
+    : (plan.repo ? `<dt>${trc('field', '项目')}</dt><dd>${tr`${escapeHtml(plan.repo)}(未物化)`}</dd>` : '');
   return `
     <div class="session-detail-grid">
-      <dt>文件</dt><dd title="${escapeHtml(plan.path)}">${escapeHtml(plan.path)}</dd>
-      <dt>类型</dt><dd>${escapeHtml(PLAN_KIND_LABELS[plan.kind] || plan.kind)}${plan.missingSince ? ` · <i class="req-origin req-origin-system_inferred">已消失 ${fmtAgo(plan.missingSince, Date.now())}</i>` : ''}</dd>
+      <dt>${trc('field', '文件')}</dt><dd title="${escapeHtml(plan.path)}">${escapeHtml(plan.path)}</dd>
+      <dt>${tr('类型')}</dt><dd>${escapeHtml(PLAN_KIND_LABELS[plan.kind] || plan.kind)}${plan.missingSince ? ` · <i class="req-origin req-origin-system_inferred">${tr`已消失 ${fmtAgo(plan.missingSince, Date.now())}`}</i>` : ''}</dd>
       <dt>Goal</dt><dd>${escapeHtml(plan.goal || '--')}</dd>
-      <dt>当前阶段</dt><dd>${escapeHtml(latest?.currentPhase || plan.currentPhase || '--')}</dd>
-      <dt>进度</dt><dd>☑ ${latest ? latest.checkboxChecked : 0}/${latest ? latest.checkboxTotal : 0} · ${snapshots.length} 个快照</dd>
+      <dt>${tr('当前阶段')}</dt><dd>${escapeHtml(latest?.currentPhase || plan.currentPhase || '--')}</dd>
+      <dt>${tr('进度')}</dt><dd>${tr`☑ ${latest ? latest.checkboxChecked : 0}/${latest ? latest.checkboxTotal : 0} · ${snapshots.length} 个快照`}</dd>
       ${projectHtml}
     </div>
-    <div class="session-attrs"><h3>阶段/小节(最新快照)</h3>${sectionsHtml || '<div class="muted">无小节结构</div>'}</div>
-    <div class="session-attrs"><h3>快照时间线 <span class="muted">演进态,只观察不推断</span></h3>${timelineHtml || '<div class="muted">只有一份快照</div>'}</div>
-    <div class="session-attrs"><h3>关联需求 <span class="muted">触碰 session 的需求实体</span></h3>${requirementsHtml || '<div class="muted">没有关联需求</div>'}</div>
-    <div class="session-attrs"><h3>关联 commit <span class="muted">触碰 session 的归因产出</span></h3>${planCommitsHtml || '<div class="muted">没有归因 commit</div>'}</div>
-    <div class="session-attrs"><h3>谁在推进 <span class="muted">按文件触碰归因</span></h3>${sessionsHtml || '<div class="muted">窗口内没有 session 触碰过该文件</div>'}</div>
-    <button type="button" class="secondary-btn handoff-btn" data-handoff="planfile" data-handoff-id="${escapeHtml(plan.id)}">交接…</button>
+    <div class="session-attrs"><h3>${tr('阶段/小节(最新快照)')}</h3>${sectionsHtml || `<div class="muted">${tr('无小节结构')}</div>`}</div>
+    <div class="session-attrs"><h3>${tr('快照时间线')} <span class="muted">${tr('演进态,只观察不推断')}</span></h3>${timelineHtml || `<div class="muted">${tr('只有一份快照')}</div>`}</div>
+    <div class="session-attrs"><h3>${tr('关联需求')} <span class="muted">${tr('触碰 session 的需求实体')}</span></h3>${requirementsHtml || `<div class="muted">${tr('没有关联需求')}</div>`}</div>
+    <div class="session-attrs"><h3>${tr('关联 commit')} <span class="muted">${tr('触碰 session 的归因产出')}</span></h3>${planCommitsHtml || `<div class="muted">${tr('没有归因 commit')}</div>`}</div>
+    <div class="session-attrs"><h3>${tr('谁在推进')} <span class="muted">${tr('按文件触碰归因')}</span></h3>${sessionsHtml || `<div class="muted">${tr('窗口内没有 session 触碰过该文件')}</div>`}</div>
+    <button type="button" class="secondary-btn handoff-btn" data-handoff="planfile" data-handoff-id="${escapeHtml(plan.id)}">${tr('交接…')}</button>
     <div id="handoffPanel"></div>
   `;
 }
@@ -3060,10 +3067,10 @@ function sessionDetailHtml(session, pool) {
   )).slice(0, 8);
   const relatedHtml = related.length
     ? `<div class="session-related">
-        <h3>同项目其它需求</h3>
+        <h3>${tr('同项目其它需求')}</h3>
         ${related.map((row) => `
           <button type="button" data-related="${escapeHtml(row.id)}">
-            ${escapeHtml(row.title || '无标题')}
+            ${escapeHtml(row.title || tr('无标题'))}
             <span>${escapeHtml(row.provider)} · ${fmtAgo(row.updatedAt, Date.now())}</span>
           </button>
         `).join('')}
@@ -3071,28 +3078,28 @@ function sessionDetailHtml(session, pool) {
     : '';
   return `
     <div class="session-detail-grid">
-      <dt>需求</dt><dd>${escapeHtml(session.requirement || session.title || '（未抽出）')}</dd>
-      <dt>需求项目</dt><dd>${escapeHtml(sessionRepos(session, 'touch').map((repo) => repo.name).join(', ') || '（未触碰仓库）')}</dd>
-      <dt>工作 git</dt><dd>${escapeHtml(sessionRepos(session, 'work').map((repo) => repo.name).join(', ') || session.gitName || '--')}</dd>
-      <dt>提交 git</dt><dd>${escapeHtml(sessionRepos(session, 'commit').map((repo) => `${repo.name} (${repo.evidenceKind})`).join(', ') || '--')}</dd>
+      <dt>${trc('field', '需求')}</dt><dd>${escapeHtml(session.requirement || session.title || tr('（未抽出）'))}</dd>
+      <dt>${tr('需求项目')}</dt><dd>${escapeHtml(sessionRepos(session, 'touch').map((repo) => repo.name).join(', ') || tr('（未触碰仓库）'))}</dd>
+      <dt>${tr('工作 git')}</dt><dd>${escapeHtml(sessionRepos(session, 'work').map((repo) => repo.name).join(', ') || session.gitName || '--')}</dd>
+      <dt>${tr('提交 git')}</dt><dd>${escapeHtml(sessionRepos(session, 'commit').map((repo) => `${repo.name} (${repo.evidenceKind})`).join(', ') || '--')}</dd>
       <dt>Id</dt><dd>${escapeHtml(session.id)}</dd>
       <dt>cwd</dt><dd>${escapeHtml(session.cwd || '--')}</dd>
       ${session.origin && session.origin !== 'user'
-        ? '<dt>启动</dt><dd id="sessionLaunchInfo" class="muted">读取中…</dd>'
+        ? `<dt>${tr('启动')}</dt><dd id="sessionLaunchInfo" class="muted">${tr('读取中…')}</dd>`
         : ''}
       <dt>git</dt><dd>${escapeHtml(session.gitRoot || '--')}</dd>
-      <dt>日志</dt><dd>${escapeHtml(session.sourceFile || '--')}</dd>
-      <dt>开始</dt><dd>${session.startedAt ? fmtTime(session.startedAt, true) : '--'}</dd>
+      <dt>${tr('日志')}</dt><dd>${escapeHtml(session.sourceFile || '--')}</dd>
+      <dt>${tr('开始')}</dt><dd>${session.startedAt ? fmtTime(session.startedAt, true) : '--'}</dd>
     </div>
     <div id="sessionTodoTrail"></div>
     <div id="sessionPlansTrail"></div>
-    <button type="button" class="secondary-btn handoff-btn" data-handoff="session" data-handoff-id="${escapeHtml(session.id)}">交接…</button>
+    <button type="button" class="secondary-btn handoff-btn" data-handoff="session" data-handoff-id="${escapeHtml(session.id)}">${tr('交接…')}</button>
     <div id="handoffPanel"></div>
     <div class="session-actions">
-      <button class="secondary-btn" type="button" data-star="${escapeHtml(session.id)}" data-on="${session.starred ? '0' : '1'}">${session.starred ? '取消星标' : '星标'}</button>
-      <button class="secondary-btn" type="button" data-hide="${escapeHtml(session.id)}" data-on="${session.hidden ? '0' : '1'}">${session.hidden ? '取消隐藏' : '隐藏'}</button>
-      <button class="secondary-btn" type="button" data-delete="${escapeHtml(session.id)}">删除</button>
-      ${session.sourceFile ? `<button class="secondary-btn" type="button" data-reveal="${escapeHtml(session.id)}">在 Finder 中显示</button>` : ''}
+      <button class="secondary-btn" type="button" data-star="${escapeHtml(session.id)}" data-on="${session.starred ? '0' : '1'}">${session.starred ? tr('取消星标') : tr('星标')}</button>
+      <button class="secondary-btn" type="button" data-hide="${escapeHtml(session.id)}" data-on="${session.hidden ? '0' : '1'}">${session.hidden ? tr('取消隐藏') : tr('隐藏')}</button>
+      <button class="secondary-btn" type="button" data-delete="${escapeHtml(session.id)}">${tr('删除')}</button>
+      ${session.sourceFile ? `<button class="secondary-btn" type="button" data-reveal="${escapeHtml(session.id)}">${tr('在 Finder 中显示')}</button>` : ''}
     </div>
     <div id="sessionFiles" class="session-attrs"></div>
     <div id="sessionCommits" class="session-attrs"></div>
@@ -3151,12 +3158,12 @@ function fmtUsd(value) {
 }
 
 function usageSourceLabel(source, confidence) {
-  if (source === 'official') return confidence === 'official' ? '官方 Analytics' : '官方';
-  return '本地日志';
+  if (source === 'official') return confidence === 'official' ? tr('官方 Analytics') : tr('官方');
+  return tr('本地日志');
 }
 
 function usageRangeLabel(report) {
-  if (!report?.since || !report?.until) return '所选范围';
+  if (!report?.since || !report?.until) return tr('所选范围');
   const pad = (n) => String(n).padStart(2, '0');
   const format = (value) => {
     const d = new Date(value);
@@ -3169,15 +3176,15 @@ function renderUsage(report) {
   const el = document.getElementById('usageReport');
   if (!el) return;
   const scanNote = report?.scanStatus?.state === 'running'
-    ? '本地日志扫描中，当前显示上次已保存的数据。'
+    ? tr('本地日志扫描中，当前显示上次已保存的数据。')
     : report?.scanStatus?.state === 'error'
-      ? `本地日志扫描失败：${escapeHtml(report.scanStatus.error || '未知错误')}`
-      : '配额百分比与 token 消耗分开统计。本地成本是模型价格表估算，官方数据保留官方来源标记。';
+      ? tr`本地日志扫描失败：${escapeHtml(trServer(report.scanStatus.error) || tr('未知错误'))}`
+      : tr('配额百分比与 token 消耗分开统计。本地成本是模型价格表估算，官方数据保留官方来源标记。');
   if (!report || report.recordCount === 0) {
     el.innerHTML = `
       <div class="usage-empty">
-        <strong>还没有 token usage</strong>
-        <span>${scanNote} 点击“扫描本地日志”读取 Codex、Claude、ZCode、Kimi CLI、Grok CLI 和 DSH；官方 Analytics 需要对应的 Admin/API key。</span>
+        <strong>${tr('还没有 token usage')}</strong>
+        <span>${tr`${scanNote} 点击“扫描本地日志”读取 Codex、Claude、ZCode、Kimi CLI、Grok CLI 和 DSH；官方 Analytics 需要对应的 Admin/API key。`}</span>
       </div>
     `;
     return;
@@ -3214,19 +3221,19 @@ function renderUsage(report) {
   `).join('');
   el.innerHTML = `
     <div class="usage-topline">
-      <div class="usage-metric"><span>总 token</span><strong>${fmtTokens(totals.totalTokens)}</strong></div>
+      <div class="usage-metric"><span>${tr('总 token')}</span><strong>${fmtTokens(totals.totalTokens)}</strong></div>
       <div class="usage-metric"><span>Input</span><strong>${fmtTokens(totals.inputTokens)}</strong></div>
       <div class="usage-metric"><span>Output</span><strong>${fmtTokens(totals.outputTokens)}</strong></div>
-      <div class="usage-metric"><span>估算成本</span><strong>${fmtUsd(totals.estimatedCostUsd)}</strong></div>
+      <div class="usage-metric"><span>${tr('估算成本')}</span><strong>${fmtUsd(totals.estimatedCostUsd)}</strong></div>
       <div class="usage-sources">${sourceHtml}</div>
     </div>
     <div class="usage-grid">
       <div class="usage-panel">
-        <div class="panel-title">Daily activity <span>${usageRangeLabel(report)} · 按本地日期</span></div>
-        <div class="daily-list">${dailyHtml || '<span class="muted">暂无日数据</span>'}</div>
+        <div class="panel-title">Daily activity <span>${tr`${usageRangeLabel(report)} · 按本地日期`}</span></div>
+        <div class="daily-list">${dailyHtml || `<span class="muted">${tr('暂无日数据')}</span>`}</div>
       </div>
       <div class="usage-panel usage-table-panel">
-        <div class="panel-title">Model breakdown <span>${report.models.length} 个模型 · 全部显示</span></div>
+        <div class="panel-title">Model breakdown <span>${tr`${report.models.length} 个模型 · 全部显示`}</span></div>
         <div class="table-scroll">
           <table>
             <thead><tr><th>Provider</th><th>Model</th><th>Input</th><th>Cache read</th><th>Cache create</th><th>Output</th><th>Reasoning</th><th>Total</th><th>Cost</th><th>Source</th></tr></thead>
@@ -3235,7 +3242,7 @@ function renderUsage(report) {
         </div>
       </div>
     </div>
-    <div class="usage-note">${scanNote} 范围：${usageRangeLabel(report)}；左侧配额窗口单独计算。</div>
+    <div class="usage-note">${tr`${scanNote} 范围：${usageRangeLabel(report)}；左侧配额窗口单独计算。`}</div>
   `;
 }
 
@@ -3261,24 +3268,24 @@ function renderSummary(ov, visiblePlans) {
 
   el.innerHTML = `
     <div class="summary-item">
-      <span class="summary-label">可用 plans</span>
+      <span class="summary-label">${tr('可用 plans')}</span>
       <strong>${okCount}<small> / ${plans.length}</small></strong>
-      <span class="summary-detail">当前可正常读取</span>
+      <span class="summary-detail">${tr('当前可正常读取')}</span>
     </div>
     <div class="summary-item ${issueCount ? 'has-issue' : ''}">
-      <span class="summary-label">需要关注</span>
+      <span class="summary-label">${tr('需要关注')}</span>
       <strong>${issueCount}</strong>
-      <span class="summary-detail">${issueCount ? '凭据或数据状态异常' : '所有 provider 状态稳定'}</span>
+      <span class="summary-detail">${issueCount ? tr('凭据或数据状态异常') : tr('所有 provider 状态稳定')}</span>
     </div>
     <div class="summary-item">
-      <span class="summary-label">最紧张额度</span>
+      <span class="summary-label">${tr('最紧张额度')}</span>
       <strong>${tight ? `${Math.max(0, 100 - tight.effectivePercentage).toFixed(0)}%` : '--'}</strong>
-      <span class="summary-detail">${tight ? `${escapeHtml(tight.plan.name)} · ${escapeHtml(tight.w.label)} 剩余` : '等待额度数据'}</span>
+      <span class="summary-detail">${tight ? tr`${escapeHtml(tight.plan.name)} · ${escapeHtml(trServer(tight.w.label))} 剩余` : tr('等待额度数据')}</span>
     </div>
     <div class="summary-item summary-next">
-      <span class="summary-label">下一个恢复</span>
+      <span class="summary-label">${tr('下一个恢复')}</span>
       <strong class="summary-countdown" ${nextReset ? `data-reset-at="${nextReset.w.resetAt}"` : ''}>${nextReset ? fmtCountdown(nextReset.w.resetAt, now) : '--'}</strong>
-      <span class="summary-detail">${nextReset ? `${escapeHtml(nextReset.plan.name)} · ${fmtTime(nextReset.w.resetAt)}` : '暂无可用 reset 时间'}</span>
+      <span class="summary-detail">${nextReset ? `${escapeHtml(nextReset.plan.name)} · ${fmtTime(nextReset.w.resetAt)}` : tr('暂无可用 reset 时间')}</span>
     </div>
   `;
 }
@@ -3288,13 +3295,13 @@ function renderCredentialSettings(card, p) {
     return `
       <div class="settings-section">
         <div class="settings-title">Factory API key</div>
-        <p class="settings-copy">优先使用 FACTORY_API_KEY 或 <code>~/.factory/.env</code>。也可在 Factory API keys 页面创建 key。</p>
+        <p class="settings-copy">${tr('优先使用 FACTORY_API_KEY 或 <code>~/.factory/.env</code>。也可在 Factory API keys 页面创建 key。')}</p>
         <form class="key-form" data-auth-form>
-          <input type="password" name="apiKey" autocomplete="new-password" placeholder="粘贴 Factory API key" aria-label="Factory API key" />
-          <button type="submit" class="button-primary">保存并验证</button>
-          <button type="button" class="button-quiet" data-auth-auto>使用自动凭据</button>
+          <input type="password" name="apiKey" autocomplete="new-password" placeholder="${tr('粘贴 Factory API key')}" aria-label="Factory API key" />
+          <button type="submit" class="button-primary">${tr('保存并验证')}</button>
+          <button type="button" class="button-quiet" data-auth-auto>${tr('使用自动凭据')}</button>
         </form>
-        <div class="settings-links"><a href="https://app.factory.ai/settings/api-keys" target="_blank" rel="noreferrer">打开 Factory API keys ↗</a></div>
+        <div class="settings-links"><a href="https://app.factory.ai/settings/api-keys" target="_blank" rel="noreferrer">${tr('打开 Factory API keys ↗')}</a></div>
       </div>
     `;
   }
@@ -3302,29 +3309,29 @@ function renderCredentialSettings(card, p) {
     return `
       <div class="settings-section">
         <div class="settings-title">MiniMax API key</div>
-        <p class="settings-copy">支持环境变量 <code>MINIMAX_CODING_API_KEY</code>（coding plan 的 <code>sk-cp-*</code> key），但环境变量只对启动 menubar app 的那个 shell 生效，重启 app 后可能丢失；保存在这里则永久生效。</p>
+        <p class="settings-copy">${tr('支持环境变量 <code>MINIMAX_CODING_API_KEY</code>（coding plan 的 <code>sk-cp-*</code> key），但环境变量只对启动 menubar app 的那个 shell 生效，重启 app 后可能丢失；保存在这里则永久生效。')}</p>
         <form class="key-form" data-auth-form>
-          <input type="password" name="apiKey" autocomplete="new-password" placeholder="粘贴 sk-cp-* API key" aria-label="MiniMax API key" />
-          <button type="submit" class="button-primary">保存并验证</button>
-          <button type="button" class="button-quiet" data-auth-auto>使用环境变量</button>
+          <input type="password" name="apiKey" autocomplete="new-password" placeholder="${tr('粘贴 sk-cp-* API key')}" aria-label="MiniMax API key" />
+          <button type="submit" class="button-primary">${tr('保存并验证')}</button>
+          <button type="button" class="button-quiet" data-auth-auto>${tr('使用环境变量')}</button>
         </form>
       </div>
     `;
   }
   if (p.adapter !== 'glm') {
     if (!p.manualKey) {
-      return p.credentialHint ? `<div class="credential-hint">${escapeHtml(p.credentialHint)}</div>` : '';
+      return p.credentialHint ? `<div class="credential-hint">${escapeHtml(trServer(p.credentialHint))}</div>` : '';
     }
     // 通用手动 key 入口：后端 PUT /api/plans/:slug/auth 对所有 adapter 生效，
     // 文案直接用 adapter 的 credentialHint，新增 provider 不需要改这里。
     return `
       <div class="settings-section">
         <div class="settings-title">${escapeHtml(p.name)} API key / token</div>
-        <p class="settings-copy">${p.credentialHint ? escapeHtml(p.credentialHint) : '粘贴凭据后保存并验证；也可回到自动检测。'}</p>
+        <p class="settings-copy">${p.credentialHint ? escapeHtml(trServer(p.credentialHint)) : tr('粘贴凭据后保存并验证；也可回到自动检测。')}</p>
         <form class="key-form" data-auth-form>
-          <input type="password" name="apiKey" autocomplete="new-password" placeholder="粘贴 API key / token" aria-label="${escapeHtml(p.name)} API key" />
-          <button type="submit" class="button-primary">保存并验证</button>
-          <button type="button" class="button-quiet" data-auth-auto>使用自动凭据</button>
+          <input type="password" name="apiKey" autocomplete="new-password" placeholder="${tr('粘贴 API key / token')}" aria-label="${escapeHtml(p.name)} API key" />
+          <button type="submit" class="button-primary">${tr('保存并验证')}</button>
+          <button type="button" class="button-quiet" data-auth-auto>${tr('使用自动凭据')}</button>
         </form>
       </div>
     `;
@@ -3332,13 +3339,13 @@ function renderCredentialSettings(card, p) {
   return `
     <div class="settings-section">
       <div class="settings-title">GLM API key</div>
-      <p class="settings-copy">GLM quota 使用 API key，不读取 Safari 登录态。支持环境变量 <code>Z_AI_API_KEY</code> 或 <code>ZAI_API_KEY</code>。</p>
+      <p class="settings-copy">${tr('GLM quota 使用 API key，不读取 Safari 登录态。支持环境变量 <code>Z_AI_API_KEY</code> 或 <code>ZAI_API_KEY</code>。')}</p>
       <form class="key-form" data-auth-form>
-        <input type="password" name="apiKey" autocomplete="new-password" placeholder="粘贴 Z.ai API key" aria-label="GLM API key" />
-        <button type="submit" class="button-primary">保存并验证</button>
-        <button type="button" class="button-quiet" data-auth-auto>使用环境变量</button>
+        <input type="password" name="apiKey" autocomplete="new-password" placeholder="${tr('粘贴 Z.ai API key')}" aria-label="GLM API key" />
+        <button type="submit" class="button-primary">${tr('保存并验证')}</button>
+        <button type="button" class="button-quiet" data-auth-auto>${tr('使用环境变量')}</button>
       </form>
-      <div class="settings-links"><a href="https://z.ai/manage-apikey" target="_blank" rel="noreferrer">打开 z.ai API keys ↗</a></div>
+      <div class="settings-links"><a href="https://z.ai/manage-apikey" target="_blank" rel="noreferrer">${tr('打开 z.ai API keys ↗')}</a></div>
     </div>
   `;
 }
@@ -3351,16 +3358,16 @@ function renderBrowserSettings(card, p) {
     .join('');
   return `
     <div class="settings-section browser-settings">
-      <div class="settings-title">浏览器会话</div>
+      <div class="settings-title">${tr('浏览器会话')}</div>
       <div class="browser-row">
-        <label>读取 ${escapeHtml(p.name)} 的登录态
-          <select data-browser-select aria-label="${escapeHtml(p.name)} 浏览器">${options}</select>
+        <label>${tr`读取 ${escapeHtml(p.name)} 的登录态`}
+          <select data-browser-select aria-label="${tr`${escapeHtml(p.name)} 浏览器`}">${options}</select>
         </label>
         ${p.adapter === 'factory'
-          ? '<span class="muted browser-native-note">由 menubar 自动读取</span>'
-          : '<button type="button" class="button-quiet" data-browser-auth>读取并刷新</button>'}
+          ? `<span class="muted browser-native-note">${tr('由 menubar 自动读取')}</span>`
+          : `<button type="button" class="button-quiet" data-browser-auth>${tr('读取并刷新')}</button>`}
       </div>
-      <p class="settings-copy">${p.adapter === 'factory' ? 'Factory 浏览器会话由原生 menubar 读取，token 只保存在当前 daemon 内存。' : '仅此 provider 使用该浏览器，会话 token 只保存在当前 daemon 内存。'}</p>
+      <p class="settings-copy">${p.adapter === 'factory' ? tr('Factory 浏览器会话由原生 menubar 读取，token 只保存在当前 daemon 内存。') : tr('仅此 provider 使用该浏览器，会话 token 只保存在当前 daemon 内存。')}</p>
     </div>
   `;
 }
@@ -3375,7 +3382,7 @@ function renderSessionJumps(p, now) {
     `<a class="session-jump" href="${escapeHtml(s.url)}" target="_blank" rel="noreferrer"
         title="${escapeHtml(s.project ?? s.sessionId)}">↗ ${escapeHtml(fmtAgo(s.timestamp, now))}</a>`)
     .join('');
-  return `<div class="session-jumps"><span class="muted">最近会话</span>${links}</div>`;
+  return `<div class="session-jumps"><span class="muted">${tr('最近会话')}</span>${links}</div>`;
 }
 
 function renderPlan(p, now) {
@@ -3393,9 +3400,9 @@ function renderPlan(p, now) {
         </div>
       </div>
       <div class="card-actions">
-        <button type="button" class="card-action-btn" data-disable-plan title="停止轮询，首页卡片与菜单栏都不再显示；可在「设置」中重新启用">停用</button>
-        <button type="button" class="card-action-btn" data-hide-plan title="在首页与菜单栏隐藏此卡片（轮询照常）；可在「设置」中恢复">隐藏</button>
-        ${hasSettings ? '<button type="button" class="settings-trigger" data-open-settings>设置</button>' : ''}
+        <button type="button" class="card-action-btn" data-disable-plan title="${tr('停止轮询，首页卡片与菜单栏都不再显示；可在「设置」中重新启用')}">${tr('停用')}</button>
+        <button type="button" class="card-action-btn" data-hide-plan title="${tr('在首页与菜单栏隐藏此卡片（轮询照常）；可在「设置」中恢复')}">${tr('隐藏')}</button>
+        ${hasSettings ? `<button type="button" class="settings-trigger" data-open-settings>${tr('设置')}</button>` : ''}
       </div>
       <div class="badges">
         ${renderTierPill(p, now)}
@@ -3408,8 +3415,8 @@ function renderPlan(p, now) {
       <div class="wins"></div>
       ${renderSessionJumps(p, now)}
       <div class="card-foot">
-        <span class="muted">${p.lastFetchedAt ? `更新于 ${fmtAgo(p.lastFetchedAt, now)} · ${fmtTime(p.lastFetchedAt, true)}` : '暂无成功数据'}</span>
-        <button type="button" class="inline-action" data-refresh>刷新 provider</button>
+        <span class="muted">${p.lastFetchedAt ? tr`更新于 ${fmtAgo(p.lastFetchedAt, now)} · ${fmtTime(p.lastFetchedAt, true)}` : tr('暂无成功数据')}</span>
+        <button type="button" class="inline-action" data-refresh>${tr('刷新 provider')}</button>
       </div>
       <dialog class="settings-dialog" data-settings-dialog>
         <div class="dialog-head">
@@ -3417,33 +3424,33 @@ function renderPlan(p, now) {
             <div class="dialog-kicker">PROVIDER SETTINGS</div>
             <div class="dialog-title">${escapeHtml(p.name)}</div>
           </div>
-          <button type="button" class="dialog-close" data-close-settings aria-label="关闭设置">×</button>
+          <button type="button" class="dialog-close" data-close-settings aria-label="${tr('关闭设置')}">×</button>
         </div>
         <div class="settings">
         ${renderBrowserSettings(card, p)}
         ${renderCredentialSettings(card, p)}
         <div class="settings-section">
-          <div class="settings-title">网络代理</div>
-          <p class="settings-copy">该 provider 的额度请求经此 HTTP(S) 代理出站（可带用户名密码）${p.proxyConfigured ? '，<strong>已配置</strong>' : ''}。留空保存=清除（直连）。仅影响 planofplan 自身轮询；终端里的 claude/codex CLI 请在 shell 设 HTTPS_PROXY。</p>
+          <div class="settings-title">${tr('网络代理')}</div>
+          <p class="settings-copy">${tr`该 provider 的额度请求经此 HTTP(S) 代理出站（可带用户名密码）${p.proxyConfigured ? tr('，<strong>已配置</strong>') : ''}。留空保存=清除（直连）。仅影响 planofplan 自身轮询；终端里的 claude/codex CLI 请在 shell 设 HTTPS_PROXY。`}</p>
           <form class="key-form" data-proxy-form>
-            <input type="password" name="proxy" autocomplete="new-password" placeholder="http://user:pass@host:port" aria-label="HTTP(S) 代理" />
-            <button type="submit" class="button-primary">${p.proxyConfigured ? '更新代理' : '保存代理'}</button>
-            ${p.proxyConfigured ? '<button type="button" class="button-quiet" data-proxy-clear>清除代理</button>' : ''}
+            <input type="password" name="proxy" autocomplete="new-password" placeholder="http://user:pass@host:port" aria-label="${tr('HTTP(S) 代理')}" />
+            <button type="submit" class="button-primary">${p.proxyConfigured ? tr('更新代理') : tr('保存代理')}</button>
+            ${p.proxyConfigured ? `<button type="button" class="button-quiet" data-proxy-clear>${tr('清除代理')}</button>` : ''}
           </form>
         </div>
         <div class="settings-section">
-          <div class="settings-title">卡片展示</div>
-          <p class="settings-copy">暂不使用此 provider：<strong>停用</strong>会停止轮询，首页卡片与菜单栏都不显示；<strong>隐藏</strong>只收起卡片，轮询照常。两者都可在全局「设置」随时找回。</p>
-          <button type="button" class="secondary-btn" data-dialog-disable-plan>停用此 provider</button>
-          <button type="button" class="secondary-btn" data-dialog-hide-plan>仅隐藏卡片（轮询照常）</button>
+          <div class="settings-title">${tr('卡片展示')}</div>
+          <p class="settings-copy">${tr('暂不使用此 provider：<strong>停用</strong>会停止轮询，首页卡片与菜单栏都不显示；<strong>隐藏</strong>只收起卡片，轮询照常。两者都可在全局「设置」随时找回。')}</p>
+          <button type="button" class="secondary-btn" data-dialog-disable-plan>${tr('停用此 provider')}</button>
+          <button type="button" class="secondary-btn" data-dialog-hide-plan>${tr('仅隐藏卡片（轮询照常）')}</button>
         </div>
         </div>
       </dialog>
       ${p.cooldownUntil && p.cooldownUntil > Date.now()
         ? `<div class="error-line cooldown-line">${p.authStatus === 'invalid'
-            ? `${lumenIcon('alert')} 凭据待修复，约 ${cooldownText(p.cooldownUntil)} 后重试`
-            : `${lumenIcon('clock')} 限流冷却中，约 ${cooldownText(p.cooldownUntil)} 后自动恢复`}</div>` : ''}
-      ${p.lastError ? `<div class="error-line">${escapeHtml(p.lastError)}</div>` : ''}
+            ? `${lumenIcon('alert')} ${tr`凭据待修复，约 ${cooldownText(p.cooldownUntil)} 后重试`}`
+            : `${lumenIcon('clock')} ${tr`限流冷却中，约 ${cooldownText(p.cooldownUntil)} 后自动恢复`}`}</div>` : ''}
+      ${p.lastError ? `<div class="error-line">${escapeHtml(trServer(p.lastError))}</div>` : ''}
     </div>
   `;
 
@@ -3452,14 +3459,14 @@ function renderPlan(p, now) {
     const empty = document.createElement('div');
     empty.className = 'empty';
     empty.innerHTML = `<span class="empty-mark">!</span><span>${escapeHtml(
-      p.status === 'not_configured' ? (p.credentialHint || '请在下方完成凭据配置') : (p.lastError || '暂无数据'),
+      p.status === 'not_configured' ? (trServer(p.credentialHint) || tr('请在下方完成凭据配置')) : (trServer(p.lastError) || tr('暂无数据')),
     )}</span>`;
     wins.appendChild(empty);
   } else {
     const tpl = document.getElementById('winTpl');
     for (const w of p.windows) {
       const node = tpl.content.cloneNode(true);
-      node.querySelector('.win-label').textContent = w.label;
+      node.querySelector('.win-label').textContent = trServer(w.label);
       const meta = node.querySelector('.win-meta');
       const isReset = w.resetAt != null && w.resetAt <= now;
       const rawPct = isReset && w.percentage != null ? 0 : w.percentage;
@@ -3495,7 +3502,7 @@ function renderPlan(p, now) {
         if (pace != null && hasPct && !isReset) {
           marker.style.left = `${pace}%`;
           marker.hidden = false;
-          marker.title = `时间进度 ${pace}%`;
+          marker.title = tr`时间进度 ${pace}%`;
         } else {
           marker.hidden = true;
         }
@@ -3512,19 +3519,19 @@ function renderPlan(p, now) {
       } else if (w.resetAt == null) {
         reset.style.display = '';
         countdown.style.display = 'none';
-        reset.textContent = '恢复时间未知';
+        reset.textContent = tr('恢复时间未知');
         countdown.removeAttribute('data-reset-at');
       } else {
         reset.style.display = '';
         countdown.style.display = '';
-        reset.textContent = `恢复 ${fmtTime(w.resetAt)}`;
+        reset.textContent = tr`恢复 ${fmtTime(w.resetAt)}`;
         countdown.dataset.resetAt = w.resetAt;
         countdown.textContent = fmtCountdown(w.resetAt, now);
       }
       // 粘性窗口（kimi 月/周）可能沿用上一批成功快照：数据时间明显落后整卡时显式标注来源批次。
       const staleMs = p.lastFetchedAt != null && w.fetchedAt != null ? p.lastFetchedAt - w.fetchedAt : 0;
-      const staleLabel = staleMs > 120_000 ? `数据 ${fmtAgo(w.fetchedAt, now)}` : '';
-      node.querySelector('.win-note').textContent = [w.note || '', staleLabel].filter(Boolean).join(' · ');
+      const staleLabel = staleMs > 120_000 ? tr`数据 ${fmtAgo(w.fetchedAt, now)}` : '';
+      node.querySelector('.win-note').textContent = [trServer(w.note) || '', staleLabel].filter(Boolean).join(' · ');
       wins.appendChild(node);
     }
   }
@@ -3618,7 +3625,7 @@ function bindPlanActions(card, p) {
           method: 'PUT',
           body: JSON.stringify({ browser: select.value }),
         });
-        showToast(`${p.name} 已切换到 ${BROWSER_NAMES[select.value] || select.value}`);
+        showToast(tr`${p.name} 已切换到 ${BROWSER_NAMES[select.value] || select.value}`);
       } catch (error) {
         showToast(error.message, true);
       }
@@ -3626,13 +3633,13 @@ function bindPlanActions(card, p) {
   }
   if (browserAuth) {
     browserAuth.addEventListener('click', async () => {
-      setBusy(browserAuth, true, '读取中…');
+      setBusy(browserAuth, true, tr('读取中…'));
       try {
         await request(`/api/plans/${encodeURIComponent(p.slug)}/browser-auth`, {
           method: 'POST',
           body: JSON.stringify({ browser: select.value }),
         });
-        showToast(`${p.name} 已读取并刷新`);
+        showToast(tr`${p.name} 已读取并刷新`);
         await render();
       } catch (error) {
         showToast(error.message, true);
@@ -3652,7 +3659,7 @@ function bindPlanActions(card, p) {
           body: JSON.stringify({ proxy: value }),
         });
         proxyForm.reset();
-        showToast(value ? `${p.name} 代理已保存` : `${p.name} 已恢复直连`);
+        showToast(value ? tr`${p.name} 代理已保存` : tr`${p.name} 已恢复直连`);
         request(`/api/plans/${encodeURIComponent(p.slug)}/refresh`, { method: 'POST' }).catch(() => {});
         await render();
       } catch (error) {
@@ -3665,13 +3672,13 @@ function bindPlanActions(card, p) {
       event.preventDefault();
       const value = proxyForm.elements.proxy.value.trim();
       if (!value) {
-        showToast('填写代理地址，或点「清除代理」', true);
+        showToast(tr('填写代理地址，或点「清除代理」'), true);
         return;
       }
-      await saveProxy(value, proxyForm.querySelector('[type=submit]'), '保存中…');
+      await saveProxy(value, proxyForm.querySelector('[type=submit]'), tr('保存中…'));
     });
     proxyForm.querySelector('[data-proxy-clear]')?.addEventListener('click', async (event) => {
-      await saveProxy('', event.currentTarget, '清除中…');
+      await saveProxy('', event.currentTarget, tr('清除中…'));
     });
   }
 
@@ -3682,17 +3689,17 @@ function bindPlanActions(card, p) {
       const button = form.querySelector('[type=submit]');
       const apiKey = form.elements.apiKey.value.trim();
       if (!apiKey) {
-        showToast('请先粘贴 API key', true);
+        showToast(tr('请先粘贴 API key'), true);
         return;
       }
-      setBusy(button, true, '验证中…');
+      setBusy(button, true, tr('验证中…'));
       try {
         await request(`/api/plans/${encodeURIComponent(p.slug)}/auth`, {
           method: 'PUT',
           body: JSON.stringify({ mode: 'manual', apiKey }),
         });
         form.reset();
-        showToast(`${p.name} API key 已保存`);
+        showToast(tr`${p.name} API key 已保存`);
         await render();
       } catch (error) {
         showToast(error.message, true);
@@ -3702,13 +3709,13 @@ function bindPlanActions(card, p) {
     });
     form.querySelector('[data-auth-auto]')?.addEventListener('click', async (event) => {
       const button = event.currentTarget;
-      setBusy(button, true, '切换中…');
+      setBusy(button, true, tr('切换中…'));
       try {
         await request(`/api/plans/${encodeURIComponent(p.slug)}/auth`, {
           method: 'PUT',
           body: JSON.stringify({ mode: 'auto' }),
         });
-        showToast(`${p.name} 将使用环境变量`);
+        showToast(tr`${p.name} 将使用环境变量`);
         await render();
       } catch (error) {
         showToast(error.message, true);
@@ -3719,10 +3726,10 @@ function bindPlanActions(card, p) {
   }
   card.querySelector('[data-refresh]')?.addEventListener('click', async (event) => {
     const button = event.currentTarget;
-    setBusy(button, true, '刷新中…');
+    setBusy(button, true, tr('刷新中…'));
     try {
       await request(`/api/plans/${encodeURIComponent(p.slug)}/refresh`, { method: 'POST' });
-      showToast(`${p.name} 已刷新`);
+      showToast(tr`${p.name} 已刷新`);
       await render();
     } catch (error) {
       showToast(error.message, true);
@@ -3743,7 +3750,8 @@ function showToast(message, error = false) {
 function tickClock() {
   if (document.hidden) return; // 后台标签页不唤醒 DOM 写入(INV-2208)
   const clock = document.getElementById('heroClock');
-  if (clock) clock.textContent = new Intl.DateTimeFormat('zh-CN', {
+  if (clock) clock.textContent = new Intl.DateTimeFormat(UI_LOCALE, {
+    hourCycle: 'h23',
     weekday: 'short', month: 'short', day: 'numeric', hour: '2-digit', minute: '2-digit',
   }).format(new Date());
   if (latestOverview && currentTab() === 'plans') {
@@ -3784,12 +3792,12 @@ async function render(force = false) {
     const now = Date.now();
     document.getElementById('connectionState').className = 'connection connected';
     document.getElementById('connectionState').innerHTML = '<i></i> live';
-    document.getElementById('generatedAt').textContent = `上次同步 ${fmtTime(latestOverview.generatedAt, true)}`;
+    document.getElementById('generatedAt').textContent = tr`上次同步 ${fmtTime(latestOverview.generatedAt, true)}`;
     const build = document.getElementById('buildIdentity');
     build.textContent = latestBuildInfo ? `build ${latestBuildInfo.shortCommitSha}` : '';
     build.title = latestBuildInfo
       ? `${latestBuildInfo.commitSha} · ${latestBuildInfo.buildTimestamp}`
-      : '当前运行构建';
+      : tr('当前运行构建');
     const orderedPlans = applyOrder(latestOverview.plans);
     const visiblePlans = displayedPlans(orderedPlans);
 
@@ -3822,17 +3830,17 @@ async function render(force = false) {
     if (warnEl) {
       const warns = latestOverview.warnings || [];
       warnEl.hidden = warns.length === 0;
-      warnEl.textContent = warns.join('；');
+      warnEl.textContent = warns.map(trServer).join(tr('；'));
     }
     const nextGrid = document.createDocumentFragment();
     if (visiblePlans.length === 0 && orderedPlans.length > 0) {
       const empty = document.createElement('div');
       empty.className = 'empty-hidden-prompt';
       const hiddenCount = orderedPlans.filter((p) => p.hidden).length;
-      empty.innerHTML = `<span>首页没有可显示的卡片：都已停用或隐藏</span>
+      empty.innerHTML = `<span>${tr('首页没有可显示的卡片：都已停用或隐藏')}</span>
         <span class="empty-hidden-actions">
-          ${hiddenCount > 0 ? '<button type="button" class="secondary-btn" id="emptyUnhideAllBtn">全部恢复显示</button>' : ''}
-          <button type="button" class="secondary-btn" id="emptyOpenSettingsBtn">在设置里管理</button>
+          ${hiddenCount > 0 ? `<button type="button" class="secondary-btn" id="emptyUnhideAllBtn">${tr('全部恢复显示')}</button>` : ''}
+          <button type="button" class="secondary-btn" id="emptyOpenSettingsBtn">${tr('在设置里管理')}</button>
         </span>`;
       nextGrid.appendChild(empty);
       empty.querySelector('#emptyUnhideAllBtn')?.addEventListener('click', () => {
@@ -3851,7 +3859,7 @@ async function render(force = false) {
     if (generation !== renderGeneration) return;
     document.getElementById('connectionState').className = 'connection disconnected';
     document.getElementById('connectionState').innerHTML = '<i></i> offline';
-    document.getElementById('generatedAt').textContent = '无法连接本地 daemon';
+    document.getElementById('generatedAt').textContent = tr('无法连接本地 daemon');
     document.getElementById('buildIdentity').textContent = '';
     showToast(error.message, true);
   }
@@ -3904,7 +3912,7 @@ document.getElementById('resetOrder')?.addEventListener('click', () => {
 function renderStartupToggle(enabled) {
   launchOnStartupEnabled = enabled;
   const btn = document.getElementById('startupToggle');
-  btn.innerHTML = '<i></i>开机自启';
+  btn.innerHTML = `<i></i>${tr('开机自启')}`;
   btn.hidden = false;
   btn.setAttribute('aria-pressed', String(enabled));
   btn.classList.toggle('on', enabled);
@@ -3933,8 +3941,8 @@ document.getElementById('startupToggle')?.addEventListener('click', async (event
     });
     renderStartupToggle(result.enabled);
     showToast(next
-      ? '开机自启已开启：已注册登录项与后台守护，页面会短暂重连'
-      : '开机自启已关闭：注销/重启后不再自动启动，当前服务继续运行');
+      ? tr('开机自启已开启：已注册登录项与后台守护，页面会短暂重连')
+      : tr('开机自启已关闭：注销/重启后不再自动启动，当前服务继续运行'));
     if (next) {
       // 开启会让 daemon 在 launchd 下重启接管，连接短暂中断，稍后重连刷新
       setTimeout(() => { void render(); void loadStartupSettings(); }, 2500);
@@ -4147,10 +4155,10 @@ async function refreshSettings() {
 
 // ── 额度告警(INV-922)────────────────────────────────────────────
 const NOTIFIER_TEXT = {
-  authorized: '菜单栏 app 已获得通知权限',
-  denied: '通知权限被拒绝：告警不会弹出，请在 系统设置 › 通知 › planofplan 中允许',
-  not_determined: '菜单栏 app 尚未请求通知权限',
-  unavailable: '菜单栏 app 无法使用系统通知',
+  authorized: tr('菜单栏 app 已获得通知权限'),
+  denied: tr('通知权限被拒绝：告警不会弹出，请在 系统设置 › 通知 › planofplan 中允许'),
+  not_determined: tr('菜单栏 app 尚未请求通知权限'),
+  unavailable: tr('菜单栏 app 无法使用系统通知'),
 };
 
 async function refreshAlertSettings() {
@@ -4169,12 +4177,12 @@ async function refreshAlertSettings() {
   if (hint) {
     hint.textContent = data.notifier
       ? (NOTIFIER_TEXT[data.notifier.status] || data.notifier.status)
-      : '尚未收到菜单栏 app 的状态：未运行菜单栏 app 时不会弹出通知';
+      : tr('尚未收到菜单栏 app 的状态：未运行菜单栏 app 时不会弹出通知');
   }
   const list = document.getElementById('alertRecentList');
   if (list) {
     list.innerHTML = (data.recent || []).slice(0, 5).map((alert) => (
-      `<div>${escapeHtml(new Date(alert.createdAt).toLocaleString('zh-CN', { hour12: false }))} · ${escapeHtml(alert.message)}${alert.deliveredAt ? '' : '(待通知)'}</div>`
+      `<div>${escapeHtml(new Date(alert.createdAt).toLocaleString(UI_LOCALE, { hour12: false }))} · ${escapeHtml(trServer(alert.message))}${alert.deliveredAt ? '' : tr('(待通知)')}</div>`
     )).join('');
   }
 }
@@ -4189,10 +4197,10 @@ document.getElementById('saveAlertsBtn')?.addEventListener('click', async () => 
       method: 'PUT', headers: { 'content-type': 'application/json' },
       body: JSON.stringify({ usagePercent: read('alertUsageInput'), balance: read('alertBalanceInput') }),
     });
-    showToast('额度告警阈值已保存');
+    showToast(tr('额度告警阈值已保存'));
     void refreshAlertSettings();
   } catch (error) {
-    showToast(`保存失败:${error.message}`, true);
+    showToast(tr`保存失败:${error.message}`, true);
   }
 });
 
@@ -4201,7 +4209,7 @@ function renderSettings() {
   const result = () => document.getElementById('settingsResult');
   if (!listEl) return;
   if (!latestSettings) {
-    listEl.innerHTML = '<div class="muted">配置读取失败</div>';
+    listEl.innerHTML = `<div class="muted">${tr('配置读取失败')}</div>`;
     return;
   }
   const { config, llm, overview } = latestSettings;
@@ -4232,42 +4240,42 @@ function renderSettings() {
     const isHidden = hiddenSlugs.has(plan.slug);
     void llm;
     const credBadge = plan.credRef
-      ? `<i class="settings-cred settings-cred-set">${lumenIcon('check')} 专属凭据</i>`
+      ? `<i class="settings-cred settings-cred-set">${lumenIcon('check')} ${tr('专属凭据')}</i>`
       : auth === 'auto' || auth === 'manual'
-        ? `<i class="settings-cred settings-cred-set" title="${escapeHtml(rt?.credentialHint || '自动检测已找到凭据')}">${lumenIcon('check')} 自动检测</i>`
+        ? `<i class="settings-cred settings-cred-set" title="${escapeHtml(trServer(rt?.credentialHint) || tr('自动检测已找到凭据'))}">${lumenIcon('check')} ${tr('自动检测')}</i>`
         : auth === 'missing'
-          ? `<i class="settings-cred settings-cred-bad">${lumenIcon('close')} 无凭据</i>`
+          ? `<i class="settings-cred settings-cred-bad">${lumenIcon('close')} ${tr('无凭据')}</i>`
           : auth === 'invalid'
-            ? `<i class="settings-cred settings-cred-bad">${lumenIcon('alert')} 凭据失效</i>`
-            : '<i class="settings-cred" title="尚未抓取验证">? 未验证</i>';
+            ? `<i class="settings-cred settings-cred-bad">${lumenIcon('alert')} ${tr('凭据失效')}</i>`
+            : `<i class="settings-cred" title="${tr('尚未抓取验证')}">${tr('? 未验证')}</i>`;
     const fetchBadge = rt?.lastError
-      ? `<i class="settings-cred settings-cred-bad" title="${escapeHtml(String(rt.lastError).slice(0, 120))}">${lumenIcon('close')} 抓取失败</i>`
+      ? `<i class="settings-cred settings-cred-bad" title="${escapeHtml(trServer(String(rt.lastError)).slice(0, 120))}">${lumenIcon('close')} ${tr('抓取失败')}</i>`
       : rt?.lastFetchedAt
-        ? `<i class="settings-cred settings-cred-set" title="${fmtTime(rt.lastFetchedAt, true)}">${lumenIcon('check')} ${fmtAgo(rt.lastFetchedAt, Date.now())}抓取</i>`
-        : '<i class="settings-cred">未抓取</i>';
+        ? `<i class="settings-cred settings-cred-set" title="${fmtTime(rt.lastFetchedAt, true)}">${lumenIcon('check')} ${tr`${fmtAgo(rt.lastFetchedAt, Date.now())}抓取`}</i>`
+        : `<i class="settings-cred">${tr('未抓取')}</i>`;
     const hiddenBadge = isHidden
-      ? '<i class="settings-cred settings-cred-off" title="首页与菜单栏都不显示；轮询照常">○ 已隐藏</i>'
+      ? `<i class="settings-cred settings-cred-off" title="${tr('首页与菜单栏都不显示；轮询照常')}">${tr('○ 已隐藏')}</i>`
       : '';
     return `
     <div class="attr-row settings-plan-row" data-plan-slug="${escapeHtml(plan.slug)}">
       <span class="attr-path">${escapeHtml(plan.name)} <span class="muted">${escapeHtml(plan.slug)}</span></span>
       <span class="settings-plan-badges">
         <i class="settings-adapter">${escapeHtml(plan.adapter)}</i>
-        ${plan.enabled ? '<i class="settings-cred settings-cred-on">● 启用</i>' : '<i class="settings-cred settings-cred-off">○ 已停用</i>'}
+        ${plan.enabled ? `<i class="settings-cred settings-cred-on">${tr('● 启用')}</i>` : `<i class="settings-cred settings-cred-off">${tr('○ 已停用')}</i>`}
         ${hiddenBadge}
         ${credBadge}
         ${fetchBadge}
       </span>
       <span class="settings-plan-actions">
-        ${plan.enabled ? `<button type="button" class="secondary-btn" data-toggle-hide="${escapeHtml(plan.slug)}">${isHidden ? '恢复显示' : '隐藏'}</button>` : ''}
-        <button type="button" class="secondary-btn" data-auth-plan="${escapeHtml(plan.slug)}">${plan.credRef ? '换 key' : '配 key'}</button>
-        <button type="button" class="secondary-btn" data-toggle-plan="${escapeHtml(plan.slug)}" data-enabled="${plan.enabled ? '1' : '0'}">${plan.enabled ? '停用' : '启用'}</button>
-        <button type="button" class="secondary-btn" data-del-plan="${escapeHtml(plan.slug)}">删除</button>
+        ${plan.enabled ? `<button type="button" class="secondary-btn" data-toggle-hide="${escapeHtml(plan.slug)}">${isHidden ? tr('恢复显示') : tr('隐藏')}</button>` : ''}
+        <button type="button" class="secondary-btn" data-auth-plan="${escapeHtml(plan.slug)}">${plan.credRef ? tr('换 key') : tr('配 key')}</button>
+        <button type="button" class="secondary-btn" data-toggle-plan="${escapeHtml(plan.slug)}" data-enabled="${plan.enabled ? '1' : '0'}">${plan.enabled ? tr('停用') : tr('启用')}</button>
+        <button type="button" class="secondary-btn" data-del-plan="${escapeHtml(plan.slug)}">${tr('删除')}</button>
       </span>
     </div>
   `;
   }).join('');
-  listEl.innerHTML = rows || '<div class="muted">还没有 plan</div>';
+  listEl.innerHTML = rows || `<div class="muted">${tr('还没有 plan')}</div>`;
   listEl.querySelectorAll('[data-toggle-hide]').forEach((btn) => {
     btn.addEventListener('click', () => {
       const slug = btn.getAttribute('data-toggle-hide');
@@ -4306,13 +4314,13 @@ function renderSettings() {
     btn.addEventListener('click', async () => {
       const slug = btn.getAttribute('data-del-plan');
       // 删除 = 整个项删除:首页、菜单栏、轮询、配置里都不再有
-      if (!confirm(`删除 plan ${slug}？会从首页、菜单栏和轮询里一并移除，之后可在本页重新添加。`)) return;
+      if (!confirm(tr`删除 plan ${slug}？会从首页、菜单栏和轮询里一并移除，之后可在本页重新添加。`)) return;
       try {
         await request(`/api/config/plans/${encodeURIComponent(slug)}`, { method: 'DELETE' });
-        result().textContent = `${slug} 已删除`;
+        result().textContent = tr`${slug} 已删除`;
         void refreshSettings();
         refreshHome();
-      } catch (error) { result().textContent = `失败:${error.message}`; }
+      } catch (error) { result().textContent = tr`失败:${error.message}`; }
     });
   });
 
@@ -4322,14 +4330,14 @@ function renderSettings() {
   }
   const providerSel = document.getElementById('settingsLlmProvider');
   if (providerSel) {
-    providerSel.innerHTML = '<option value="">关闭</option>' + (llm.providers || []).map((p) => (
-      `<option value="${escapeHtml(p.id)}"${llm.llm?.provider === p.id ? ' selected' : ''}>${escapeHtml(p.label)}${p.hasKey ? '' : '(无 key)'}</option>`
+    providerSel.innerHTML = `<option value="">${tr('关闭')}</option>` + (llm.providers || []).map((p) => (
+      `<option value="${escapeHtml(p.id)}"${llm.llm?.provider === p.id ? ' selected' : ''}>${escapeHtml(p.label)}${p.hasKey ? '' : tr('(无 key)')}</option>`
     )).join('');
   }
   const modelInput = document.getElementById('settingsLlmModel');
   if (modelInput && document.activeElement !== modelInput) modelInput.value = llm.llm?.model || '';
   const hint = document.getElementById('settingsLlmHint');
-  if (hint) hint.textContent = llm.llm?.provider ? `当前:${llm.llm.provider} · ${llm.llm.model || '(默认模型)'}` : '未启用';
+  if (hint) hint.textContent = llm.llm?.provider ? tr`当前:${llm.llm.provider} · ${llm.llm.model || tr('(默认模型)')}` : tr('未启用');
 }
 
 document.getElementById('planKeyClose')?.addEventListener('click', () => {
@@ -4340,7 +4348,7 @@ document.getElementById('planKeyForm')?.addEventListener('submit', async (event)
   const form = event.currentTarget;
   const slug = form.dataset.slug;
   const key = form.querySelector('input[name=apiKey]').value.trim();
-  if (!key) { showToast('请先粘贴 API key', true); return; }
+  if (!key) { showToast(tr('请先粘贴 API key'), true); return; }
   await savePlanKey(slug, key);
 });
 document.getElementById('planKeyAuto')?.addEventListener('click', async () => {
@@ -4354,10 +4362,10 @@ async function savePlanKey(slug, key) {
       body: JSON.stringify({ key }),
     });
     document.getElementById('planKeyDialog')?.close();
-    showToast(key ? `${slug} 专属凭据已保存` : `${slug} 已回退自动检测`);
+    showToast(key ? tr`${slug} 专属凭据已保存` : tr`${slug} 已回退自动检测`);
     void refreshSettings();
   } catch (error) {
-    showToast(`保存失败:${error.message}`, true);
+    showToast(tr`保存失败:${error.message}`, true);
   }
 }
 
@@ -4365,16 +4373,16 @@ document.getElementById('addPlanBtn')?.addEventListener('click', async () => {
   const slug = document.getElementById('newPlanSlug')?.value?.trim();
   const adapter = document.getElementById('newPlanAdapter')?.value;
   const result = () => document.getElementById('settingsResult');
-  if (!slug) { result().textContent = 'slug 必填'; return; }
+  if (!slug) { result().textContent = tr('slug 必填'); return; }
   try {
     await request('/api/config/plans', {
       method: 'PUT', headers: { 'content-type': 'application/json' },
       body: JSON.stringify({ slug, adapter, name: slug }),
     });
-    result().textContent = `${slug} 已添加,点「配 key」绑定账号凭据`;
+    result().textContent = tr`${slug} 已添加,点「配 key」绑定账号凭据`;
     document.getElementById('newPlanSlug').value = '';
     void refreshSettings();
-  } catch (error) { result().textContent = `失败:${error.message}`; }
+  } catch (error) { result().textContent = tr`失败:${error.message}`; }
 });
 
 document.getElementById('saveLlmBtn')?.addEventListener('click', async () => {
@@ -4386,9 +4394,9 @@ document.getElementById('saveLlmBtn')?.addEventListener('click', async () => {
       method: 'POST', headers: { 'content-type': 'application/json' },
       body: JSON.stringify({ provider, model }),
     });
-    result().textContent = 'LLM 配置已保存';
+    result().textContent = tr('LLM 配置已保存');
     void refreshSettings();
-  } catch (error) { result().textContent = `失败:${error.message}`; }
+  } catch (error) { result().textContent = tr`失败:${error.message}`; }
 });
 
 // ── 接入 Agent (MCP)：复制按钮 + 一键安装 deeplink（INV-467）────────
@@ -4423,11 +4431,11 @@ function bindMcpSection() {
       const text = snippets[kind] ?? snippets.url;
       try {
         await navigator.clipboard.writeText(text);
-        flash(button, '已复制');
-        if (hint) hint.textContent = '已复制到剪贴板,粘贴到对应客户端配置即可';
+        flash(button, tr('已复制'));
+        if (hint) hint.textContent = tr('已复制到剪贴板,粘贴到对应客户端配置即可');
       } catch {
         // 非 https/老浏览器的 clipboard 降级:弹原生 prompt 让用户手动复制
-        window.prompt('复制以下配置:', text);
+        window.prompt(tr('复制以下配置:'), text);
       }
     });
   });
@@ -4441,7 +4449,7 @@ function bindMcpSection() {
         // VS Code: vscode:mcp/install 携带 urlencoded 配置 JSON
         : `vscode:mcp/install?${encodeURIComponent(JSON.stringify({ name: 'planofplan', server: { type: 'http', url: snippets.endpoint } }))}`;
       window.location.href = link;
-      if (hint) hint.textContent = '已请求唤起客户端,请在客户端弹窗中确认安装';
+      if (hint) hint.textContent = tr('已请求唤起客户端,请在客户端弹窗中确认安装');
     });
   });
 }
@@ -4530,10 +4538,10 @@ function finishUsageScan(state) {
   const btn = document.getElementById('usageScanBtn');
   if (btn) {
     btn.disabled = false;
-    btn.textContent = '扫描本地日志';
+    btn.textContent = tr('扫描本地日志');
   }
-  if (state === 'error') showToast('本地日志扫描失败，请查看 Usage 提示。', true);
-  else showToast('本地日志扫描完成，Usage & Spend 已更新。');
+  if (state === 'error') showToast(tr('本地日志扫描失败，请查看 Usage 提示。'), true);
+  else showToast(tr('本地日志扫描完成，Usage & Spend 已更新。'));
 }
 
 async function pollUsageScan(days) {
@@ -4558,7 +4566,7 @@ document.getElementById('usageScanBtn')?.addEventListener('click', async () => {
   const days = document.getElementById('usageDays')?.value || '30';
   stopUsageScanPolling();
   btn.disabled = true;
-  btn.textContent = '扫描中…';
+  btn.textContent = tr('扫描中…');
   try {
     const report = await request(`/api/usage?days=${encodeURIComponent(days)}&refresh=1`);
     latestUsage = report;
