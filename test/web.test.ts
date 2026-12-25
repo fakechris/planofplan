@@ -83,6 +83,31 @@ describe('Lumen 设计规范', () => {
     expect(appJs).toContain('localStorage.setItem(THEME_KEY, next)');
   });
 
+  test('首屏主题:先用保存过的选择,没有就跟随系统', () => {
+    const boot = html.match(/<script>([\s\S]*?)<\/script>/)![1]!;
+    const first = (saved: string | null, systemDark: boolean) => {
+      const dataset = { theme: '' };
+      new Function('localStorage', 'matchMedia', 'document', boot)(
+        { getItem: () => { if (saved === 'blocked') throw new Error('storage disabled'); return saved; } },
+        () => ({ matches: systemDark }),
+        { documentElement: { dataset } },
+      );
+      return dataset.theme;
+    };
+    expect(first(null, true)).toBe('dark');
+    expect(first(null, false)).toBe('light');
+    expect(first('light', true)).toBe('light');
+    expect(first('dark', false)).toBe('dark');
+    expect(first('blocked', true)).toBe('dark');
+  });
+
+  test('圆角来自 token,动效不移动元素', () => {
+    const components = css.slice(css.indexOf('── buttons'));
+    // 2–3px 只用于图例色块和细进度条
+    expect([...components.matchAll(/border-radius:\s*([4-9]|1\d)px/g)].map((match) => match[0])).toEqual([]);
+    expect(css).not.toMatch(/transition:[^;]*transform|translate[XY]?\(|scale\(/);
+  });
+
   test('样式表声明的字体文件都随页面提供', () => {
     const urls = [...css.matchAll(/url\('(\/fonts\/[^']+)'\)/g)].map((match) => match[1]!);
     expect(urls.length).toBeGreaterThan(0);
