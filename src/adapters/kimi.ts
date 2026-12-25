@@ -9,7 +9,7 @@
  *   ③ 网页会话 kimi-auth（KIMI_AUTH_TOKEN env / kimi-desktop / Chromium 系明文 / Firefox）：
  *      周/5h 走 POST GetUsages(FEATURE_CODING)，月走 GetSubscriptionStats
  * - 三档限额：
- *   ① 7 天周额度：usage（limit=100）
+ *   ① 7 天周额度：usage（limit=100；2026-12-24 起无 used，用 remaining 反推）
  *   ② 5h 滑动窗口：limits[0].detail（limit/remaining，无 used；用 remaining 反推）
  *   ③ 月额度（共享订阅池）：不在 usages API（totalQuota 为空占位 {}），仅网页会话
  *      GetSubscriptionStats → subscriptionBalance.amountUsedRatio（0-1 ×100）+ expireTime
@@ -259,7 +259,10 @@ export function normalizeKimi(raw: unknown): QuotaWindow[] {
   const usage = root.usage;
   if (usage && typeof usage === 'object') {
     const total = toNum(usage.limit);
-    const used = toNum(usage.used);
+    // 实测（2026-12-24）：周额度也不再带 used，只剩 limit + remaining（与 5h 同形）→ 同样用 remaining 反推
+    const remaining = toNum(usage.remaining);
+    const used =
+      toNum(usage.used) ?? (total != null && remaining != null ? total - remaining : null);
     if (total != null && total > 0 && used != null) {
       windows.push({
         window: 'weekly',

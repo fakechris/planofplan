@@ -71,6 +71,40 @@ describe('normalizeKimi', () => {
     expect(five.resetAt).toBe(Date.parse('2026-08-18T09:03:40Z'));
   });
 
+  test('实测（2026-12-24）：周额度 usage 也只剩 limit+remaining（无 used）→ 同样用 remaining 反推', () => {
+    // INV-3565：上游去掉 usage.used 后周额度窗口被静默丢弃，weekly 自 12-23 起停更
+    const raw = {
+      usage: { limit: '100', remaining: '93', resetTime: '2026-12-25T02:03:40Z' },
+      limits: [
+        {
+          window: { duration: 300, timeUnit: 'TIME_UNIT_MINUTE' },
+          detail: { limit: '100', remaining: '100', resetTime: '2026-12-25T03:03:40Z' },
+        },
+      ],
+    };
+    const windows = normalizeKimi(raw);
+    expect(windows.map((w) => w.window)).toEqual(['weekly', 'rolling_5h']);
+    const weekly = windows[0]!;
+    expect(weekly.used).toBe(7);
+    expect(weekly.total).toBe(100);
+    expect(weekly.percentage).toBe(7);
+    expect(weekly.unit).toBe('requests');
+    expect(weekly.resetAt).toBe(Date.parse('2026-12-25T02:03:40Z'));
+  });
+
+  test('周额度只有 limit（无 used 也无 remaining）→ 不产出 weekly，5h 照常', () => {
+    const raw = {
+      usage: { limit: '100' },
+      limits: [
+        {
+          window: { duration: 300 },
+          detail: { limit: '100', remaining: '40', resetTime: '2026-12-25T03:03:40Z' },
+        },
+      ],
+    };
+    expect(normalizeKimi(raw).map((w) => w.window)).toEqual(['rolling_5h']);
+  });
+
   test('数字类型值也能解析', () => {
     const raw = {
       usage: { limit: 1024, used: 512, resetTime: '2026-01-09T00:00:00Z' },
@@ -400,6 +434,49 @@ describe('Kimi CodexBar web request compatibility', () => {
       if (previousHome == null) delete process.env.KIMI_CODE_HOME;
       else process.env.KIMI_CODE_HOME = previousHome;
       await Bun.$`rm -rf ${home}`.quiet();
+    }
+  });
+
+  test('实测（2026-12-24）网页路径 GetUsages 的 detail 同样无 used → weekly 照常产出', async () => {
+    // INV-3565：网页会话兜底走的是同一个 normalizeKimi，形状与 CLI /coding/v1/usages 一致
+    const header = Buffer.from(JSON.stringify({ alg: 'none', typ: 'JWT' })).toString('base64url');
+    const token = `${header}.${Buffer.from(JSON.stringify({ ssid: 'browser-session' })).toString('base64url')}.sig`;
+    const previousFetch = globalThis.fetch;
+    globalThis.fetch = (async (input: string | Request | URL, init?: RequestInit) => {
+      const request = input instanceof Request ? new Request(input, init) : new Request(input.toString(), init);
+      if (new URL(request.url).pathname.endsWith('/GetUsages')) {
+        return Response.json({
+          usages: [
+            {
+              scope: 'FEATURE_CODING',
+              detail: { limit: '100', remaining: '88', resetTime: '2026-12-25T02:03:40Z' },
+              limits: [
+                {
+                  window: { duration: 300, timeUnit: 'TIME_UNIT_MINUTE' },
+                  detail: { limit: '100', remaining: '55', resetTime: '2026-12-25T03:03:40Z' },
+                },
+              ],
+            },
+          ],
+          totalQuota: { limit: '100', used: '18', remaining: '82' },
+        });
+      }
+      return new Response(null, { status: 401 });
+    }) as typeof fetch;
+    try {
+      const windows = await kimiAdapter.fetchUsage(
+        {
+          plan: { ...DEFAULT_PLANS.find((plan) => plan.slug === 'kimi')!, extra: {} },
+          now: Date.now,
+          log: () => {},
+        },
+        { kind: 'bearer', value: token, source: 'web', cookie: null },
+      );
+      expect(windows.map((window) => window.window)).toEqual(['weekly', 'rolling_5h']);
+      expect(windows[0]).toMatchObject({ used: 12, total: 100, percentage: 12 });
+      expect(windows[1]).toMatchObject({ used: 45, total: 100, percentage: 45 });
+    } finally {
+      globalThis.fetch = previousFetch;
     }
   });
 });

@@ -432,7 +432,7 @@ Factory Droid、Antigravity、OpenCode、Amp、WorkBuddy、豆包（DoubaoWork�
 - Bun fetch 不读取 shell 的 HTTP(S)_PROXY；需要代理的 provider 请用上文「出站代理」按 provider 配置
 - Kimi 月限额仅网页会话可取：menubar 会按 provider 自动读取所选浏览器；遵循 CodexBar 的 `desktopAuthToken()`/`importSession().authToken` 会话导入，不以 JWT `exp` 单独判断网页是否登出。Keychain 结果与 token 只在内存缓存，不遍历、不重复授权
 - Kimi CLI access_token 只有 15 分钟有效期：按 onWatch 规则在过期时自动调用 `auth.kimi.com/api/oauth/token`，并把轮换后的 access/refresh token 安全写回原 `kimi-code.json`；设 `KIMI_USE_REFRESH=0` 可关闭
-- Kimi 周额度接口按 100 计（97/100 = 剩余 3%）；5h 窗口接口无 used 字段，用 remaining 反推
+- Kimi 周额度接口按 100 计（97/100 = 剩余 3%）；周额度与 5h 窗口接口都不带 used 字段（周额度自 2026-12 起也去掉了），统一用 remaining 反推
 - 默认只监听回环地址、无鉴权；远程访问必须同时设 `PLANOFPLAN_BIND` + `PLANOFPLAN_TOKEN`（见上文）
 - GitHub Release 只附源码（不附 macOS app 二进制）：app 签名依赖本机自签证书 `Lumen Local Codesign`，需要在本机 `bun run menubar:build`；CLI 已通过 npm 发布为 `@lumenopen/planofplan`（需 Bun `>= 1.2`）
 - UI 的启停/授权开关写 db，重启后以 config.json 为准（文档见设计 §8）
