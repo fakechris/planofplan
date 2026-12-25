@@ -34,6 +34,8 @@ import { spawnSelf } from './spawn.ts';
 import { ScanQueue } from './scan-queue.ts';
 import { registerMessageEvidenceRoutes } from './message-evidence.ts';
 import { checkQuotaAlerts, DEFAULT_ALERT_SETTINGS } from './quota-alerts.ts';
+import { buildQuotaHistory, DAY_MS, parseQuotaHistoryBucketMs, parseQuotaHistoryDays } from './quota-history.ts';
+import { snapshotRetentionDays } from './db.ts';
 
 // In dev (bun src/cli.ts), import.meta.dir points at src/ and ../web = repo/web.
 // In a bun build --compile binary, import.meta.dir resolves to the executable's
@@ -443,6 +445,40 @@ export function createServer(store: Store, scheduler: Scheduler, cfg: AppConfig,
     const since = Date.now() - days * 86_400_000;
     const rows = store.history(slug, window, since);
     return c.json({ slug, window, days, rows });
+  });
+
+  // 配额历史（INV-3564）：按 plan × 窗口在 SQL 内按桶聚合，供卡片折线图使用。
+  // 与上面回原始行的 /api/plans/:slug/history 并存，不改它的响应结构。
+  app.get('/api/quota/history', async (c) => {
+    // 上限就是快照保留期：再往前的快照早被 prune 掉了，放开只会多查一段空范围
+    const days = parseQuotaHistoryDays(c.req.query('days'), snapshotRetentionDays());
+    const to = Date.now();
+    const from = to - days * DAY_MS;
+    const bucketMs = parseQuotaHistoryBucketMs(c.req.query('bucket'), to - from);
+    if (bucketMs == null) {
+      return c.json({ ok: false, error: `invalid bucket: ${c.req.query('bucket')} (minutes, at least 1)` }, 400);
+    }
+    // 逗号分隔的列表；只剩分隔符或空白（`plans=,`）等同没传，而不是「一个都不匹配」
+    const split = (value: string | undefined): string[] | null => {
+      const items = value?.split(',').map((item) => item.trim()).filter(Boolean) ?? [];
+      return items.length > 0 ? items : null;
+    };
+    const slugs = split(c.req.query('plans'));
+    // 轮询间隔取库里的 plan：调度器就是按它轮询的，gapMs 要跟实际采样密度对得上。
+    // 显式点名的 plan 不存在要报出来；缺省列表（已启用的 plan）里没入库的跳过。
+    const plans: PlanConfig[] = [];
+    for (const slug of slugs ?? cfg.plans.filter((plan) => plan.enabled).map((plan) => plan.slug)) {
+      const plan = store.getPlan(slug);
+      if (!plan && slugs) return c.json({ ok: false, error: `unknown plan: ${slug}` }, 404);
+      if (plan) plans.push(plan);
+    }
+    const series = await buildQuotaHistory(store, plans, {
+      since: from,
+      until: to,
+      bucketMs,
+      windows: split(c.req.query('windows')),
+    });
+    return c.json({ from, to, bucketMs, days, series });
   });
 
   app.get('/api/usage', (c) => {

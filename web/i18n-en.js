@@ -163,6 +163,23 @@ const EN_TEXT = {
   '{0} 将使用环境变量': '{0} will use the environment variable',
   '{0} 已刷新': '{0} refreshed',
 
+  // 额度页:卡片里的历史走势
+  '历史走势': 'History',
+  '收起历史': 'Hide history',
+  '{0} 配额历史': '{0} quota history',
+  '历史范围': 'History range',
+  '24 小时': '24 hours',
+  '{0} 天': '{0} days',
+  '{0} 分钟一桶': '{0} {0|minute|minutes} per bucket',
+  '{0} 小时一桶': '{0} {0|hour|hours} per bucket',
+  '{0} 天一桶': '{0} {0|day|days} per bucket',
+  '末值 {0} · 最高 {1}': 'Last {0} · Peak {1}',
+  '{0} · 均值 {1} · {2}–{3}': '{0} · avg {1} · {2}–{3}',
+  '这段时间没有可画的数据：窗口没有百分比，或还没采到':
+    'No data to chart for this range: the windows have no percentage, or nothing has been sampled yet',
+  '刷新失败，显示的是{0}：{1}': 'Refresh failed; showing data from {0}: {1}',
+  '切换到「{0}」失败，显示的是「{1}」{2}的数据：{3}': 'Could not switch to {0}; still showing {1} data from {2}: {3}',
+
   // ── 额度页:provider 设置弹窗 ──
   '关闭设置': 'Close settings',
   '优先使用 FACTORY_API_KEY 或 <code>~/.factory/.env</code>。也可在 Factory API keys 页面创建 key。':

@@ -75,6 +75,21 @@ export interface QuotaForecast {
   reason: string;
 }
 
+/** 配额历史的一个聚合点（INV-3564）：[桶起点 ms, 均值, 最小, 最大, 样本数]。 */
+export type QuotaHistoryPoint = [number, number, number, number, number];
+
+/** 一个 plan 在一个窗口上的历史序列：快照按桶聚合，只含 percentage 非空的样本。 */
+export interface QuotaHistorySeries {
+  plan: string;
+  window: string;
+  label: string | null;
+  unit: string;
+  /** 相邻两点间隔超过它即为数据空洞（轮询失败、休眠、停用），折线应断开而不是插值。 */
+  gapMs: number;
+  /** 按时间升序；没有样本的桶不出现。 */
+  points: QuotaHistoryPoint[];
+}
+
 /** 每 plan 的静态配置（config.json / db plans 表） */
 export interface PlanConfig {
   slug: string;

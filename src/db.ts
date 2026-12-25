@@ -8,6 +8,7 @@ import type {
   PlanStateRow,
   Project,
   QuotaWindow,
+  QuotaHistorySeries,
   PlanFileRecord,
   PlanSection,
   PlanSnapshotRecord,
@@ -68,6 +69,26 @@ export const UPDATED_AT_RECONCILE_STATE_PATH = '__reconcile_drifted_updated_at_v
 
 /** 稳定窗口键：跨批次语义稳定，可安全粘性沿用（latestStickyByPlan 只回填这些键）。 */
 const STABLE_SNAPSHOT_WINDOWS = ['rolling_5h', 'weekly', 'monthly', 'requests', 'credits_period'] as const;
+
+/** 窗口展示等级：5h → 周 → 月 → 请求数 → 周期额度 → 自定义（standard_* / core_* 车道再按 5h/周/月细分）。
+ *  卡片的窗口顺序（latestByPlan / latestAll）与历史接口的序列顺序（snapshotWindows）共用它，两处不会走散。 */
+const SNAPSHOT_WINDOW_RANK_SQL = `CASE
+    WHEN window = 'rolling_5h' OR window LIKE 'standard_%' THEN 10
+    WHEN window LIKE 'core_%' OR window = 'weekly' THEN 20
+    WHEN window = 'monthly' THEN 30
+    WHEN window = 'requests' THEN 40
+    WHEN window = 'credits_period' THEN 50
+    ELSE 100
+  END,
+  CASE
+    WHEN window = 'rolling_5h' OR window LIKE '%_5h' THEN 10
+    WHEN window = 'weekly' OR window LIKE '%_weekly' THEN 20
+    WHEN window = 'monthly' OR window LIKE '%_monthly' THEN 30
+    ELSE 100
+  END`;
+
+/** 窗口展示顺序：先按等级，同级按窗口名，再按标签。 */
+const SNAPSHOT_WINDOW_ORDER_SQL = `${SNAPSHOT_WINDOW_RANK_SQL}, window, label`;
 
 /** 存量脱敏回填的完成哨兵(INV-898);sessions.ts 的孤儿水位清理必须跳过它。 */
 export const REDACT_BACKFILL_STATE_PATH = '__redact_backfill_v1__';
@@ -509,6 +530,11 @@ interface SnapshotRow {
   note: string | null;
 }
 
+/** 百分比保留两位小数：AVG 会带浮点尾巴，与 rowToWindow 的钳制口径一致。 */
+function round2(value: number): number {
+  return Math.round(value * 100) / 100;
+}
+
 function rowToWindow(r: SnapshotRow): QuotaWindow {
   return {
     window: r.window,
@@ -518,9 +544,7 @@ function rowToWindow(r: SnapshotRow): QuotaWindow {
     unit: r.unit as QuotaWindow['unit'],
     // 历史 snapshots 里可能保留 8.799999999999999 之类的浮点尾巴，渲染前统一
     // 钳到 [0, 100] 并保留两位小数。
-    percentage: r.percentage == null
-      ? null
-      : Math.round(Math.max(0, Math.min(100, r.percentage)) * 100) / 100,
+    percentage: r.percentage == null ? null : round2(Math.max(0, Math.min(100, r.percentage))),
     resetAt: r.reset_at,
     note: r.note,
     fetchedAt: r.fetched_at,
@@ -1524,22 +1548,7 @@ export class Store {
              ORDER BY fetched_at DESC, id DESC
            ) rn
            FROM snapshots s WHERE plan_id = ?${batchFilter}
-         ) WHERE rn = 1 ORDER BY
-           CASE
-             WHEN window = 'rolling_5h' OR window LIKE 'standard_%' THEN 10
-             WHEN window LIKE 'core_%' OR window = 'weekly' THEN 20
-             WHEN window = 'monthly' THEN 30
-             WHEN window = 'requests' THEN 40
-             WHEN window = 'credits_period' THEN 50
-             ELSE 100
-           END,
-           CASE
-             WHEN window = 'rolling_5h' OR window LIKE '%_5h' THEN 10
-             WHEN window = 'weekly' OR window LIKE '%_weekly' THEN 20
-             WHEN window = 'monthly' OR window LIKE '%_monthly' THEN 30
-             ELSE 100
-           END,
-           window, label`,
+         ) WHERE rn = 1 ORDER BY ${SNAPSHOT_WINDOW_ORDER_SQL}`,
       )
       .all(...(latestBatchOnly ? [planId, latestFetchedAt] : [planId])) as SnapshotRow[];
     return rows.map(rowToWindow);
@@ -1584,22 +1593,7 @@ export class Store {
            ) rn
            FROM snapshots s
          ) WHERE rn = 1 ORDER BY
-           plan_id,
-           CASE
-             WHEN window = 'rolling_5h' OR window LIKE 'standard_%' THEN 10
-             WHEN window LIKE 'core_%' OR window = 'weekly' THEN 20
-             WHEN window = 'monthly' THEN 30
-             WHEN window = 'requests' THEN 40
-             WHEN window = 'credits_period' THEN 50
-             ELSE 100
-           END,
-           CASE
-             WHEN window = 'rolling_5h' OR window LIKE '%_5h' THEN 10
-             WHEN window = 'weekly' OR window LIKE '%_weekly' THEN 20
-             WHEN window = 'monthly' OR window LIKE '%_monthly' THEN 30
-             ELSE 100
-           END,
-           window, label`,
+           plan_id, ${SNAPSHOT_WINDOW_ORDER_SQL}`,
       )
       .all() as SnapshotRow[];
     const map = new Map<string, QuotaWindow[]>();
@@ -1637,6 +1631,77 @@ export class Store {
       )
       .all(...params) as SnapshotRow[];
     return rows.reverse().map(rowToWindow);
+  }
+
+  /**
+   * 配额历史（INV-3564）：一个 plan 在库里有快照的窗口名，按卡片展示顺序排列。
+   * 只扫 idx_snapshots_latest（plan_id, window 就在索引里），不回表；限定了时间范围的
+   * 聚合查询是逐窗口发的（见 quotaHistorySeriesForWindow），这里先给出有哪些窗口。
+   */
+  snapshotWindows(planId: string): string[] {
+    const rows = this.db
+      .query(`SELECT window FROM snapshots WHERE plan_id = ? GROUP BY window ORDER BY ${SNAPSHOT_WINDOW_RANK_SQL}, window`)
+      .all(planId) as Array<{ window: string }>;
+    return rows.map((row) => row.window);
+  }
+
+  /**
+   * 配额历史（INV-3564）：一个窗口在 [since, until) 内 percentage 非空的快照，按桶聚合。
+   * 桶按绝对时间对齐（桶起点是 bucketMs 的整数倍），同一桶在不同请求里始终装同样的样本。
+   * 序列分区同 latestByPlan：稳定窗口合成一条，自定义窗口按 label 各成一条。
+   * 返回的序列不带 gapMs——那取决于 plan 的轮询间隔，由调用方补（见 quota-history.ts）。
+   *
+   * 一次只查一个窗口是有意的：bun:sqlite 是同步的，90 天范围在 10 万行级的窗口上要几百毫秒，
+   * 按 plan 合成一条大查询会让 daemon 的事件循环一次停住两秒以上；逐窗口查，调用方才能在
+   * 两次查询之间让出事件循环。
+   */
+  quotaHistorySeriesForWindow(
+    planId: string,
+    window: string,
+    since: number,
+    until: number,
+    bucketMs: number,
+  ): Array<Omit<QuotaHistorySeries, 'gapMs'>> {
+    // 稳定窗口只按桶分组：标签换过不该把一条线拆成两截，同一个桶也不能出两个点；
+    // 自定义窗口才按 label 各成一条序列。
+    const stable = (STABLE_SNAPSHOT_WINDOWS as readonly string[]).includes(window);
+    const rows = this.db
+      .query(
+        `SELECT ${stable ? 'MAX(label)' : 'label'} AS label, MAX(unit) AS unit,
+                CAST(fetched_at / CAST(? AS INTEGER) AS INTEGER) AS bucket,
+                AVG(percentage) AS avg, MIN(percentage) AS min, MAX(percentage) AS max,
+                COUNT(*) AS samples
+         FROM snapshots
+         WHERE plan_id = ? AND window = ? AND fetched_at >= ? AND fetched_at < ? AND percentage IS NOT NULL
+         GROUP BY ${stable ? 'bucket' : 'label, bucket'}
+         ORDER BY ${stable ? 'bucket ASC' : 'label ASC, bucket ASC'}`,
+      )
+      .all(bucketMs, planId, window, since, until) as Array<{
+      label: string | null;
+      unit: string;
+      bucket: number;
+      avg: number;
+      min: number;
+      max: number;
+      samples: number;
+    }>;
+    const series: Array<Omit<QuotaHistorySeries, 'gapMs'>> = [];
+    let current: Omit<QuotaHistorySeries, 'gapMs'> | null = null;
+    for (const row of rows) {
+      if (!current || (!stable && row.label !== current.label)) {
+        current = { plan: planId, window, label: row.label, unit: row.unit, points: [] };
+        series.push(current);
+      }
+      if (stable) current.label = row.label; // 取最新一个桶的标签，与卡片当前显示一致
+      current.points.push([
+        row.bucket * bucketMs,
+        round2(row.avg),
+        round2(row.min),
+        round2(row.max),
+        row.samples,
+      ]);
+    }
+    return series;
   }
 
   getState(slug: string): PlanStateRow | null {
