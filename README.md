@@ -409,7 +409,7 @@ adapter 接口见 `src/types.ts`。MiniMax 的端点/解析规格出处：CodexB
 | GLM Coding Plan | glm | ⏳ | 自动尝试 z.ai / BigModel quota host，支持 5h/week/MCP；只需在 Dashboard 的 GLM 设置弹窗填写 API key，不需要选择区域 |
 | Claude Code | claude | ✅ | 读 Keychain OAuth；5H / Week / Fable Week（`limits[].weekly_scoped` 解析）；5H 7% / Week 18%（实测） |
 | OpenAI Codex | codex | ✅ | 读 `~/.codex/auth.json`；5H 90%（实测） |
-| Kimi Code | kimi | ✅ | 读 `~/.kimi-code/credentials/kimi-code.json`；按 onWatch 规则自动刷新并写回轮换 token；月限额需 kimi.com 网页登录态 |
+| Kimi Code | kimi | ✅ | 读 `~/.kimi-code/credentials/kimi-code.json`；按 onWatch 规则自动刷新并写回轮换 token；月限额取同一接口的 `usages.limit_month_total`，上游回到旧形状时才需要 kimi.com 网页登录态 |
 | Grok | grok | ✅ | 读 `~/.grok/auth.json`；Credits 95%（实测，8/18 重登后；SuperGrok） |
 | Cursor legacy | cursor | ✅ | 读 `state.vscdb`；legacy 0/500（实测，本月已重置） |
 | Factory Droid | factory | ⏳ | 对齐 CodexBar：API key 走 `/api/billing/limits`，网页会话走 Factory cookie；Standard 5H/Week/Month + legacy Standard/Premium |
@@ -430,7 +430,7 @@ Factory Droid、Antigravity、OpenCode、Amp、WorkBuddy、豆包（DoubaoWork�
 - Factory 可设置 `FACTORY_API_KEY`、`~/.factory/.env` 或运行 `planofplan auth set factory --key <key>`；也可在 `app.factory.ai` 登录后通过 menubar 读取 Safari/Chromium/Firefox 的 Factory session cookie。接口与窗口语义对齐 CodexBar `docs/factory.md`，onWatch 当前没有 Factory adapter
 - Factory WorkOS refresh token 一次性轮换：daemon 维护自己的轮换链并写入 `~/.planofplan/factory-session.json`（跨重启存活），浏览器/CLI 各持独立链互不影响；只有 menubar 重读或 `planofplan factory-auth` 导入 droid CLI 登录态（`~/.factory/auth.v2.*`，AES-256-GCM，key 在 Keychain `Factory CLI`）才会切换/消耗对应来源的 token——导入 droid CLI 的链会让 CLI 下次要求重新登录，因此只作手动恢复入口，不做自动凭据源
 - Bun fetch 不读取 shell 的 HTTP(S)_PROXY；需要代理的 provider 请用上文「出站代理」按 provider 配置
-- Kimi 月限额仅网页会话可取：menubar 会按 provider 自动读取所选浏览器；遵循 CodexBar 的 `desktopAuthToken()`/`importSession().authToken` 会话导入，不以 JWT `exp` 单独判断网页是否登出。Keychain 结果与 token 只在内存缓存，不遍历、不重复授权
+- Kimi 月限额优先取 CLI `/coding/v1/usages` 响应里的 `usages.limit_month_total`（2026-12 起，与周/5H 同一请求，数值与网页路径一致）；只有响应里没有这个字段时才回退到网页会话读取：menubar 会按 provider 自动读取所选浏览器；遵循 CodexBar 的 `desktopAuthToken()`/`importSession().authToken` 会话导入，不以 JWT `exp` 单独判断网页是否登出。Keychain 结果与 token 只在内存缓存，不遍历、不重复授权
 - Kimi CLI access_token 只有 15 分钟有效期：按 onWatch 规则在过期时自动调用 `auth.kimi.com/api/oauth/token`，并把轮换后的 access/refresh token 安全写回原 `kimi-code.json`；设 `KIMI_USE_REFRESH=0` 可关闭
 - Kimi 周额度接口按 100 计（97/100 = 剩余 3%）；周额度与 5h 窗口接口都不带 used 字段（周额度自 2026-12 起也去掉了），统一用 remaining 反推
 - 默认只监听回环地址、无鉴权；远程访问必须同时设 `PLANOFPLAN_BIND` + `PLANOFPLAN_TOKEN`（见上文）
