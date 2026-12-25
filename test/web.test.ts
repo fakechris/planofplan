@@ -108,6 +108,34 @@ describe('Lumen 设计规范', () => {
     expect(css).not.toMatch(/transition:[^;]*transform|translate[XY]?\(|scale\(/);
   });
 
+  test('间距走 4px 网格,Lumen 组件自己的内边距只写在 token 里', () => {
+    const rules = css.slice(css.indexOf('── base')).replace(/\/\*[\s\S]*?\*\//g, '');
+    const offGrid = [...rules.matchAll(/([^{}]+)\{([^{}]*)\}/g)].flatMap(([, selector, body]) =>
+      [...body!.matchAll(/(?:^|[;\s])((?:padding|margin|gap|row-gap|column-gap)(?:-\w+)?):\s*([^;]+)/g)]
+        .filter(([, , value]) => [...value!.matchAll(/(\d*\.?\d+)px/g)].some(([, px]) => Number(px) % 4 !== 0))
+        .map(([, property, value]) => `${selector!.trim()} ${property}: ${value!.trim()}`));
+    // 1px 是用底色画出的分隔线,3px 是柱状图的柱间距
+    expect(offGrid).toEqual([
+      '.summary gap: 1px',
+      '.usage-topline gap: 1px',
+      '.usage-grid gap: 1px',
+      '.rh-timeline gap: 3px',
+      '.rh-bar-labels gap: 3px',
+    ]);
+  });
+
+  test('下拉框用 Lumen 的箭头,两套主题各一个,没有规则把它盖掉', () => {
+    expect(css).toMatch(/\nselect \{[^}]*appearance: none;[^}]*background-image: var\(--select-arrow\)/);
+    const arrows = [...css.matchAll(/--select-arrow: url\("([^"]+)"\)/g)].map((match) => decodeURIComponent(match[1]!));
+    const tertiary = [...css.matchAll(/--text-tertiary: (#\w+)/g)].map((match) => match[1]!);
+    expect(arrows.map((svg) => svg.match(/stroke='(#\w+)'/)?.[1])).toEqual(tertiary);
+    // 后面更具体的规则若用 background 简写,会清掉 background-image
+    const later = css.slice(css.search(/\nselect \{/));
+    for (const [, selector, body] of later.matchAll(/([^{}]+)\{([^{}]*)\}/g)) {
+      if (/(^|[\s,])select\b/.test(selector!.trim())) expect(body).not.toMatch(/background:/);
+    }
+  });
+
   test('样式表声明的字体文件都随页面提供', () => {
     const urls = [...css.matchAll(/url\('(\/fonts\/[^']+)'\)/g)].map((match) => match[1]!);
     expect(urls.length).toBeGreaterThan(0);
