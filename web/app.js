@@ -3414,8 +3414,10 @@ function renderPlan(p, now) {
     <div class="card-body">
       <div class="wins"></div>
       ${renderSessionJumps(p, now)}
+      ${renderQuotaHistory(p)}
       <div class="card-foot">
         <span class="muted">${p.lastFetchedAt ? tr`更新于 ${fmtAgo(p.lastFetchedAt, now)} · ${fmtTime(p.lastFetchedAt, true)}` : tr('暂无成功数据')}</span>
+        <button type="button" class="inline-action" data-qh-toggle aria-expanded="${quotaHistoryFor(p.slug).open}">${quotaHistoryFor(p.slug).open ? tr('收起历史') : tr('历史走势')}</button>
         <button type="button" class="inline-action" data-refresh>${tr('刷新 provider')}</button>
       </div>
       <dialog class="settings-dialog" data-settings-dialog>
@@ -3537,7 +3539,197 @@ function renderPlan(p, now) {
   }
   bindPlanActions(card, p);
   bindDragReorder(card, p);
+  bindQuotaHistory(card, p);
   return card;
+}
+
+// ── 配额历史（INV-3564）：plan 卡片内可展开的历史折线 ──────────────────
+// 卡片每轮渲染都会被整批 replaceChildren，所以展开状态与已取的数据按 slug 存在这里：
+// 重渲染时用缓存同步画出来，数据过期再在后台静默刷新，不闪「加载中」；取数时机由
+// QuotaHistoryChart.shouldFetch 决定（含失败退避）。折线本身也由 quota-history.js 计算，
+// 这里只管取数与交互。
+const QUOTA_HISTORY_RANGES = [
+  { days: 1, label: tr('24 小时') },
+  { days: 7, label: tr('7 天') },
+  { days: 30, label: tr('30 天') },
+  { days: 90, label: tr('90 天') },
+];
+const QH_DATE = new Intl.DateTimeFormat(UI_LOCALE, { month: '2-digit', day: '2-digit', hour: '2-digit', minute: '2-digit' });
+const quotaHistoryState = new Map(); // slug → { open, days, data, fetchedAt, error, failedAt, seq, loadingDays }
+
+function quotaHistoryFor(slug) {
+  let state = quotaHistoryState.get(slug);
+  if (!state) {
+    state = { open: false, days: 7, data: null, fetchedAt: 0, error: null, failedAt: 0, seq: 0, loadingDays: null };
+    quotaHistoryState.set(slug, state);
+  }
+  return state;
+}
+
+/** 轴标与读数共用的数字格式：整数不带小数位，其余保留一位。 */
+function fmtQuotaNumber(value) {
+  return Number.isInteger(value) ? String(value) : value.toFixed(1);
+}
+
+function fmtQuotaPercent(value) {
+  return `${fmtQuotaNumber(value)}%`;
+}
+
+function quotaHistoryBucketLabel(bucketMs) {
+  const minutes = Math.round(bucketMs / 60_000);
+  if (minutes < 60) return tr`${minutes} 分钟一桶`;
+  const hours = minutes / 60;
+  return hours < 24 ? tr`${fmtQuotaNumber(hours)} 小时一桶` : tr`${hours / 24} 天一桶`;
+}
+
+function quotaHistoryRangeLabel(days) {
+  return QUOTA_HISTORY_RANGES.find((range) => range.days === days)?.label ?? tr`${days} 天`;
+}
+
+/** 不悬停时的读数：最新一个桶的均值，和这段时间到过的最高值。 */
+function quotaHistoryDefaultReadout(series) {
+  const last = series.points[series.points.length - 1];
+  const peak = series.points.reduce((top, point) => Math.max(top, point[3]), 0);
+  return tr`末值 ${fmtQuotaPercent(last[1])} · 最高 ${fmtQuotaPercent(peak)}`;
+}
+
+function renderQuotaHistorySeries(series, index, view) {
+  return `<div class="qh-series">
+    <div class="qh-head">
+      <span class="qh-label">${escapeHtml(trServer(series.label ?? series.window))}</span>
+      <span class="qh-readout" data-qh-readout>${quotaHistoryDefaultReadout(series)}</span>
+    </div>
+    <div class="qh-body">
+      <div class="qh-axis" aria-hidden="true"><span>100%</span><span>50%</span><span>0%</span></div>
+      ${QuotaHistoryChart.chart(series, { ...view, index })}
+    </div>
+  </div>`;
+}
+
+/** 卡片里的历史区；没展开时什么都不画。只用缓存同步渲染，不发请求。 */
+function renderQuotaHistory(p) {
+  const state = quotaHistoryFor(p.slug);
+  if (!state.open) return '';
+  let notice = '';
+  let charts = '';
+  if (!state.data) {
+    notice = state.error ? escapeHtml(state.error) : tr('加载中…');
+  } else {
+    const view = { from: state.data.from, to: state.data.to };
+    charts = state.data.series.map((series, index) => renderQuotaHistorySeries(series, index, view)).join('');
+    if (state.loadingDays != null && state.data.days !== state.days) notice = tr('加载中…');
+    else if (state.error) {
+      // 换范围失败时手里还是旧范围的数据：说清楚失败的是哪一步、画的是哪个范围。
+      // 变量各自转义过，整句不再转义（否则会把已转义的部分再转一遍）。
+      const ago = escapeHtml(fmtAgo(state.fetchedAt, Date.now()));
+      const reason = escapeHtml(state.error);
+      notice = state.data.days === state.days
+        ? tr`刷新失败，显示的是${ago}：${reason}`
+        : tr`切换到「${quotaHistoryRangeLabel(state.days)}」失败，显示的是「${quotaHistoryRangeLabel(state.data.days)}」${ago}的数据：${reason}`;
+    } else if (state.data.series.length === 0) notice = tr('这段时间没有可画的数据：窗口没有百分比，或还没采到');
+  }
+  const ranges = QUOTA_HISTORY_RANGES.map((range) =>
+    `<button type="button" class="qh-range" data-qh-days="${range.days}" aria-pressed="${range.days === state.days}">${range.label}</button>`,
+  ).join('');
+  const meta = state.data
+    ? `${quotaHistoryBucketLabel(state.data.bucketMs)} · ${QH_DATE.format(state.data.from)} – ${QH_DATE.format(state.data.to)}`
+    : '';
+  return `<section class="quota-history" data-quota-history aria-label="${escapeHtml(tr`${p.name} 配额历史`)}">
+    <div class="qh-toolbar">
+      <div class="qh-ranges" role="group" aria-label="${tr('历史范围')}">${ranges}</div>
+      <span class="qh-meta muted">${meta}</span>
+    </div>
+    ${notice ? `<div class="qh-note">${notice}</div>` : ''}
+    ${charts}
+  </section>`;
+}
+
+/** 只重画这一张卡片的历史区，不动卡片其余部分（悬停读数、设置弹窗都不受影响）。 */
+function redrawQuotaHistory(card, p) {
+  const state = quotaHistoryFor(p.slug);
+  const toggle = card.querySelector('[data-qh-toggle]');
+  if (toggle) {
+    toggle.textContent = state.open ? tr('收起历史') : tr('历史走势');
+    toggle.setAttribute('aria-expanded', String(state.open));
+  }
+  const previous = card.querySelector('[data-quota-history]');
+  const holder = document.createElement('div');
+  holder.innerHTML = renderQuotaHistory(p);
+  const next = holder.firstElementChild;
+  if (!next) previous?.remove();
+  else if (previous) previous.replaceWith(next);
+  else card.querySelector('.card-foot')?.before(next);
+  bindQuotaHistoryPanel(card, p);
+}
+
+function bindQuotaHistoryPanel(card, p) {
+  const state = quotaHistoryFor(p.slug);
+  card.querySelectorAll('[data-qh-days]').forEach((button) => {
+    button.addEventListener('click', () => {
+      state.days = Number(button.dataset.qhDays);
+      redrawQuotaHistory(card, p);
+      void loadQuotaHistory(p);
+    });
+  });
+  card.querySelectorAll('.qh-svg[data-qh-index]').forEach((svg) => {
+    const readout = svg.closest('.qh-series')?.querySelector('[data-qh-readout]');
+    const cursor = svg.querySelector('.qh-cursor');
+    svg.addEventListener('mousemove', (event) => {
+      const series = state.data?.series[Number(svg.dataset.qhIndex)];
+      const rect = svg.getBoundingClientRect();
+      if (!series || rect.width <= 0) return;
+      const ratio = Math.min(1, Math.max(0, (event.clientX - rect.left) / rect.width));
+      const point = QuotaHistoryChart.nearest(series.points, state.data.from + ratio * (state.data.to - state.data.from));
+      if (!point) return;
+      const x = String(ratio * QuotaHistoryChart.VIEWBOX_WIDTH);
+      cursor?.setAttribute('x1', x);
+      cursor?.setAttribute('x2', x);
+      if (readout) {
+        readout.textContent = tr`${QH_DATE.format(point[0])} · 均值 ${fmtQuotaPercent(point[1])} · ${fmtQuotaPercent(point[2])}–${fmtQuotaPercent(point[3])}`;
+      }
+    });
+    svg.addEventListener('mouseleave', () => {
+      const series = state.data?.series[Number(svg.dataset.qhIndex)];
+      if (series && readout) readout.textContent = quotaHistoryDefaultReadout(series);
+    });
+  });
+}
+
+/** 展开或渲染时调用：要不要（重新）取由 QuotaHistoryChart.shouldFetch 判断（缓存、在途、失败退避）。 */
+function maybeLoadQuotaHistory(p) {
+  if (QuotaHistoryChart.shouldFetch(quotaHistoryFor(p.slug), Date.now())) void loadQuotaHistory(p);
+}
+
+async function loadQuotaHistory(p) {
+  const state = quotaHistoryFor(p.slug);
+  const seq = ++state.seq;
+  state.loadingDays = state.days;
+  try {
+    const data = await request(`/api/quota/history?plans=${encodeURIComponent(p.slug)}&days=${state.days}`);
+    if (seq !== state.seq) return; // 期间又切了范围，丢弃迟到的响应
+    state.data = data;
+    state.fetchedAt = Date.now();
+    state.error = null;
+  } catch (error) {
+    if (seq !== state.seq) return;
+    state.error = error.message;
+    state.failedAt = Date.now();
+  } finally {
+    if (seq === state.seq) state.loadingDays = null;
+  }
+  const card = document.querySelector(`#grid .card[data-slug="${CSS.escape(p.slug)}"]`);
+  if (card && state.open) redrawQuotaHistory(card, p);
+}
+
+function bindQuotaHistory(card, p) {
+  card.querySelector('[data-qh-toggle]')?.addEventListener('click', () => {
+    const state = quotaHistoryFor(p.slug);
+    state.open = !state.open;
+    redrawQuotaHistory(card, p);
+    if (state.open) maybeLoadQuotaHistory(p);
+  });
+  bindQuotaHistoryPanel(card, p);
+  if (quotaHistoryFor(p.slug).open) maybeLoadQuotaHistory(p);
 }
 
 /** 拖拽重排：HTML5 DnD，松开后写 localStorage。 */

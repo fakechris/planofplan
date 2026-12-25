@@ -758,6 +758,35 @@ a.attr-sha:hover { text-decoration: underline; }
 .card-foot .muted { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .error-line { padding: 8px 12px; border-left: 2px solid var(--danger); border-radius: 0 var(--radius-input) var(--radius-input) 0; color: var(--danger); font-size: var(--text-xs); word-break: break-word; background: var(--danger-soft); }
 
+/* ── quota history（INV-3564）：plan 卡片内可展开的历史折线 ── */
+.quota-history { display: flex; flex-direction: column; gap: 12px; padding-top: var(--space-3); border-top: var(--border-width) solid var(--border); }
+.qh-toolbar { display: flex; align-items: center; justify-content: space-between; flex-wrap: wrap; gap: 8px 12px; font-size: var(--text-xs); }
+.qh-ranges { display: inline-flex; border: var(--border-width) solid var(--border); border-radius: var(--radius-pill); overflow: hidden; }
+.qh-range { padding: 4px 8px; border: 0; border-radius: 0; color: var(--muted); background: transparent; font-size: var(--text-xs); line-height: 1.5; cursor: pointer; transition: color var(--dur-fast) var(--ease), background var(--dur-fast) var(--ease); }
+.qh-range + .qh-range { border-left: var(--border-width) solid var(--border); }
+.qh-range:hover { color: var(--text); background: var(--surface-hover); }
+/* 选中态被 overflow 裁掉外圈焦点，轮廓画在内侧 */
+.qh-range[aria-pressed="true"] { color: var(--on-accent); background: var(--accent); }
+.qh-range:focus-visible { outline-offset: -3px; }
+.qh-meta { font-variant-numeric: tabular-nums; }
+.qh-series { display: flex; flex-direction: column; gap: 4px; }
+.qh-head { display: flex; align-items: baseline; justify-content: space-between; gap: 12px; font-size: var(--text-xs); }
+.qh-label { color: var(--text); font-size: var(--text-sm); font-weight: var(--weight-semibold); }
+.qh-readout { overflow: hidden; color: var(--muted); font-variant-numeric: tabular-nums; text-overflow: ellipsis; white-space: nowrap; }
+.qh-body { display: grid; grid-template-columns: 36px 1fr; column-gap: 8px; align-items: stretch; }
+.qh-axis { display: flex; flex-direction: column; justify-content: space-between; padding: 4px 0; color: var(--muted); font-family: var(--font-mono); font-size: var(--text-xs); }
+/* 零高度的行让标签的竖直中心正好落在网格线上（内边距与图里上下各 4px 的留白对齐） */
+.qh-axis span { display: flex; align-items: center; height: 0; line-height: 0; }
+/* 图按容器宽度横向拉伸（preserveAspectRatio="none"），描边用屏幕像素宽度，不随拉伸变形 */
+.qh-svg { display: block; width: 100%; height: 56px; }
+.qh-grid { stroke: var(--border); stroke-width: 1; stroke-dasharray: 3 5; vector-effect: non-scaling-stroke; }
+.qh-band { fill: var(--accent); opacity: 0.14; }
+.qh-line { fill: none; stroke: var(--accent); stroke-width: 1.5; stroke-linecap: round; stroke-linejoin: round; vector-effect: non-scaling-stroke; }
+.qh-dot { stroke-width: 3; }
+.qh-cursor { stroke: var(--text); stroke-width: 1; opacity: 0; vector-effect: non-scaling-stroke; }
+.qh-series:hover .qh-cursor { opacity: 0.45; }
+.qh-note { color: var(--muted); font-size: var(--text-sm); }
+
 /* ── settings dialog ──────────────────────────────────────── */
 
 .settings { border-top: var(--border-width) solid var(--border); }

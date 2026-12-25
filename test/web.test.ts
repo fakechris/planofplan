@@ -1,9 +1,22 @@
 import { describe, expect, test } from 'bun:test';
 import { existsSync, readFileSync } from 'node:fs';
+import { createRequire } from 'node:module';
 
 const html = readFileSync(new URL('../web/index.html', import.meta.url), 'utf8');
 const appJs = readFileSync(new URL('../web/app.js', import.meta.url), 'utf8');
 const css = readFileSync(new URL('../web/styles.css', import.meta.url), 'utf8');
+// 配额历史折线的纯计算部分：页面里是全局 QuotaHistoryChart，这里经 module.exports 直接调用
+const quotaHistoryJs = readFileSync(new URL('../web/quota-history.js', import.meta.url), 'utf8');
+const quotaHistoryChart = createRequire(import.meta.url)('../web/quota-history.js') as {
+  segments: (points: number[][], gapMs: number) => number[][][];
+  chart: (series: { window: string; gapMs: number; points: number[][] }, view: { from: number; to: number; height?: number }) => string;
+  nearest: (points: number[][], t: number) => number[] | null;
+  shouldFetch: (
+    state: { days: number; data: { days: number } | null; fetchedAt: number; failedAt: number; error: string | null; loadingDays: number | null },
+    now: number,
+  ) => boolean;
+};
+const scripts = appJs + quotaHistoryJs;
 
 describe('dashboard shell', () => {
   test('keeps the runtime hooks required by app.js', () => {
@@ -144,20 +157,117 @@ describe('Lumen 设计规范', () => {
 
   test('颜色只来自 token:没有未定义的变量,组件规则和脚本里没有硬编码颜色', () => {
     const defined = new Set([...css.matchAll(/(--[\w-]+)\s*:/g)].map((match) => match[1]!));
-    for (const [, name] of (css + appJs + html).matchAll(/var\((--[\w-]+)/g)) expect(defined).toContain(name!);
+    for (const [, name] of (css + scripts + html).matchAll(/var\((--[\w-]+)/g)) expect(defined).toContain(name!);
     const components = css.slice(css.indexOf('── base')).replace(/\/\*[\s\S]*?\*\//g, '');
     // 弹窗遮罩是唯一例外:压暗整页,两套主题相同
     const colors = [...components.matchAll(/#[0-9a-f]{3,8}\b|rgba?\([^)]*\)/gi)].map((match) => match[0]);
     expect(colors).toEqual(['rgba(0, 0, 0, 0.74)']);
-    expect(appJs).not.toMatch(/['":]#[0-9a-f]{6}\b|rgba?\(/i);
+    expect(scripts).not.toMatch(/['":]#[0-9a-f]{6}\b|rgba?\(/i);
   });
 
   test('界面图标用 Lumen 图标,不用 emoji', () => {
-    expect(appJs + html).not.toMatch(/\p{Emoji_Presentation}|[☀⚙⚠⏸★✓✗]/u);
+    expect(scripts + html).not.toMatch(/\p{Emoji_Presentation}|[☀⚙⚠⏸★✓✗]/u);
   });
 
   test('主按钮与选中的标签页用品牌强调色', () => {
     expect(css).toMatch(/\.button-primary \{[^}]*background: var\(--accent\)/);
     expect(css).toMatch(/\.tabs button\[aria-selected="true"\] \{[^}]*border-bottom-color: var\(--accent\)/);
+  });
+});
+
+describe('配额历史折线（INV-3564）', () => {
+  const MINUTE = 60_000;
+  const points = [
+    [0, 10, 0, 20, 5],
+    [1 * MINUTE, 20, 10, 30, 5],
+    [5 * MINUTE, 100, 90, 100, 5],
+    [6 * MINUTE, 0, 0, 10, 5],
+  ];
+
+  test('相邻两点间隔超过 gapMs 处断线：不插值，各段分别成路', () => {
+    // gapMs = 90 秒：第 2、3 点之间空了 4 分钟，是数据空洞
+    expect(quotaHistoryChart.segments(points, 1.5 * MINUTE)).toEqual([
+      [points[0], points[1]],
+      [points[2], points[3]],
+    ]);
+    // 间隔恰好等于 gapMs 不算空洞
+    expect(quotaHistoryChart.segments(points, 4 * MINUTE)).toEqual([points]);
+    // 孤立的单点保留成一段
+    expect(quotaHistoryChart.segments([points[0]!], 1)).toEqual([[points[0]]]);
+    expect(quotaHistoryChart.segments([], 1)).toEqual([]);
+  });
+
+  test('nearest 取时间上最近的点；没有点时返回 null', () => {
+    expect(quotaHistoryChart.nearest(points, 3 * MINUTE)).toEqual(points[1]);
+    expect(quotaHistoryChart.nearest(points, 3.1 * MINUTE)).toEqual(points[2]);
+    expect(quotaHistoryChart.nearest([], 0)).toBeNull();
+  });
+
+  test('SVG：0–100% 固定纵轴，均值折线与最小—最大区间带，每段各一条路，颜色只靠 class', () => {
+    const svg = quotaHistoryChart.chart({ window: 'weekly', gapMs: 1.5 * MINUTE, points }, { from: 0, to: 10 * MINUTE, height: 56 });
+    expect(svg).toContain('class="qh-grid"');
+    expect(svg.match(/class="qh-line"/g)).toHaveLength(2);
+    expect(svg.match(/class="qh-band"/g)).toHaveLength(2);
+    // 高 56、上下各留 4px：100% 在 y=4，0% 在 y=52，10% 在 y=4+48×0.9=47.2；
+    // 时间 0 在最左（x=0），1 分钟在 10 分钟范围的 10% 处（x=100）
+    expect(svg).toMatch(/M0\.0 47\.2 L100\.0 42\.4/);
+    // 5 分钟处的 100% 在图顶（y=4）、横坐标 50% 处；6 分钟处的 0% 在图底（y=52）、横坐标 60% 处
+    expect(svg).toMatch(/M500\.0 4\.0 L600\.0 52\.0/);
+    expect(svg).not.toMatch(/#[0-9a-f]{3,8}\b|rgba?\(/i);
+    expect(svg).toContain('preserveAspectRatio="none"');
+  });
+
+  test('纵轴标签的内边距与图顶图底的留白一致：标签的竖直中心正好落在网格线上', () => {
+    const svg = quotaHistoryChart.chart({ window: 'weekly', gapMs: 1.5 * MINUTE, points }, { from: 0, to: 10 * MINUTE, height: 56 });
+    // 网格线按 0% / 50% / 100% 的顺序画出，所以 y 是从图底到图顶
+    expect([...svg.matchAll(/class="qh-grid"[^>]*y1="([\d.]+)"/g)].map((match) => match[1])).toEqual(['52.0', '28.0', '4.0']);
+    // 标签是零高度的行、两端对齐，所以内边距就是它与网格线的偏移
+    expect(css.match(/\.qh-axis \{[^}]*\}/)?.[0]).toContain('padding: 4px 0;');
+  });
+
+  test('SVG：孤立的单点画成一个圆点，不画区间带', () => {
+    const svg = quotaHistoryChart.chart({ window: 'weekly', gapMs: 1, points: [points[0]!] }, { from: 0, to: 10 * MINUTE, height: 56 });
+    expect(svg.match(/class="qh-line qh-dot"/g)).toHaveLength(1);
+    expect(svg).not.toContain('qh-band');
+  });
+
+  test('取数策略：同范围数据 5 分钟内用缓存，失败后 30 秒内不重发，在途的请求不重复发', () => {
+    const state = { open: true, days: 7, data: null, fetchedAt: 0, failedAt: 0, error: null, seq: 0, loadingDays: null };
+    const data = (days: number) => ({ days, from: 0, to: 0, bucketMs: 0, series: [] });
+    const now = 1_000_000;
+
+    // 还没取过、也没在途 → 取
+    expect(quotaHistoryChart.shouldFetch(state, now)).toBe(true);
+    // 同范围的数据 5 分钟内 → 用缓存；满 5 分钟 → 刷新
+    const fresh = { ...state, data: data(7), fetchedAt: now - 4 * MINUTE };
+    expect(quotaHistoryChart.shouldFetch(fresh, now)).toBe(false);
+    expect(quotaHistoryChart.shouldFetch({ ...fresh, fetchedAt: now - 5 * MINUTE }, now)).toBe(true);
+    // 同范围的请求在途 → 不重复发
+    expect(quotaHistoryChart.shouldFetch({ ...state, loadingDays: 7 }, now)).toBe(false);
+    // 切了范围 → 旧范围的数据再新也要取
+    expect(quotaHistoryChart.shouldFetch({ ...fresh, days: 30 }, now)).toBe(true);
+    // 上一轮失败：卡片每 30 秒重渲染一次，失败后 30 秒内不重发，过了再试
+    const failed = { ...state, error: 'HTTP 500', failedAt: now - 29_000 };
+    expect(quotaHistoryChart.shouldFetch(failed, now)).toBe(false);
+    expect(quotaHistoryChart.shouldFetch({ ...failed, failedAt: now - 30_000 }, now)).toBe(true);
+    // 刷新失败、手里还有同范围的数据：同样退避，退避期间继续显示旧数据
+    expect(quotaHistoryChart.shouldFetch({ ...fresh, error: 'HTTP 500', failedAt: now - 10_000 }, now)).toBe(false);
+  });
+
+  test('折线脚本在 app.js 之前加载，卡片经全局 QuotaHistoryChart 使用它', () => {
+    const historyAt = html.indexOf('<script src="/quota-history.js"></script>');
+    expect(historyAt).toBeGreaterThan(-1);
+    expect(historyAt).toBeLessThan(html.indexOf('<script src="/app.js"></script>'));
+    expect(appJs).toContain('QuotaHistoryChart.');
+    expect(appJs).toContain('/api/quota/history?plans=');
+    // 取数时机只由上面测过的 shouldFetch 决定；失败要记下时间，退避才有依据
+    expect(appJs).toContain('QuotaHistoryChart.shouldFetch(');
+    expect(appJs).toContain('state.failedAt = Date.now()');
+  });
+
+  test('读数里的百分比只带一个 %：fmtQuotaPercent 的返回值已经带了，模板里不再补', () => {
+    // 改成 tr`` 模板时曾在这里多写了一个 %，中英文界面都显示成「6.6%%」
+    expect(appJs).not.toMatch(/fmtQuotaPercent\([^()]*\)}%/);
+    expect(appJs).toContain('均值 ${fmtQuotaPercent(point[1])} · ${fmtQuotaPercent(point[2])}–${fmtQuotaPercent(point[3])}');
   });
 });
