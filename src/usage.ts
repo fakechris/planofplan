@@ -1404,6 +1404,9 @@ function scanAntigravityDb(path: string, since: number, until: number): UsageRec
       },
       'local',
       'measured',
+      // 与其余 provider 一致地带上来源(INV-3664):不带 source_file 的本地行会被当成旧 schema
+      // 的遗留,让 collectUsageReport 开头的迁移清理每次刷新都触发。
+      { sourceFile: path },
     ));
 }
 
@@ -1445,7 +1448,9 @@ export async function collectUsageReport(store: Store, options: CollectUsageOpti
   const migrationSince = needsMigration
     ? Math.min(range.since, store.oldestUnattributedLocalUsageTimestamp() ?? range.since)
     : range.since;
-  if (needsMigration) store.clearLocalUsageRecords();
+  // 只清未归属的行(INV-3664):这里原先清空全部本地行,而 antigravity 的行曾不带 source_file,
+  // 迁移于是每次刷新都触发,把源日志已不在的行(zcode 历史)一并删掉。
+  if (needsMigration) store.clearUnattributedLocalUsageRecords();
   healZcodeCachedInput(store);
   const cached = new Map(store.getUsageScanFiles().map((file) => [file.path, file]));
   const discovered = localScanFiles(options, migrationSince);
