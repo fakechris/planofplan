@@ -34,8 +34,8 @@ describe('local token usage scanners', () => {
     const root = tempRoot();
     try {
       // zcode 的 inputTokens 是含缓存的 prompt 总量(OpenAI 语义,与 codex 相同):2026-12 本机
-      // 实测 2298/2298 行 total = input + output、cached ⊆ input。入库前要拆成非缓存输入 +
-      // cached,否则 costFor 把缓存再按输入价计一遍。
+      // 实测带缓存的 zcode 行全部 total = input + output、cached ⊆ input。入库前要拆成非缓存
+      // 输入 + cached,否则 costFor 把缓存再按输入价计一遍。
       writeFileSync(join(root, 'model-io-sess-1.jsonl'), jsonl([{
         type: 'model_io',
         startedAt: `${DAY}T09:00:00.000Z`,
@@ -75,6 +75,30 @@ describe('local token usage scanners', () => {
       // glm-5 家族价 $0.6 / $0.06 / $0.75 / $2.2 每百万:缓存只按 cached 价计一次。
       // 不拆的话同一行是 100×0.6 + 20×0.06 + 5×0.75 + 30×2.2 = $0.00013095。
       expect(record.estimatedCostUsd).toBeCloseTo((75 * 0.6 + 20 * 0.06 + 5 * 0.75 + 30 * 2.2) / 1e6, 12);
+    } finally {
+      rmSync(root, { recursive: true, force: true });
+    }
+  });
+
+  test('ZCode records without a source total get one from the split parts (INV-3629)', () => {
+    const root = tempRoot();
+    try {
+      // 来源没给 totalTokens 时,usageFromCamelCase 按拆分前的四段合成(100+20+5+30=155),
+      // 缓存被算了两遍。拆分后按拆分后的四段重新合成,才是 zcode 的口径(input + output)。
+      writeFileSync(join(root, 'model-io-sess-1.jsonl'), jsonl([{
+        type: 'model_io',
+        startedAt: `${DAY}T09:00:00.000Z`,
+        model: { modelId: 'glm-5-test-zcode', providerId: 'zhipu' },
+        response: {
+          modelId: 'glm-5-test-zcode',
+          usage: { inputTokens: 100, cacheReadTokens: 20, cacheWriteTokens: 5, outputTokens: 30 },
+        },
+      }]), 'utf8');
+
+      const records = scanZcodeLogs(root, SINCE, UNTIL);
+
+      expect(records).toHaveLength(1);
+      expect(records[0]).toMatchObject({ inputTokens: 75, cachedInputTokens: 20, cacheCreationInputTokens: 5, outputTokens: 30, totalTokens: 130 });
     } finally {
       rmSync(root, { recursive: true, force: true });
     }

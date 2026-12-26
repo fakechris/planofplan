@@ -421,13 +421,18 @@ function parseZcodeRecord(
   // zcode 的 inputTokens 是含缓存的 prompt 总量(OpenAI 语义,与 codex 相同;2026-12 本机
   // 实测 8270 行里带缓存的 7797 行全部 total = input + output、cached ⊆ input),入库前同样
   // 拆成非缓存输入 + cached,否则 costFor 把缓存再按输入价计一遍(INV-3629)。totalTokens
-  // 仍取来源给的值,拆分后四段之和恰好等于它。
+  // 取来源给的值,拆分后四段之和恰好等于它;来源没给时 usageFromCamelCase 是按拆分前的
+  // 四段合成的(缓存算了两遍),要按拆分后的四段重新合成。
+  const split = splitCachedInput(usageFromCamelCase(usage));
+  if (!finiteNumber(usage.totalTokens)) {
+    split.totalTokens = split.inputTokens + split.cachedInputTokens + split.cacheCreationInputTokens + split.outputTokens;
+  }
   return record(
     `local:zcode:${file}:${typeof value.requestId === 'string' ? value.requestId : lineIndex}`,
     'zcode',
     model,
     timestamp,
-    splitCachedInput(usageFromCamelCase(usage)),
+    split,
     'local',
     'measured',
     { sessionId },
