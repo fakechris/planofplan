@@ -213,7 +213,10 @@ export function splitCachedInput(usage: NumericUsage): NumericUsage {
   return { ...usage, inputTokens: usage.inputTokens - overlap };
 }
 
-function costFor(model: string, usage: NumericUsage): number | null {
+function costFor(
+  model: string,
+  usage: Pick<NumericUsage, 'inputTokens' | 'cachedInputTokens' | 'cacheCreationInputTokens' | 'outputTokens'>,
+): number | null {
   const normalized = model.toLowerCase();
   // 回退链:价格快照(可刷新的数据文件,新模型不再等代码更新) → 家族正则 → null。
   // 两套价格同为 USD/MTok;快照条目来自 LiteLLM(缺 cache 价的字段按 0 计)。
@@ -415,12 +418,21 @@ function parseZcodeRecord(
     : {};
   const model = stableModel(response.modelId ?? modelInfo.modelId ?? 'unknown');
   const sessionId = typeof value.sessionId === 'string' ? value.sessionId : null;
+  // zcode 的 inputTokens 是含缓存的 prompt 总量(OpenAI 语义,与 codex 相同;2026-12 本机
+  // 实测 8270 行里带缓存的 7797 行全部 total = input + output、cached ⊆ input),入库前同样
+  // 拆成非缓存输入 + cached,否则 costFor 把缓存再按输入价计一遍(INV-3629)。totalTokens
+  // 取来源给的值,拆分后四段之和恰好等于它;来源没给时 usageFromCamelCase 是按拆分前的
+  // 四段合成的(缓存算了两遍),要按拆分后的四段重新合成。
+  const split = splitCachedInput(usageFromCamelCase(usage));
+  if (!finiteNumber(usage.totalTokens)) {
+    split.totalTokens = split.inputTokens + split.cachedInputTokens + split.cacheCreationInputTokens + split.outputTokens;
+  }
   return record(
     `local:zcode:${file}:${typeof value.requestId === 'string' ? value.requestId : lineIndex}`,
     'zcode',
     model,
     timestamp,
-    usageFromCamelCase(usage),
+    split,
     'local',
     'measured',
     { sessionId },
@@ -432,6 +444,17 @@ export function scanZcodeLogs(root: string, since = Date.now() - 30 * DAY_MS, un
     filesForRoot(root, since),
     (value, file, lineIndex) => parseZcodeRecord(value, file, lineIndex, since, until),
   );
+}
+
+/**
+ * zcode 旧行自愈(INV-3629):拆缓存修正之前入库的行 input_tokens 仍是含缓存的总量。
+ * 不走"扫描状态升版 → 重扫":zcode 的 model-io 日志随会话结束被删(2026-12 本机实测
+ * 8270 行的 127 个源文件里 124 个已不在磁盘上),重扫回填不了,只能就地改写。每次刷新
+ * 先跑一遍,按签名筛选是幂等的;旧版 daemon 在两次刷新之间写入的行也会被顺带修正。
+ * 返回改写的行数。
+ */
+export function healZcodeCachedInput(store: Store): number {
+  return store.healZcodeUnsplitCache((model, usage) => costFor(model, usage));
 }
 
 function parseKimiCliRecord(
@@ -1423,6 +1446,7 @@ export async function collectUsageReport(store: Store, options: CollectUsageOpti
     ? Math.min(range.since, store.oldestUnattributedLocalUsageTimestamp() ?? range.since)
     : range.since;
   if (needsMigration) store.clearLocalUsageRecords();
+  healZcodeCachedInput(store);
   const cached = new Map(store.getUsageScanFiles().map((file) => [file.path, file]));
   const discovered = localScanFiles(options, migrationSince);
   const changed = discovered.filter((file) => {

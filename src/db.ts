@@ -1916,6 +1916,54 @@ export class Store {
     });
   }
 
+  /**
+   * zcode 旧行自愈(INV-3629):拆缓存修正之前入库的行,input_tokens 仍是含缓存的 prompt
+   * 总量(cached 与 cache_creation 都 ⊆ input,total = input + output)。zcode 的 model-io
+   * 日志随会话结束被删,重扫回填不了,只能就地改写 input_tokens 与成本两列,其余列不动。
+   * 修正后 total = 四段之和,不再命中筛选条件,重复执行是幂等的。价格由调用方给
+   * (costFor 在 usage.ts)。筛选与改写在同一个事务里:写回的值出自同一次读,并发重扫
+   * 同一行时不会用旧快照覆盖它。返回改写的行数。
+   */
+  healZcodeUnsplitCache(
+    price: (
+      model: string,
+      usage: Pick<UsageRecord, 'inputTokens' | 'cachedInputTokens' | 'cacheCreationInputTokens' | 'outputTokens'>,
+    ) => number | null,
+  ): number {
+    return this.withTransaction(() => {
+      const rows = this.db.query(
+        `SELECT id, model, input_tokens, cached_input_tokens, cache_creation_input_tokens, output_tokens
+         FROM usage_records
+         WHERE source = 'local' AND provider = 'zcode'
+           AND cached_input_tokens + cache_creation_input_tokens > 0
+           AND cached_input_tokens + cache_creation_input_tokens <= input_tokens
+           AND total_tokens = input_tokens + output_tokens`,
+      ).all() as Array<{
+        id: string;
+        model: string;
+        input_tokens: number;
+        cached_input_tokens: number;
+        cache_creation_input_tokens: number;
+        output_tokens: number;
+      }>;
+      if (rows.length === 0) return 0;
+      const update = this.db.query(
+        `UPDATE usage_records SET input_tokens = ?, estimated_cost_usd = ?, updated_at = ? WHERE id = ?`,
+      );
+      const updatedAt = Date.now();
+      for (const row of rows) {
+        const usage = {
+          inputTokens: row.input_tokens - row.cached_input_tokens - row.cache_creation_input_tokens,
+          cachedInputTokens: row.cached_input_tokens,
+          cacheCreationInputTokens: row.cache_creation_input_tokens,
+          outputTokens: row.output_tokens,
+        };
+        update.run(usage.inputTokens, price(row.model, usage), updatedAt, row.id);
+      }
+      return rows.length;
+    });
+  }
+
   getUsageScanFiles(provider?: string): UsageScanFile[] {
     const rows = provider
       ? this.db.query(
