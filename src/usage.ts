@@ -1,6 +1,7 @@
 import { forEachJsonlLine } from './jsonl-stream.ts';
 import { existsSync, readdirSync, readFileSync, statSync } from 'node:fs';
 import { execFileSync } from 'node:child_process';
+import { createHash } from 'node:crypto';
 import { homedir } from 'node:os';
 import { join, relative, sep } from 'node:path';
 import type { Store } from './db.ts';
@@ -501,7 +502,6 @@ export function scanKimiCliLogs(root: string, since = Date.now() - 30 * DAY_MS, 
 function parseGrokRecord(
   value: Record<string, unknown>,
   file: string,
-  lineIndex: number,
   since: number,
   until: number,
   modelState: { lastModel: string | null },
@@ -530,15 +530,27 @@ function parseGrokRecord(
     reasoningOutputTokens: finiteNumber(context.reasoning_tokens),
     totalTokens: finiteNumber(context.prompt_tokens) + finiteNumber(context.completion_tokens),
   });
+  const sessionId = typeof value.sid === 'string' ? value.sid : null;
+  // id 不用行号(INV-3666):unified.jsonl 会被原地轮转,行号整体前移——同一个事件换 id、
+  // 同一个 id 换事件。改用事件自身的键(时间、会话、四个计数):同一事件轮转前后 id 相同。
+  // 前缀 g 让它一眼区别于升级前的行号 id(Store.retireGrokLineIndexRows 靠这一点认旧行)。
   return record(
-    `local:grok-cli:${file}:${lineIndex}`,
+    `local:grok-cli:${file}:g${createHash('sha1').update([
+      timestamp,
+      sessionId ?? '',
+      numeric.inputTokens,
+      numeric.cachedInputTokens,
+      numeric.cacheCreationInputTokens,
+      numeric.outputTokens,
+      numeric.reasoningOutputTokens,
+    ].join('|')).digest('hex').slice(0, 12)}`,
     'grok-cli',
     stableModel(context.model ?? context.model_id ?? modelState.lastModel ?? 'unknown'),
     timestamp,
     numeric,
     'local',
     'measured',
-    { sessionId: typeof value.sid === 'string' ? value.sid : null },
+    { sessionId },
   );
 }
 
@@ -577,7 +589,7 @@ export function scanGrokLogs(root: string, since = Date.now() - 30 * DAY_MS, unt
   }));
   return scanJsonlFiles(
     files,
-    (value, path, lineIndex) => parseGrokRecord(value, path, lineIndex, since, until, states.get(path) ?? { lastModel: null }),
+    (value, path) => parseGrokRecord(value, path, since, until, states.get(path) ?? { lastModel: null }),
   );
 }
 
