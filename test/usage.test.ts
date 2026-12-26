@@ -1,11 +1,12 @@
 import { describe, expect, test } from 'bun:test';
-import { appendFileSync, mkdirSync, mkdtempSync, rmSync, utimesSync, writeFileSync } from 'node:fs';
+import { appendFileSync, mkdirSync, mkdtempSync, rmSync, statSync, utimesSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { openMemoryDb } from '../src/db.ts';
 import {
   buildUsageReport,
   collectUsageReport,
+  healZcodeCachedInput,
   scanClaudeLogs,
   scanCodexLogs,
   scanDroidLogs,
@@ -29,23 +30,26 @@ const SINCE = Date.parse(`${DAY}T00:00:00.000Z`);
 const UNTIL = Date.parse('2026-08-19T00:00:00.000Z');
 
 describe('local token usage scanners', () => {
-  test('ZCode model-io records normalize camelCase usage fields', () => {
+  test('ZCode model-io records split the inclusive prompt into fresh input and cache (INV-3629)', () => {
     const root = tempRoot();
     try {
+      // zcode 的 inputTokens 是含缓存的 prompt 总量(OpenAI 语义,与 codex 相同):2026-12 本机
+      // 实测 2298/2298 行 total = input + output、cached ⊆ input。入库前要拆成非缓存输入 +
+      // cached,否则 costFor 把缓存再按输入价计一遍。
       writeFileSync(join(root, 'model-io-sess-1.jsonl'), jsonl([{
         type: 'model_io',
         startedAt: `${DAY}T09:00:00.000Z`,
         sessionId: 'z-session',
-        model: { modelId: 'claude-sonnet-4', providerId: 'anthropic' },
+        model: { modelId: 'glm-5-test-zcode', providerId: 'zhipu' },
         response: {
-          modelId: 'claude-sonnet-4',
+          modelId: 'glm-5-test-zcode',
           usage: {
             inputTokens: 100,
             cacheReadTokens: 20,
             cacheWriteTokens: 5,
             outputTokens: 30,
             reasoningTokens: 4,
-            totalTokens: 155,
+            totalTokens: 130,
           },
         },
       }]), 'utf8');
@@ -53,17 +57,24 @@ describe('local token usage scanners', () => {
       const records = scanZcodeLogs(root, SINCE, UNTIL);
 
       expect(records).toHaveLength(1);
-      expect(records[0]).toMatchObject({
+      const record = records[0];
+      expect(record).toMatchObject({
         provider: 'zcode',
-        model: 'claude-sonnet-4',
-        inputTokens: 100,
+        model: 'glm-5-test-zcode',
+        inputTokens: 75,
         cachedInputTokens: 20,
         cacheCreationInputTokens: 5,
         outputTokens: 30,
         reasoningOutputTokens: 4,
-        totalTokens: 155,
+        totalTokens: 130,
         sessionId: 'z-session',
       });
+      // 存储口径不变量:INPUT + CACHE READ + CACHE WRITE + OUTPUT = TOTAL,总数仍是来源给的值
+      expect(record.inputTokens + record.cachedInputTokens + record.cacheCreationInputTokens + record.outputTokens)
+        .toBe(record.totalTokens);
+      // glm-5 家族价 $0.6 / $0.06 / $0.75 / $2.2 每百万:缓存只按 cached 价计一次。
+      // 不拆的话同一行是 100×0.6 + 20×0.06 + 5×0.75 + 30×2.2 = $0.00013095。
+      expect(record.estimatedCostUsd).toBeCloseTo((75 * 0.6 + 20 * 0.06 + 5 * 0.75 + 30 * 2.2) / 1e6, 12);
     } finally {
       rmSync(root, { recursive: true, force: true });
     }
@@ -511,6 +522,131 @@ describe('usage report', () => {
     } finally {
       rmSync(root, { recursive: true, force: true });
     }
+  });
+
+  test('ZCode rows stored before the cache split heal in place, even after the source log is gone (INV-3629)', async () => {
+    const root = tempRoot();
+    const zcodeRoot = join(root, 'zcode');
+    mkdirSync(zcodeRoot, { recursive: true });
+    const file = join(zcodeRoot, 'model-io-sess-gone.jsonl');
+    try {
+      writeFileSync(file, jsonl([{
+        type: 'model_io',
+        requestId: 'request-1',
+        completedAt: `${DAY}T10:00:00.000Z`,
+        model: { modelId: 'glm-5-test-zcode' },
+        response: { usage: { inputTokens: 100, cacheReadTokens: 20, cacheWriteTokens: 5, outputTokens: 30, totalTokens: 130 } },
+      }]), 'utf8');
+      const store = openMemoryDb();
+      const options = {
+        since: SINCE,
+        until: UNTIL,
+        includeOfficial: false,
+        codexRoot: join(root, 'codex'),
+        claudeRoots: [join(root, 'claude')],
+        zcodeRoot,
+        kimiRoot: join(root, 'kimi'),
+        grokRoot: join(root, 'grok'),
+        dshRoot: join(root, 'dsh'),
+        droidRoot: join(root, 'droid'),
+        antigravityRoot: join(root, 'antigravity'),
+        opencodeRoot: join(root, 'opencode'),
+        ampRoot: join(root, 'amp'),
+        workbuddyRoot: join(root, 'workbuddy'),
+        doubaoRoot: join(root, 'doubao'),
+        minimaxCodeRoot: join(root, 'minimax-code'),
+        devinRoot: join(root, 'missing-devin'),
+      };
+
+      // 修复前入库的样子:input 仍是含缓存的总量,成本已按这份 input 计过价。
+      const stat = statSync(file);
+      const legacy = scanZcodeLogs(file, SINCE, UNTIL).map((row) => ({
+        ...row,
+        inputTokens: 100,
+        estimatedCostUsd: (100 * 0.6 + 20 * 0.06 + 5 * 0.75 + 30 * 2.2) / 1e6,
+      }));
+      expect(legacy).toHaveLength(1);
+      store.replaceUsageRecordsForFile(
+        { path: file, provider: 'zcode', size: stat.size, mtimeMs: stat.mtimeMs },
+        legacy,
+        SINCE,
+      );
+      expect(store.getUsageRecords(SINCE, UNTIL)[0]?.inputTokens).toBe(100);
+      // zcode 的 model-io 日志随会话结束被删(2026-12 本机实测 127 个源文件里 124 个已不在
+      // 磁盘上):源文件没了,重扫回填不了,旧行只能就地改写。
+      rmSync(file);
+
+      await collectUsageReport(store, options);
+
+      const records = store.getUsageRecords(SINCE, UNTIL);
+      expect(records).toHaveLength(1);
+      expect(records[0]).toMatchObject({
+        inputTokens: 75,
+        cachedInputTokens: 20,
+        cacheCreationInputTokens: 5,
+        outputTokens: 30,
+        totalTokens: 130,
+      });
+      expect(records[0]?.estimatedCostUsd).toBeCloseTo((75 * 0.6 + 20 * 0.06 + 5 * 0.75 + 30 * 2.2) / 1e6, 12);
+      // 修正后的行 total = 四段之和,不再命中旧口径的签名:没有东西可以再改。
+      expect(healZcodeCachedInput(store)).toBe(0);
+      expect(store.getUsageRecords(SINCE, UNTIL)[0]?.inputTokens).toBe(75);
+    } finally {
+      rmSync(root, { recursive: true, force: true });
+    }
+  });
+
+  test('the in-place heal touches only zcode rows whose input still includes the cache (INV-3629)', () => {
+    const row = (
+      provider: string,
+      id: string,
+      tokens: Pick<UsageRecord, 'inputTokens' | 'cachedInputTokens' | 'cacheCreationInputTokens' | 'outputTokens' | 'totalTokens'>,
+    ): UsageRecord => ({
+      id,
+      day: DAY,
+      timestamp: Date.parse(`${DAY}T10:00:00.000Z`),
+      provider,
+      model: 'glm-5-test-zcode',
+      ...tokens,
+      reasoningOutputTokens: 0,
+      billableTokens: null,
+      // 哨兵成本:没被改写的行必须原样保留。
+      estimatedCostUsd: 7,
+      source: 'local',
+      confidence: 'measured',
+    });
+    const store = openMemoryDb();
+    store.upsertUsageRecords([
+      row('zcode', 'legacy', { inputTokens: 100, cachedInputTokens: 20, cacheCreationInputTokens: 0, outputTokens: 30, totalTokens: 130 }),
+      row('zcode', 'legacy-with-write', { inputTokens: 100, cachedInputTokens: 20, cacheCreationInputTokens: 5, outputTokens: 30, totalTokens: 130 }),
+      // 已拆开的行:total = 四段之和。
+      row('zcode', 'split', { inputTokens: 80, cachedInputTokens: 20, cacheCreationInputTokens: 0, outputTokens: 30, totalTokens: 130 }),
+      row('zcode', 'no-cache', { inputTokens: 100, cachedInputTokens: 0, cacheCreationInputTokens: 0, outputTokens: 30, totalTokens: 130 }),
+      // 缓存比 input 还多:不是"input 含缓存"的形状,不知道该怎么拆,不动。
+      row('zcode', 'cache-over-input', { inputTokens: 15, cachedInputTokens: 20, cacheCreationInputTokens: 0, outputTokens: 30, totalTokens: 45 }),
+      // 同样的数字出现在别的 provider 下不在此列(claude 的 input 天然不含缓存)。
+      row('claude', 'other-provider', { inputTokens: 100, cachedInputTokens: 20, cacheCreationInputTokens: 0, outputTokens: 30, totalTokens: 130 }),
+    ]);
+
+    expect(healZcodeCachedInput(store)).toBe(2);
+    const byId = new Map(store.getUsageRecords(SINCE, UNTIL).map((record) => [record.id, record]));
+    // glm-5 家族价重算;其余行的哨兵成本原样保留。
+    expect(Object.fromEntries([...byId].map(([id, record]) => [id, [
+      record.inputTokens,
+      record.cachedInputTokens,
+      record.cacheCreationInputTokens,
+      record.outputTokens,
+      record.totalTokens,
+      record.estimatedCostUsd,
+    ]]))).toEqual({
+      legacy: [80, 20, 0, 30, 130, (80 * 0.6 + 20 * 0.06 + 30 * 2.2) / 1e6],
+      'legacy-with-write': [75, 20, 5, 30, 130, (75 * 0.6 + 20 * 0.06 + 5 * 0.75 + 30 * 2.2) / 1e6],
+      split: [80, 20, 0, 30, 130, 7],
+      'no-cache': [100, 0, 0, 30, 130, 7],
+      'cache-over-input': [15, 20, 0, 30, 45, 7],
+      'other-provider': [100, 20, 0, 30, 130, 7],
+    });
+    expect(healZcodeCachedInput(store)).toBe(0);
   });
 
   test('Codex append collection resumes from the persisted byte cursor', async () => {
