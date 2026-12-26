@@ -1921,8 +1921,14 @@ export class Store {
    * 总量(cached 与 cache_creation 都 ⊆ input,total = input + output)。zcode 的 model-io
    * 日志随会话结束被删,重扫回填不了,只能就地改写 input_tokens 与成本两列,其余列不动。
    * 修正后 total = 四段之和,不再命中筛选条件,重复执行是幂等的。价格由调用方给
-   * (costFor 在 usage.ts)。筛选与改写在同一个事务里:写回的值出自同一次读,并发重扫
-   * 同一行时不会用旧快照覆盖它。返回改写的行数。
+   * (costFor 在 usage.ts)。返回改写的行数。
+   *
+   * 读在事务外,写带旧值比较(INV-3665):deferred 事务里先读后写,读到之后若有别的连接提交
+   * (daemon 与扫描子进程并发写同一个库),升级写锁会立刻得到 SQLITE_BUSY_SNAPSHOT,
+   * busy_timeout 等不了它,整次刷新就此失败。现在 UPDATE 只在四个分量与读到的旧值完全一致时
+   * 才命中:读到之后被改过的行跳过,留到下次刷新按签名重新判断,写回的值永远不会盖掉别的
+   * 写者刚落下的内容。事务的第一条语句就是写,写锁按 busy_timeout 排队;没有候选行时不开
+   * 写事务。
    */
   healZcodeUnsplitCache(
     price: (
@@ -1930,27 +1936,30 @@ export class Store {
       usage: Pick<UsageRecord, 'inputTokens' | 'cachedInputTokens' | 'cacheCreationInputTokens' | 'outputTokens'>,
     ) => number | null,
   ): number {
+    const rows = this.db.query(
+      `SELECT id, model, input_tokens, cached_input_tokens, cache_creation_input_tokens, output_tokens
+       FROM usage_records
+       WHERE source = 'local' AND provider = 'zcode'
+         AND cached_input_tokens + cache_creation_input_tokens > 0
+         AND cached_input_tokens + cache_creation_input_tokens <= input_tokens
+         AND total_tokens = input_tokens + output_tokens`,
+    ).all() as Array<{
+      id: string;
+      model: string;
+      input_tokens: number;
+      cached_input_tokens: number;
+      cache_creation_input_tokens: number;
+      output_tokens: number;
+    }>;
+    if (rows.length === 0) return 0;
+    const update = this.db.query(
+      `UPDATE usage_records SET input_tokens = ?, estimated_cost_usd = ?, updated_at = ?
+       WHERE id = ? AND input_tokens = ? AND cached_input_tokens = ? AND cache_creation_input_tokens = ?
+         AND output_tokens = ? AND total_tokens = input_tokens + output_tokens`,
+    );
+    const updatedAt = Date.now();
     return this.withTransaction(() => {
-      const rows = this.db.query(
-        `SELECT id, model, input_tokens, cached_input_tokens, cache_creation_input_tokens, output_tokens
-         FROM usage_records
-         WHERE source = 'local' AND provider = 'zcode'
-           AND cached_input_tokens + cache_creation_input_tokens > 0
-           AND cached_input_tokens + cache_creation_input_tokens <= input_tokens
-           AND total_tokens = input_tokens + output_tokens`,
-      ).all() as Array<{
-        id: string;
-        model: string;
-        input_tokens: number;
-        cached_input_tokens: number;
-        cache_creation_input_tokens: number;
-        output_tokens: number;
-      }>;
-      if (rows.length === 0) return 0;
-      const update = this.db.query(
-        `UPDATE usage_records SET input_tokens = ?, estimated_cost_usd = ?, updated_at = ? WHERE id = ?`,
-      );
-      const updatedAt = Date.now();
+      let healed = 0;
       for (const row of rows) {
         const usage = {
           inputTokens: row.input_tokens - row.cached_input_tokens - row.cache_creation_input_tokens,
@@ -1958,9 +1967,19 @@ export class Store {
           cacheCreationInputTokens: row.cache_creation_input_tokens,
           outputTokens: row.output_tokens,
         };
-        update.run(usage.inputTokens, price(row.model, usage), updatedAt, row.id);
+        const result = update.run(
+          usage.inputTokens,
+          price(row.model, usage),
+          updatedAt,
+          row.id,
+          row.input_tokens,
+          row.cached_input_tokens,
+          row.cache_creation_input_tokens,
+          row.output_tokens,
+        );
+        healed += Number(result.changes);
       }
-      return rows.length;
+      return healed;
     });
   }
 
