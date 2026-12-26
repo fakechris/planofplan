@@ -1917,6 +1917,19 @@ export class Store {
   }
 
   /**
+   * 未归属行的迁移清理(INV-3664):只删「本地来源但没有 source_file」的行,已归属的行不动——
+   * 其中可能有源日志已不在、再也读不回来的记录(zcode)。扫描状态一并清掉,让被发现的文件在
+   * 迁移窗口内重扫一遍:产出这些行的文件多半没有变化,不清掉就不会被重读,删掉的行回填不回来。
+   * `--rescan` 用的 clearLocalUsageRecords 仍是全部清空。
+   */
+  clearUnattributedLocalUsageRecords(): void {
+    this.withTransaction(() => {
+      this.db.exec(`DELETE FROM usage_records WHERE source = 'local' AND source_file IS NULL`);
+      this.db.exec(`DELETE FROM usage_scan_files`);
+    });
+  }
+
+  /**
    * zcode 旧行自愈(INV-3629):拆缓存修正之前入库的行,input_tokens 仍是含缓存的 prompt
    * 总量(cached 与 cache_creation 都 ⊆ input,total = input + output)。zcode 的 model-io
    * 日志随会话结束被删,重扫回填不了,只能就地改写 input_tokens 与成本两列,其余列不动。
