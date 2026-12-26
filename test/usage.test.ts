@@ -462,11 +462,66 @@ describe('local token usage scanners', () => {
 });
 
 describe('usage report', () => {
+  // 删后重写是日志只增不减的 provider 的语义;zcode 是例外,见下面 INV-3630 的用例。
   test('incremental collection replaces changed files without duplicating old rows', async () => {
+    const root = tempRoot();
+    const claudeRoot = join(root, 'claude');
+    mkdirSync(claudeRoot, { recursive: true });
+    const file = join(claudeRoot, 'project.jsonl');
+    const row = (requestId: string, messageId: string, outputTokens: number) => ({
+      type: 'assistant',
+      timestamp: `${DAY}T10:00:00.000Z`,
+      requestId,
+      message: {
+        id: messageId,
+        model: 'claude-sonnet-4-20250514',
+        usage: { input_tokens: 10, output_tokens: outputTokens },
+      },
+    });
+
+    try {
+      writeFileSync(file, jsonl([row('request-1', 'message-1', 2), row('request-2', 'message-2', 3)]), 'utf8');
+      const store = openMemoryDb();
+      const options = {
+        since: SINCE,
+        until: UNTIL,
+        includeOfficial: false,
+        codexRoot: join(root, 'codex'),
+        claudeRoots: [claudeRoot],
+        zcodeRoot: join(root, 'zcode'),
+        kimiRoot: join(root, 'kimi'),
+        grokRoot: join(root, 'grok'),
+        dshRoot: join(root, 'dsh'),
+        droidRoot: join(root, 'droid'),
+        antigravityRoot: join(root, 'antigravity'),
+        opencodeRoot: join(root, 'opencode'),
+        ampRoot: join(root, 'amp'),
+        workbuddyRoot: join(root, 'workbuddy'),
+        doubaoRoot: join(root, 'doubao'),
+        minimaxCodeRoot: join(root, 'minimax-code'),
+        devinRoot: join(root, 'missing-devin'),
+      };
+
+      await collectUsageReport(store, options);
+      expect(store.getUsageRecords(SINCE, UNTIL)).toHaveLength(2);
+
+      writeFileSync(file, jsonl([row('request-2', 'message-2', 3)]), 'utf8');
+      await collectUsageReport(store, options);
+
+      const records = store.getUsageRecords(SINCE, UNTIL);
+      expect(records).toHaveLength(1);
+      expect(records[0]?.id).toContain('request-2');
+      expect(records[0]?.totalTokens).toBe(13);
+    } finally {
+      rmSync(root, { recursive: true, force: true });
+    }
+  });
+
+  test('ZCode history rows survive a refresh after the source log is truncated in place (INV-3630)', async () => {
     const root = tempRoot();
     const zcodeRoot = join(root, 'zcode');
     mkdirSync(zcodeRoot, { recursive: true });
-    const file = join(zcodeRoot, 'model-io.jsonl');
+    const file = join(zcodeRoot, 'model-io-sess-b.jsonl');
     const row = (requestId: string, outputTokens: number) => ({
       type: 'model_io',
       requestId,
@@ -474,9 +529,65 @@ describe('usage report', () => {
       model: { modelId: 'glm-5.3' },
       response: { usage: { inputTokens: 10, outputTokens, totalTokens: 10 + outputTokens } },
     });
+    const requestIds = (store: ReturnType<typeof openMemoryDb>) =>
+      store.getUsageRecords(SINCE, UNTIL).map((record) => record.id.split(':').pop());
 
     try {
-      writeFileSync(file, jsonl([row('request-1', 2), row('request-2', 3)]), 'utf8');
+      writeFileSync(file, jsonl([row('b1', 1), row('b2', 2), row('b3', 3)]), 'utf8');
+      const store = openMemoryDb();
+      const options = {
+        since: SINCE,
+        until: UNTIL,
+        includeOfficial: false,
+        codexRoot: join(root, 'codex'),
+        claudeRoots: [join(root, 'claude')],
+        zcodeRoot,
+        kimiRoot: join(root, 'kimi'),
+        grokRoot: join(root, 'grok'),
+        dshRoot: join(root, 'dsh'),
+        droidRoot: join(root, 'droid'),
+        antigravityRoot: join(root, 'antigravity'),
+        opencodeRoot: join(root, 'opencode'),
+        ampRoot: join(root, 'amp'),
+        workbuddyRoot: join(root, 'workbuddy'),
+        doubaoRoot: join(root, 'doubao'),
+        minimaxCodeRoot: join(root, 'minimax-code'),
+        devinRoot: join(root, 'missing-devin'),
+      };
+
+      await collectUsageReport(store, options);
+      expect(requestIds(store)).toEqual(['b1', 'b2', 'b3']);
+
+      // ZCode 会原地重写会话的 model-io 日志,丢掉较早的记录,只剩最新的。被丢掉的内容磁盘上
+      // 已无副本(2026-12 本机实测 127 个源文件里 124 个已被删除),索引是它唯一的记录。
+      writeFileSync(file, jsonl([row('b3', 3)]), 'utf8');
+      await collectUsageReport(store, options);
+      expect(requestIds(store)).toEqual(['b1', 'b2', 'b3']);
+
+      // 日志继续增长:新增的行照常入库,重扫到的旧行不重复。
+      writeFileSync(file, jsonl([row('b3', 3), row('b4', 4)]), 'utf8');
+      await collectUsageReport(store, options);
+      expect(requestIds(store)).toEqual(['b1', 'b2', 'b3', 'b4']);
+    } finally {
+      rmSync(root, { recursive: true, force: true });
+    }
+  });
+
+  test('removing a ZCode source log keeps its stored rows', async () => {
+    const root = tempRoot();
+    const zcodeRoot = join(root, 'zcode');
+    mkdirSync(zcodeRoot, { recursive: true });
+    const file = join(zcodeRoot, 'model-io-sess-gone.jsonl');
+    const row = (requestId: string) => ({
+      type: 'model_io',
+      requestId,
+      completedAt: `${DAY}T10:00:00.000Z`,
+      model: { modelId: 'glm-5.3' },
+      response: { usage: { inputTokens: 10, outputTokens: 2, totalTokens: 12 } },
+    });
+
+    try {
+      writeFileSync(file, jsonl([row('c1'), row('c2')]), 'utf8');
       const store = openMemoryDb();
       const options = {
         since: SINCE,
@@ -501,13 +612,9 @@ describe('usage report', () => {
       await collectUsageReport(store, options);
       expect(store.getUsageRecords(SINCE, UNTIL)).toHaveLength(2);
 
-      writeFileSync(file, jsonl([row('request-2', 3)]), 'utf8');
+      rmSync(file);
       await collectUsageReport(store, options);
-
-      const records = store.getUsageRecords(SINCE, UNTIL);
-      expect(records).toHaveLength(1);
-      expect(records[0]?.id).toContain('request-2');
-      expect(records[0]?.totalTokens).toBe(13);
+      expect(store.getUsageRecords(SINCE, UNTIL)).toHaveLength(2);
     } finally {
       rmSync(root, { recursive: true, force: true });
     }

@@ -1984,7 +1984,11 @@ export class Store {
       );
       const scannedAt = Date.now();
       for (const item of files) {
-        deleteRecords.run(item.file.path, item.scannedSince);
+        // zcode 不删(INV-3630):它的 model-io 日志只在会话存活期间存在,还会被原地重写、丢掉
+        // 较早的记录,索引里的行比 L0 活得久——按文件删除会把再也读不回来的历史行删掉。
+        // zcode 的 id 是「文件 + requestId」,重扫只命中同一批行,只做 upsert 就不会重复。
+        // 其它 provider 的日志只增不减,保留「删后重写」。
+        if (item.file.provider !== 'zcode') deleteRecords.run(item.file.path, item.scannedSince);
         this.writeUsageRecords(item.records, scannedAt);
         updateScan.run(
           item.file.path,
