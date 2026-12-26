@@ -2032,12 +2032,15 @@ export class Store {
       );
       const scannedAt = Date.now();
       for (const item of files) {
-        // zcode 不删(INV-3630):它的 model-io 日志只在会话存活期间存在,还会被原地重写、丢掉
-        // 较早的记录,索引里的行比 L0 活得久——按文件删除会把再也读不回来的历史行删掉。
-        // zcode 的 id 是「文件 + requestId」,重扫只命中同一批行,只做 upsert 就不会重复。
-        // 其它 provider 的日志只增不减,保留「删后重写」。
-        if (item.file.provider !== 'zcode') deleteRecords.run(item.file.path, item.scannedSince);
+        // zcode / grok-cli 不删(INV-3630 / INV-3666):它们的日志会被原地重写、丢掉较早的记录
+        // (zcode 的 model-io 日志还只在会话存活期间存在),索引里的行比 L0 活得久——按文件删除会把
+        // 再也读不回来的历史行删掉。两者的 id 都由记录自身得出,重扫只命中同一批行,只做 upsert
+        // 就不会重复。其它 provider 的日志只增不减,保留「删后重写」。
+        if (item.file.provider !== 'zcode' && item.file.provider !== 'grok-cli') {
+          deleteRecords.run(item.file.path, item.scannedSince);
+        }
         this.writeUsageRecords(item.records, scannedAt);
+        if (item.file.provider === 'grok-cli') this.retireGrokLineIndexRows(item.file.path, item.records);
         updateScan.run(
           item.file.path,
           item.file.provider,
@@ -2058,6 +2061,69 @@ export class Store {
     scannedSince = 0,
   ): void {
     this.replaceUsageRecordsForFiles([{ file, records, scannedSince, parsedBytes: file.size }]);
+  }
+
+  /**
+   * grok 行号 id 的收敛(INV-3666):升级前 grok 的行 id 以行号结尾,现在改成事件键(`g` + 12 位
+   * 十六进制)。grok 的行不再按文件删除,所以重扫一个文件后,凡是「按值与本次扫出的某条记录一致」
+   * 的行号 id 旧行都已经被新 id 的行取代——删掉,免得同一事件计两遍。对不上的旧行是文件里已经
+   * 轮转出去的历史,是唯一的副本,保留。
+   *
+   * 比较用时间、会话和「含缓存的 prompt 总数 / 输出 / 推理」:前两者与行号无关,后三者不受
+   * 拆缓存口径调整的影响,所以旧扫描器写入的行也认得出来。同值的旧行至多删到与新行一样多。
+   * 必须与写入在同一次 replaceUsageRecordsForFiles 事务里调用。
+   */
+  private retireGrokLineIndexRows(sourceFile: string, records: UsageRecord[]): void {
+    if (records.length === 0) return;
+    const valueKey = (timestamp: number, sessionId: string | null, prompt: number, output: number, reasoning: number) =>
+      `${timestamp}|${sessionId ?? ''}|${prompt}|${output}|${reasoning}`;
+    const superseded = new Map<string, number>();
+    const written = new Set<string>();
+    for (const record of records) {
+      written.add(record.id);
+      const key = valueKey(
+        record.timestamp,
+        record.sessionId ?? null,
+        record.inputTokens + record.cachedInputTokens + record.cacheCreationInputTokens,
+        record.outputTokens,
+        record.reasoningOutputTokens,
+      );
+      superseded.set(key, (superseded.get(key) ?? 0) + 1);
+    }
+    const prefix = `local:grok-cli:${sourceFile}:`;
+    // 行号 id 落在 prefix+"0" 与 prefix+":" 之间(':' 紧跟在 '9' 之后);新 id 以 'g' 开头,不在其中。
+    const legacy = this.db.query(
+      `SELECT id, timestamp, session_id, input_tokens, cached_input_tokens, cache_creation_input_tokens,
+              output_tokens, reasoning_output_tokens
+       FROM usage_records
+       WHERE source = 'local' AND provider = 'grok-cli' AND source_file = ? AND id >= ? AND id < ?`,
+    ).all(sourceFile, `${prefix}0`, `${prefix}:`) as Array<{
+      id: string;
+      timestamp: number;
+      session_id: string | null;
+      input_tokens: number;
+      cached_input_tokens: number;
+      cache_creation_input_tokens: number;
+      output_tokens: number;
+      reasoning_output_tokens: number;
+    }>;
+    if (legacy.length === 0) return;
+    const del = this.db.query('DELETE FROM usage_records WHERE id = ?');
+    for (const row of legacy) {
+      // 本次写入的行自己就是行号 id 时(例如调用方直接存旧行),不动它。
+      if (written.has(row.id)) continue;
+      const key = valueKey(
+        Number(row.timestamp),
+        row.session_id,
+        row.input_tokens + row.cached_input_tokens + row.cache_creation_input_tokens,
+        row.output_tokens,
+        row.reasoning_output_tokens,
+      );
+      const left = superseded.get(key) ?? 0;
+      if (left <= 0) continue;
+      del.run(row.id);
+      superseded.set(key, left - 1);
+    }
   }
 
   appendUsageRecordsForFile(
