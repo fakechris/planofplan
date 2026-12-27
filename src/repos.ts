@@ -15,14 +15,35 @@ export interface RepoRef {
 }
 
 const rootCache = new Map<string, string | undefined>();
+/**
+ * 目录 → 从这个目录往上走的结果(INV-3624)。`rootUp`:最近的 git 标记在它上面第几层;
+ * 没找到时 `checked`:从它往上(含自身)已经查过多少层没有标记。两样都与从哪里出发无关,
+ * 所以不同路径的行程可以互相接续。
+ */
+const dirWalk = new Map<string, { root?: string; rootUp?: number; checked?: number }>();
+/** 已确认不存在的目录:它们下面各级都不可能有标记,不必再逐层 stat。 */
+const missingDirs = new Set<string>();
 const urlCache = new Map<string, string>();
+let walkStats = 0;
 
 export function _clearRepoCache(): void {
   rootCache.clear();
+  dirWalk.clear();
+  missingDirs.clear();
   urlCache.clear();
+  walkStats = 0;
 }
 
+/** 测试用:找标记时 stat 过多少次。 */
+export function _repoWalkStatCount(): number {
+  return walkStats;
+}
+
+/** 往上最多查这么多层目录(含出发的那一层)。 */
+const WALK_STEPS = 16;
+
 function hasGitMarker(dir: string): boolean {
+  walkStats += 1;
   try {
     const st = statSync(`${dir}/.git`);
     return st.isDirectory() || st.isFile();
@@ -31,37 +52,109 @@ function hasGitMarker(dir: string): boolean {
   }
 }
 
+/** 目录确实不存在(ENOENT / ENOTDIR);读不到(权限等)不算。 */
+function isMissingDir(dir: string): boolean {
+  try {
+    statSync(dir);
+    return false;
+  } catch (error) {
+    const code = (error as NodeJS.ErrnoException).code;
+    return code === 'ENOENT' || code === 'ENOTDIR';
+  }
+}
+
+/** 标记所在目录 → 仓库根:.git 是文件(worktree / submodule)时取 gitdir 的上一级。 */
+function rootAtMarker(dir: string): string {
+  const marker = `${dir}/.git`;
+  let root = dir;
+  try {
+    if (statSync(marker).isFile()) {
+      const match = readFileSync(marker, 'utf8').match(/gitdir:\s*(.+)/);
+      if (match) {
+        let gitDir = match[1]!.trim();
+        if (gitDir.includes('$GIT_DIR')) gitDir = gitDir.replace(/\$GIT_DIR/g, dir);
+        const stripped = gitDir.replace(/\/worktrees\/[^/]+$/, '');
+        const parent = dirname(stripped);
+        if (parent && parent !== '.' && existsSync(parent)) root = parent;
+      }
+    }
+  } catch {
+    /* keep dir as root */
+  }
+  return root;
+}
+
 export function repoRootOf(path: string): string | undefined {
   const cached = rootCache.get(path);
   if (cached !== undefined || rootCache.has(path)) return cached;
+  // 从 path 逐层往上,每个目录只 stat 一次。此前只按路径缓存:工具输出里成千上万条不同的
+  // 路径往往共享上级目录,却各自走满 16 层——INV-3624 接入 LumenBox 后,一份 7MB 的
+  // transcript 里的路径跑了约一百万次 stat。目录级的记录只描述「往上有没有标记」,
+  // 不依赖出发点了多少层,所以答案与逐条走完全相同。
+  const visited: Array<{ dir: string; level: number }> = []; // 本次行程里亲自 stat 过、没有标记的目录
   let dir = path;
-  for (let i = 0; i < 16 && dir.length > 1; i++) {
-    if (hasGitMarker(dir)) {
-      const marker = `${dir}/.git`;
-      let root = dir;
-      try {
-        if (statSync(marker).isFile()) {
-          const match = readFileSync(marker, 'utf8').match(/gitdir:\s*(.+)/);
-          if (match) {
-            let gitDir = match[1]!.trim();
-            if (gitDir.includes('$GIT_DIR')) gitDir = gitDir.replace(/\$GIT_DIR/g, dir);
-            const stripped = gitDir.replace(/\/worktrees\/[^/]+$/, '');
-            const parent = dirname(stripped);
-            if (parent && parent !== '.' && existsSync(parent)) root = parent;
-          }
-        }
-      } catch {
-        /* keep dir as root */
-      }
-      rootCache.set(path, root);
-      return root;
+  let level = 0; // dir 在本次行程里的层数
+  // 出发点落在某个已知不存在的目录之下时,直接从那个目录接续:它下面各级都不存在,
+  // 也就没有标记,与逐层 stat 的结果相同。macOS 上 /home 是 autofs,碰一下不存在的
+  // /home/<用户> 要等十几毫秒;容器里的路径(/home/box/…)在 LumenBox 的日志里到处都是。
+  for (let probe = path, steps = 0; ; steps += 1) {
+    if (missingDirs.has(probe)) {
+      dir = probe;
+      level = steps;
+      break;
     }
+    const up = dirname(probe);
+    if (up === probe || up.length <= 1) break;
+    probe = up;
+  }
+  let root: string | undefined;
+  let foundAt = -1; // 标记所在的层数
+  let covered = 0; // 到文件系统根或预算为止,确认没有标记的层数
+  let markerBeyondBudget = false;
+  while (level < WALK_STEPS && dir.length > 1) {
+    const memo = dirWalk.get(dir);
+    if (memo?.rootUp !== undefined) {
+      // 从这个目录往上最近的标记在第 memo.rootUp 层,中间各层没有标记(上一次行程查过):
+      // 预算内够得着就是它,够不着就是没有。
+      if (level + memo.rootUp < WALK_STEPS) {
+        root = memo.root;
+        foundAt = level + memo.rootUp;
+      } else {
+        markerBeyondBudget = true;
+      }
+      break;
+    }
+    if (memo?.checked !== undefined) {
+      // 从这个目录往上 memo.checked 层都没有标记:直接跳过去,不再 stat。
+      const skip = Math.min(memo.checked, WALK_STEPS - level);
+      for (let s = 0; s < skip && dir.length > 1; s++) {
+        dir = dirname(dir);
+        level += 1;
+      }
+      continue;
+    }
+    if (hasGitMarker(dir)) {
+      root = rootAtMarker(dir);
+      foundAt = level;
+      dirWalk.set(dir, { root, rootUp: 0 });
+      break;
+    }
+    if (isMissingDir(dir)) missingDirs.add(dir);
+    visited.push({ dir, level });
     const up = dirname(dir);
     if (up === dir) break;
     dir = up;
+    level += 1;
   }
-  rootCache.set(path, undefined);
-  return undefined;
+  if (root !== undefined) {
+    for (const entry of visited) dirWalk.set(entry.dir, { root, rootUp: foundAt - entry.level });
+  } else {
+    // 没找到。标记在预算之外时,预算内的各层其实都查过了。
+    covered = markerBeyondBudget ? WALK_STEPS : level;
+    for (const entry of visited) dirWalk.set(entry.dir, { checked: covered - entry.level });
+  }
+  rootCache.set(path, root);
+  return root;
 }
 
 export function repoUrlOf(root: string): string | undefined {
