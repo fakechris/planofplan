@@ -10,6 +10,7 @@ import { buildHandoffPackage, sessionTail } from './handoff.ts';
 import { unavailableSessionIds, visibleInvariants } from './experience-graph.ts';
 import { searchMessageEvidence, searchSessionsByContent, messageEvidenceItem, readMessageEvidence, listMessageEvidencePage, eligibleMessageSessionIds, MESSAGE_FILTER_SCHEMA, SOURCE_REF_SCHEMA, MessageEvidenceError } from './message-evidence.ts';
 import { buildLineageReport, driftCleanMessage } from './lineage-report.ts';
+import { readSessionTrace, tracePreviewArg, traceView, traceViewArgs, TraceReadError } from './trace-reader.ts';
 import { readCachedRepoHistory, resolveRepoTarget } from './repo-history.ts';
 import { existsSync } from 'node:fs';
 import { join } from 'node:path';
@@ -298,9 +299,50 @@ function tailCharsArg(args: Record<string, unknown>): number | undefined {
   return n;
 }
 
+/** read_session(view=trace) 允许的参数:轨迹视图没有消息过滤,也没有 tail_chars。 */
+const TRACE_VIEW_ARGS: ReadonlySet<string> = new Set(['session_id', 'view', 'offset', 'limit', 'call_offset', 'call_limit', 'include_preview']);
+const TRACE_VIEW_DEFAULT_LIMIT = 5;
+/** 一个回合可能有上万次调用:先按这个上限截,再按字节预算往下减。 */
+const TRACE_VIEW_DEFAULT_CALL_LIMIT = 200;
+
+/**
+ * 会话轨迹视图(INV-3625):JSON,与 web 的 GET /api/sessions/:id/trace 是同一份投影。按回合计页、回合内
+ * 调用也截断,整页有字节预算:放不下就先少给回合,再少给回合内的调用(至少给一次调用)。续读位置在
+ * turns.next_offset / turns.next_call_offset。
+ */
+function toolReadSessionTrace(store: Store, args: Record<string, unknown>): string {
+  const sessionId = typeof args.session_id === 'string' ? args.session_id.trim() : '';
+  if (!sessionId) throw new ToolArgError('session_id is required (get it from session_search / repo_lineage result lines)');
+  const page = traceViewArgs(args, TRACE_VIEW_DEFAULT_LIMIT, TRACE_VIEW_DEFAULT_CALL_LIMIT);
+  try {
+    const trace = readSessionTrace(store, sessionId, { preview: tracePreviewArg(args, 'include_preview', 0) });
+    const render = (limit: number, callLimit: number) => JSON.stringify(traceView(trace, { ...page, limit, callLimit }));
+    let limit = page.limit;
+    let callLimit = page.callLimit;
+    let text = render(limit, callLimit);
+    while (Buffer.byteLength(text, 'utf8') > READ_SESSION_BYTE_BUDGET) {
+      if (limit > 1) limit = Math.max(1, Math.floor(limit / 2));
+      else if (callLimit > 1) callLimit = Math.max(1, Math.floor(callLimit / 2));
+      else break; // 单次调用就超预算:照给,宁可超一点也不返回空页
+      text = render(limit, callLimit);
+    }
+    return text;
+  } catch (error) {
+    if (error instanceof TraceReadError) throw new ToolArgError(error.message);
+    throw error;
+  }
+}
+
 function toolReadSession(store: Store, args: Record<string, unknown>): string {
   const sessionId = typeof args.session_id === 'string' ? args.session_id.trim() : '';
   if (!sessionId) throw new ToolArgError('session_id is required (get it from session_search / repo_lineage result lines)');
+  if (args.view !== undefined) {
+    if (args.view !== 'trace') throw new ToolArgError('view must be "trace"');
+    if (Object.keys(args).some((key) => !TRACE_VIEW_ARGS.has(key))) {
+      throw new ToolArgError('view=trace cannot be combined with message filters or tail_chars; page turns with offset and limit.');
+    }
+    return toolReadSessionTrace(store, args);
+  }
   const offset = Math.max(1, Math.floor(Number(args.offset ?? 1)) || 1);
   const limit = Math.min(100, Math.max(1, Math.floor(Number(args.limit ?? 30)) || 30));
   const role = args.role === 'user' || args.role === 'assistant' ? args.role : undefined;
@@ -920,6 +962,8 @@ const TOOLS: ToolDef[] = [
         limit: { type: 'number', description: '本页最多返回条数,默认 30,最大 100' },
         role: MESSAGE_FILTER_SCHEMA.role,
         tail_chars: { type: 'integer', minimum: TAIL_MIN, maximum: TAIL_MAX, description: '续接用:返回会话结尾的分层摘录(最近原文、较早一行、更早只计数)，不超过该字符预算；不能与 offset/limit/过滤条件同用' },
+        view: { type: 'string', enum: ['trace'], description: '可选:trace = 返回会话轨迹投影(JSON;回合 → 模型调用 → 工具调用,每次调用带 model、usage、起止与 SourceRef,未知量为 null 不是 0)。此时 offset/limit 按回合计,默认每页 5 回合,整页有字节预算,续读位置在 turns.next_offset。用户问"这个会话哪一步最费 token / 耗时多久 / 什么时候压缩了上下文"时用它。' },
+        include_preview: { type: 'boolean', description: 'view=trace 时可选:给每回合的用户消息附上开头最多 160 个字符;完整正文用 read_message。' },
       },
       required: ['session_id'],
       additionalProperties: false,
@@ -1156,7 +1200,7 @@ function handleMessage(store: Store, cfg: AppConfig, message: RpcMessage): { jso
         protocolVersion,
         capabilities: { tools: { listChanged: false } },
         serverInfo: { name: 'planofplan', version: `0.1.0+${getBuildInfo().shortCommitSha}` },
-        instructions: 'planofplan 是本机 coding agent 的洞察中枢:查订阅配额、token 用量,以及 会话→需求→commit 的谱系;session_search 找到会话后可用 read_session 分页深读消息正文。全部只读。',
+        instructions: 'planofplan 是本机 coding agent 的洞察中枢:查订阅配额、token 用量,以及 会话→需求→commit 的谱系;session_search 找到会话后可用 read_session 分页深读消息正文,read_session(view=trace) 看一条会话逐次模型调用的用量与耗时。全部只读。',
       });
     }
     case 'ping':
