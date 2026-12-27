@@ -20,6 +20,7 @@ import { extractAntigravityUsage, antigravityConversationId } from './antigravit
 import { wholeMtimeMs } from './mtime.ts';
 import { workBuddyModelOf, workBuddyNumericUsage, workbuddyProjectsRoot } from './workbuddy-session.ts';
 import { minimaxCodeModelOf, minimaxCodeNumericUsage, minimaxCodeSessionsRoot } from './minimax-code-session.ts';
+import { readZcodeNativeUsage, supersededZcodeModelIo, zcodeNativeDbPath, type ZcodeNativeCall } from './zcode-usage.ts';
 
 const DAY_MS = 86_400_000;
 
@@ -455,6 +456,50 @@ export function scanZcodeLogs(root: string, since = Date.now() - 30 * DAY_MS, un
  */
 export function healZcodeCachedInput(store: Store): number {
   return store.healZcodeUnsplitCache((model, usage) => costFor(model, usage));
+}
+
+/** 原生库里的一次调用 → 台账行。id 由消息或请求确定,重复读取落到同一行。 */
+function zcodeNativeRecord(call: ZcodeNativeCall, dbPath: string): UsageRecord {
+  return record(
+    `local:zcode-db:${call.key}`,
+    'zcode',
+    call.model,
+    call.timestamp,
+    {
+      inputTokens: call.inputTokens,
+      cachedInputTokens: call.cachedInputTokens,
+      cacheCreationInputTokens: call.cacheCreationInputTokens,
+      outputTokens: call.outputTokens,
+      reasoningOutputTokens: call.reasoningOutputTokens,
+      totalTokens: 0,
+    },
+    'local',
+    'measured',
+    { sessionId: call.sessionId, sourceFile: dbPath },
+  );
+}
+
+/**
+ * zcode 的用量以原生 sqlite 为准(INV-3673)。model-io 日志只在会话存活期间存在,刷新时读不到的
+ * 调用由原生库补齐:第一次读全量(存量回填),之后按游标续扫。原生行与已入库的 model-io 行
+ * 描述同一次调用时,后者被取代。原生库不在或读不到时什么也不做。返回读到的原生行数。
+ */
+export function ingestZcodeNativeUsage(store: Store, root: string): number {
+  const path = zcodeNativeDbPath(root);
+  if (!path) return 0;
+  const read = readZcodeNativeUsage(path, store.getZcodeNativeUsageState());
+  if (!read) return 0;
+  const records = read.calls.map((call) => zcodeNativeRecord(call, path));
+  store.applyZcodeNativeUsage(records, supersededZcodeModelIo(records, store.listZcodeModelIoUsage()), read.state);
+  return records.length;
+}
+
+/** 新扫到的 model-io 记录里,原生库已经记下的调用不再入库(INV-3673)。 */
+function withoutNativeDuplicates(store: Store, records: UsageRecord[]): UsageRecord[] {
+  const sessionIds = [...new Set(records.map((item) => item.sessionId).filter((id): id is string => id != null))];
+  if (sessionIds.length === 0) return records;
+  const superseded = new Set(supersededZcodeModelIo(store.listZcodeNativeUsage(sessionIds), records).map((row) => row.id));
+  return superseded.size === 0 ? records : records.filter((item) => !superseded.has(item.id));
 }
 
 function parseKimiCliRecord(
@@ -1447,6 +1492,8 @@ export async function collectUsageReport(store: Store, options: CollectUsageOpti
     : range.since;
   if (needsMigration) store.clearLocalUsageRecords();
   healZcodeCachedInput(store);
+  // 先入库原生库的调用,再扫 model-io:两源描述同一次调用时只留原生那一行(INV-3673)。
+  ingestZcodeNativeUsage(store, options.zcodeRoot ?? process.env.ZCODE_HOME ?? join(homedir(), '.zcode', 'cli'));
   const cached = new Map(store.getUsageScanFiles().map((file) => [file.path, file]));
   const discovered = localScanFiles(options, migrationSince);
   const changed = discovered.filter((file) => {
@@ -1496,9 +1543,11 @@ export async function collectUsageReport(store: Store, options: CollectUsageOpti
         cursorJson: JSON.stringify(result.cursor),
       });
     } else {
+      const scanned = scanLocalFile(file, migrationSince, range.until);
       replacements.push({
         file,
-        records: scanLocalFile(file, migrationSince, range.until),
+        // zcode:原生库已经记下的调用不再按 model-io 入库(INV-3673)。
+        records: file.provider === 'zcode' ? withoutNativeDuplicates(store, scanned) : scanned,
         scannedSince: migrationSince,
       });
     }

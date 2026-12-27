@@ -75,7 +75,11 @@ planofplan auth clear <slug>             清掉手动 key
   会话目录与编程 agent 文件快照接入（chat IndexedDB leveldb + `coding/snapshot`），
   本地无 token 数据、消耗显示 Unknown（sdk_storage 全加密，不虚构）；
   MiniMax Code CLI（`~/.minimax/v2/sessions/**/messages.jsonl`，usage 四字段
-  不相交，与 claude 壳路由的 MiniMax 轨道分开统计）。
+  不相交，与 claude 壳路由的 MiniMax 轨道分开统计）。ZCode 以它自己的 sqlite
+  （`~/.zcode/cli/db/db.sqlite`：0.15.0 起的 `model_usage` 表，加上更早的 assistant 消息 `tokens`）
+  为准，首次刷新把存量历史一次补齐，之后按游标续扫；`~/.zcode/cli/rollout` 的 model-io 日志只补
+  原生库不记的调用，同一次调用两处都有时只留一行。ZCode 没在运行时它的库是干净关闭的 WAL，
+  只读连接打不开，这一轮跳过、下次运行时再续。
 - Droid/Factory 的 `~/.factory/sessions` 当前只有 session/message 元数据，没有可靠的
   per-turn token ledger，因此不会把 `summaryTokens` 或消息数伪装成 token usage；Droid
   的真实组织 token consumption 仍使用 Factory Analytics。

@@ -28,6 +28,8 @@ import type {
   UsageRecord,
   UsageReport,
   UsageScanFile,
+  ZcodeNativeUsageState,
+  ZcodeUsageSignature,
   ExperienceNodeRecord,
   ExperienceNodeSaveResult,
   CommitProvenanceAuthor,
@@ -196,6 +198,9 @@ CREATE TABLE IF NOT EXISTS usage_scan_files (
   cursor_json TEXT
 );
 CREATE INDEX IF NOT EXISTS idx_usage_scan_files_provider ON usage_scan_files(provider);
+-- zcode 原生用量按会话查已入库的行,用来丢掉重复的 model-io 记录(INV-3673);部分索引只覆盖 zcode。
+CREATE INDEX IF NOT EXISTS idx_usage_records_zcode_session
+  ON usage_records(session_id, timestamp) WHERE provider = 'zcode' AND session_id IS NOT NULL;
 CREATE TABLE IF NOT EXISTS sessions (
   id TEXT PRIMARY KEY,
   provider TEXT NOT NULL,
@@ -562,6 +567,9 @@ export interface QuotaAlertRecord {
   createdAt: number;
   deliveredAt?: number | null;
 }
+
+/** zcode 原生库续扫游标在 maintenance_state 里的键(INV-3673)。 */
+export const ZCODE_NATIVE_USAGE_STATE_KEY = 'usage.zcode_native';
 
 export class Store {
   /** 简易嵌套事务:外层已开事务时直接执行,避免嵌套 BEGIN 报错。 */
@@ -1913,6 +1921,8 @@ export class Store {
     this.withTransaction(() => {
       this.db.exec(`DELETE FROM usage_records WHERE source = 'local'`);
       this.db.exec(`DELETE FROM usage_scan_files`);
+      // zcode 原生库的续扫游标一并清掉(INV-3673):否则只剩游标、没有行,原生行回不来。
+      this.db.query('DELETE FROM maintenance_state WHERE key = ?').run(ZCODE_NATIVE_USAGE_STATE_KEY);
     });
   }
 
@@ -2091,6 +2101,127 @@ export class Store {
         parsedBytes,
         cursorJson,
       );
+    });
+  }
+
+  // ── zcode 原生用量(INV-3673)─────────────────────────────────────────────
+
+  getZcodeNativeUsageState(): ZcodeNativeUsageState | null {
+    const raw = this.getMaintenanceState(ZCODE_NATIVE_USAGE_STATE_KEY);
+    if (raw == null) return null;
+    try {
+      const parsed = JSON.parse(raw) as Partial<ZcodeNativeUsageState>;
+      return parsed.v === 1
+        && typeof parsed.messageRowid === 'number'
+        && Number.isFinite(parsed.messageRowid)
+        && typeof parsed.startedAt === 'number'
+        && Number.isFinite(parsed.startedAt)
+        ? { v: 1, messageRowid: parsed.messageRowid, startedAt: parsed.startedAt }
+        : null;
+    } catch {
+      return null;
+    }
+  }
+
+  /**
+   * 已入库的 model-io 行。id 形如 `local:zcode:<文件>:<requestId>`,原生行是 `local:zcode-db:…`,
+   * 字典序落在 `local:zcode:` 与 `local:zcode;` 之间而 model-io 行不在。只按主键区间取:id 前缀
+   * 已经说明了它是谁,再写 provider / source 反而让优化器改走 source 索引去扫全部本地行
+   * (2026-12 实测 1.9 GB 的库上 110 ms–2.7 s,按主键区间是 0–2 ms)。
+   */
+  listZcodeModelIoUsage(): ZcodeUsageSignature[] {
+    return this.db.query(
+      `SELECT id, session_id AS sessionId, timestamp, input_tokens AS inputTokens,
+              cached_input_tokens AS cachedInputTokens,
+              cache_creation_input_tokens AS cacheCreationInputTokens,
+              output_tokens AS outputTokens
+       FROM usage_records
+       WHERE id >= 'local:zcode:' AND id < 'local:zcode;'`,
+    ).all() as ZcodeUsageSignature[];
+  }
+
+  /**
+   * 这些会话里已入库的原生行。`session_id IS NOT NULL` 写出来,优化器才认那个部分索引
+   * (idx_usage_records_zcode_session);不写则按 provider 索引扫全部 zcode 行。
+   */
+  listZcodeNativeUsage(sessionIds: string[]): ZcodeUsageSignature[] {
+    const rows: ZcodeUsageSignature[] = [];
+    const select = (chunk: string[]) => this.db.query(
+      `SELECT id, session_id AS sessionId, timestamp, input_tokens AS inputTokens,
+              cached_input_tokens AS cachedInputTokens,
+              cache_creation_input_tokens AS cacheCreationInputTokens,
+              output_tokens AS outputTokens
+       FROM usage_records
+       WHERE provider = 'zcode' AND session_id IS NOT NULL
+         AND id >= 'local:zcode-db:' AND id < 'local:zcode-db;'
+         AND session_id IN (${chunk.map(() => '?').join(',')})`,
+    ).all(...chunk) as ZcodeUsageSignature[];
+    // SQLite 绑定参数上限 999,分块查。
+    for (let i = 0; i < sessionIds.length; i += 500) rows.push(...select(sessionIds.slice(i, i + 500)));
+    return rows;
+  }
+
+  /** 库里这一行与读到的原生行内容相同(token、时刻、模型、成本;抓取时间不计)。 */
+  private zcodeNativeUsageStored(record: UsageRecord): boolean {
+    const row = this.db.query(
+      `SELECT timestamp, model, session_id, input_tokens, cached_input_tokens, cache_creation_input_tokens,
+              output_tokens, reasoning_output_tokens, total_tokens, estimated_cost_usd
+       FROM usage_records WHERE id = ?`,
+    ).get(record.id) as {
+      timestamp: number;
+      model: string;
+      session_id: string | null;
+      input_tokens: number;
+      cached_input_tokens: number;
+      cache_creation_input_tokens: number;
+      output_tokens: number;
+      reasoning_output_tokens: number;
+      total_tokens: number;
+      estimated_cost_usd: number | null;
+    } | null;
+    return row != null
+      && row.timestamp === record.timestamp
+      && row.model === record.model
+      && (row.session_id ?? null) === (record.sessionId ?? null)
+      && row.input_tokens === record.inputTokens
+      && row.cached_input_tokens === record.cachedInputTokens
+      && row.cache_creation_input_tokens === record.cacheCreationInputTokens
+      && row.output_tokens === record.outputTokens
+      && row.reasoning_output_tokens === record.reasoningOutputTokens
+      && row.total_tokens === record.totalTokens
+      && (row.estimated_cost_usd ?? null) === (record.estimatedCostUsd ?? null);
+  }
+
+  /**
+   * 原生行入库,同时删掉被它们取代的 model-io 行,游标与数据写在同一个事务里:不会出现
+   * 「model-io 行已删、原生行还没落」的中间态。删行带旧值比较(INV-3665 的同一取舍):读在
+   * 事务外,读到之后被别的写者改过的行不删,留到下一轮按签名重新判定。
+   *
+   * 只写有变化的行:续扫窗口里绝大多数行上一轮已经原样入过库,重写它们只是占写锁(daemon 与
+   * 扫描子进程共用这个库,INV-2076 的停摆就是写锁引起的)。没有新东西时不开写事务。
+   */
+  applyZcodeNativeUsage(
+    records: UsageRecord[],
+    superseded: ZcodeUsageSignature[],
+    state: ZcodeNativeUsageState,
+  ): void {
+    const stateJson = JSON.stringify(state);
+    const fresh = records.filter((record) => !this.zcodeNativeUsageStored(record));
+    if (fresh.length === 0 && superseded.length === 0 && this.getMaintenanceState(ZCODE_NATIVE_USAGE_STATE_KEY) === stateJson) return;
+    this.withTransaction(() => {
+      if (superseded.length > 0) {
+        const remove = this.db.query(
+          `DELETE FROM usage_records
+           WHERE id = ? AND timestamp = ? AND input_tokens = ? AND cached_input_tokens = ?
+             AND cache_creation_input_tokens = ? AND output_tokens = ?`,
+        );
+        for (const row of superseded) {
+          remove.run(row.id, row.timestamp, row.inputTokens, row.cachedInputTokens, row.cacheCreationInputTokens, row.outputTokens);
+        }
+      }
+      // 分批写,单条语句循环的参数对象不整批驻留。
+      for (let i = 0; i < fresh.length; i += 5_000) this.writeUsageRecords(fresh.slice(i, i + 5_000), Date.now());
+      this.setMaintenanceState(ZCODE_NATIVE_USAGE_STATE_KEY, stateJson);
     });
   }
 

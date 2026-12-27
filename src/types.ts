@@ -185,6 +185,29 @@ export interface UsageRecord {
   fetchedAt?: number;
 }
 
+/**
+ * zcode 原生库的续扫游标(INV-3673),存 maintenance_state 键值表。首次没有游标:读全量,
+ * 把存量历史补进台账;之后只读新增的部分。
+ */
+export interface ZcodeNativeUsageState {
+  v: 1;
+  /** message 表已读到的最大 rowid。 */
+  messageRowid: number;
+  /** model_usage 表已读到的最大 started_at。 */
+  startedAt: number;
+}
+
+/** zcode 两个用量来源判重时看的列:原生库的行与 model-io 日志的行按这几点对同一次调用。 */
+export interface ZcodeUsageSignature {
+  id: string;
+  sessionId?: string | null;
+  timestamp: number;
+  inputTokens: number;
+  cachedInputTokens: number;
+  cacheCreationInputTokens: number;
+  outputTokens: number;
+}
+
 /** Catalog row for one coding-agent session (work-graph M3). Token columns are
  *  a projection of usage_records, not a second ledger. */
 export interface SessionRecord {
