@@ -665,6 +665,47 @@ a.attr-sha:hover { text-decoration: underline; }
 .turn-tool { color: var(--muted); }
 .turn-tool p { color: var(--muted); font-family: var(--font-mono); font-size: var(--text-xs); line-height: 1.45; }
 
+/* ── 会话轨迹（INV-3625）：概览、prompt 曲线、回合列表 ── */
+.session-trace { margin-top: var(--space-4); max-width: 720px; }
+.session-trace h3 { margin: 0 0 8px; color: var(--muted); font-size: var(--text-xs); letter-spacing: var(--tracking-wide); text-transform: uppercase; }
+.session-trace h3 .muted { margin-left: 8px; letter-spacing: normal; text-transform: none; }
+.trace-overview { display: flex; flex-wrap: wrap; gap: 4px 16px; color: var(--text-soft); font-family: var(--font-mono); font-size: var(--text-xs); }
+.tc-svg { display: block; width: 100%; height: 112px; margin: 8px 0 4px; border: var(--border-width) solid var(--border); border-radius: var(--radius-input); background: var(--surface); }
+.tc-bar { stroke: none; }
+.tc-uncached { fill: var(--border-strong); }
+.tc-read { fill: var(--accent-2); }
+.tc-write { fill: var(--accent); }
+.tc-cache-unknown { fill: var(--accent-2-soft); }
+.tc-unknown { fill: var(--surface-hover); stroke: var(--border-strong); stroke-width: 1; stroke-dasharray: 2 2; }
+.tc-hit { fill: transparent; }
+.tc-compact { stroke: var(--warn); stroke-width: 2; stroke-dasharray: 4 4; }
+.trace-legend { display: flex; flex-wrap: wrap; gap: 4px 16px; color: var(--muted); font-size: var(--text-xs); }
+/* 图例色块是 HTML 元素,与上面 SVG 的 .tc-* 用同一组 token */
+.trace-legend i { display: inline-block; width: 8px; height: 8px; margin-right: 4px; border-radius: var(--radius-pill); vertical-align: baseline; }
+.trace-legend .sw-uncached { background: var(--border-strong); }
+.trace-legend .sw-read { background: var(--accent-2); }
+.trace-legend .sw-write { background: var(--accent); }
+.trace-legend .sw-cache-unknown { background: var(--accent-2-soft); }
+.trace-legend .sw-unknown { background: var(--surface-hover); border: var(--border-width) dashed var(--border-strong); }
+.trace-legend .sw-compact { width: 12px; height: 0; border-top: 2px dashed var(--warn); border-radius: 0; vertical-align: middle; }
+.trace-warn { margin-top: 8px; color: var(--muted); font-size: var(--text-xs); }
+.trace-turns { display: flex; flex-direction: column; gap: 4px; max-height: 420px; margin: 12px 0 0; padding: 0; overflow-y: auto; list-style: none; }
+.trace-turn { border: var(--border-width) solid var(--border); border-radius: var(--radius-input); background: var(--surface); }
+.trace-turn-head { display: flex; flex-wrap: wrap; align-items: baseline; gap: 4px 12px; width: 100%; padding: 8px 12px; border: 0; background: transparent; color: var(--text-soft); text-align: left; font-size: var(--text-sm); cursor: pointer; }
+.trace-turn-head:hover { background: var(--surface-hover); }
+.trace-turn-title { flex: 1 1 240px; min-width: 0; overflow: hidden; color: var(--text); font-family: var(--font-serif); text-overflow: ellipsis; white-space: nowrap; }
+.trace-turn-meta { color: var(--muted); font-family: var(--font-mono); font-size: var(--text-xs); }
+.trace-calls { padding: 0 12px 8px; border-top: var(--border-width) solid var(--border); }
+.trace-calls[hidden] { display: none; }
+.trace-call { display: grid; grid-template-columns: 32px minmax(80px, 140px) 1fr auto; gap: 4px 12px; align-items: baseline; margin-top: 8px; font-family: var(--font-mono); font-size: var(--text-xs); color: var(--text-soft); }
+.trace-call-ordinal { color: var(--muted); }
+.trace-call-model { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.trace-call.is-error .trace-call-model { color: var(--danger); }
+.trace-call-time { color: var(--muted); white-space: nowrap; }
+.trace-tools { grid-column: 2 / -1; color: var(--muted); }
+.trace-tools .err { color: var(--danger); }
+.trace-more { margin-top: 8px; }
+
 /* ── plan cards（PlanCard + QuotaWindow） ─────────────────── */
 
 .grid { display: grid; grid-template-columns: repeat(auto-fill, minmax(380px, 1fr)); gap: 16px; padding-top: 16px; padding-bottom: 60px; }

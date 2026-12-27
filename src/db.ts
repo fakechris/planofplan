@@ -185,6 +185,10 @@ CREATE TABLE IF NOT EXISTS usage_records (
 );
 CREATE INDEX IF NOT EXISTS idx_usage_records_time ON usage_records(timestamp);
 CREATE INDEX IF NOT EXISTS idx_usage_records_provider_model ON usage_records(provider, model, timestamp);
+-- 会话轨迹按会话取台账行(INV-3625)。没有 session_id 的行(官方台账导入、不落会话的
+-- provider)不进这个索引。只加索引不改表,IF NOT EXISTS 让存量库在下次打开时补上。
+CREATE INDEX IF NOT EXISTS idx_usage_records_session
+  ON usage_records(session_id, timestamp) WHERE session_id IS NOT NULL;
 CREATE TABLE IF NOT EXISTS usage_scan_files (
   path TEXT PRIMARY KEY,
   provider TEXT NOT NULL,

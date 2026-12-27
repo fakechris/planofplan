@@ -95,7 +95,7 @@ function whereFilters(args: Record<string, unknown>, params: Array<string | numb
   return clauses.join(' AND ');
 }
 
-function sourceRef(row: MessageEvidenceRow): SourceRef {
+export function sourceRef(row: MessageEvidenceRow): SourceRef {
   const revision = createHash('sha256').update(JSON.stringify([
     row.provider, row.sessionId, row.id, row.seq, row.role, row.kind, row.timestamp,
     row.fullText ?? row.text, row.fullText != null, row.parserVersion,
@@ -120,6 +120,20 @@ export function eligibleMessageSessionIds(store: Store, args: Record<string, unk
   const rows = store.db.query(`SELECT DISTINCT s.id FROM sessions s LEFT JOIN session_messages m ON m.session_id=s.id
     WHERE ${where}`).all(...params) as Array<{ id: string }>;
   return new Set(rows.map((row) => row.id));
+}
+
+/** 索引行 + 原生日志上报的 input / output(只有部分 provider 的助手行有)。 */
+export type IndexedMessageRow = MessageEvidenceRow & { inputTokens: number | null; outputTokens: number | null };
+
+/**
+ * 逐行读取一个会话的全部索引行(按 seq),不一次物化。每行的 SourceRef 与 listMessageEvidencePage
+ * 同算法,所以 read_message 能原样校验。
+ */
+export function* iterateMessageEvidenceRows(store: Store, sessionId: string): Generator<IndexedMessageRow> {
+  const stmt = store.db.query(`SELECT ${COLUMNS}, m.input_tokens AS inputTokens, m.output_tokens AS outputTokens
+    FROM session_messages m JOIN sessions s ON s.id=m.session_id
+    WHERE m.session_id=? ORDER BY m.seq, m.id`);
+  yield* stmt.iterate(sessionId) as IterableIterator<IndexedMessageRow>;
 }
 
 /** Ordinals are view positions; source_seq and SourceRef remain stable across filters. */

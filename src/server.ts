@@ -33,6 +33,7 @@ import { getAgentStatus } from './agent-status.ts';
 import { spawnSelf } from './spawn.ts';
 import { ScanQueue } from './scan-queue.ts';
 import { registerMessageEvidenceRoutes } from './message-evidence.ts';
+import { readSessionTrace, TRACE_PREVIEW_MAX, tracePreviewArg, traceView, traceViewArgs, TraceReadError } from './trace-reader.ts';
 import { checkQuotaAlerts, DEFAULT_ALERT_SETTINGS } from './quota-alerts.ts';
 import { buildQuotaHistory, DAY_MS, parseQuotaHistoryBucketMs, parseQuotaHistoryDays } from './quota-history.ts';
 import { snapshotRetentionDays } from './db.ts';
@@ -840,6 +841,21 @@ export function createServer(store: Store, scheduler: Scheduler, cfg: AppConfig,
     const session = store.getSession(id);
     if (!session) return c.json({ ok: false, error: 'unknown session' }, 404);
     return c.json(await readTranscript(session));
+  });
+
+  // 会话轨迹(INV-3625):回合 → 模型调用 → 工具调用。与 MCP read_session(view=trace) 是同一份投影;
+  // 隐藏与墓碑会话一律 404。preview 是 web 给回合起标题用的用户消息开头,默认带。
+  app.get('/api/sessions/:id/trace', (c) => {
+    const id = decodeURIComponent(c.req.param('id'));
+    try {
+      const query: Record<string, unknown> = { ...c.req.query() };
+      const page = traceViewArgs(query, 20);
+      const trace = readSessionTrace(store, id, { preview: tracePreviewArg(query, 'preview', TRACE_PREVIEW_MAX) });
+      return c.json(traceView(trace, { ...page, chart: true }));
+    } catch (error) {
+      if (error instanceof TraceReadError) return c.json({ error: { code: error.code, message: error.message } }, error.status);
+      throw error;
+    }
   });
 
   // 文件 → 碰过它的 session(obelisk fileHistory 的对应物)

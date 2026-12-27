@@ -646,6 +646,7 @@ function renderSessions(list) {
       });
     });
     void loadSessionTranscript(open.id);
+    void loadSessionTrace(open.id);
     void loadSessionAttribution(open);
     void loadSessionLaunch(open);
     void loadSessionTodos(open.id);
@@ -863,6 +864,206 @@ function transcriptHtml(data) {
     <div class="transcript">${turns || `<div class="muted">${tr('没有可读的对话正文')}</div>`}</div>
     ${data.truncated ? `<div class="muted">${tr('正文已截断（大日志只读前若干轮）')}</div>` : ''}
   `;
+}
+
+// ── 会话轨迹（INV-3625）：回合 → 模型调用 → 工具调用 ───────────────
+// 数据来自 /api/sessions/:id/trace，与 MCP read_session(view=trace) 是同一份投影。曲线由 trace-chart.js
+// 画（服务端已降采样）。未知量显示「未知」，不画成 0。一个回合可能有上万次调用：页内的回合只带出
+// 前面若干次，「加载更多」先续完这个回合的调用，再续后面的回合。
+
+const TRACE_PAGE = 20;
+
+async function loadSessionTrace(id) {
+  const box = document.getElementById('sessionTrace');
+  if (!box) return;
+  box.innerHTML = `<div class="muted">${tr('读取轨迹…')}</div>`;
+  try {
+    const view = await request(`/api/sessions/${encodeURIComponent(id)}/trace?limit=${TRACE_PAGE}`);
+    if (!view.overview.turns) {
+      box.innerHTML = `<h3>${tr('轨迹')}</h3><div class="muted">${tr('没有可重建的调用：索引里没有消息，台账里也没有用量。')}</div>`;
+      return;
+    }
+    box.innerHTML = traceHtml(view);
+    bindTraceToggles(box);
+    bindTraceMore(box, id);
+  } catch (error) {
+    box.innerHTML = `<div class="muted">${escapeHtml(error.message)}</div>`;
+  }
+}
+
+/** 已知就用给定格式，未知写「未知」。 */
+function fmtOrUnknown(value, format) {
+  return value == null ? tr('未知') : format(value);
+}
+
+/** 时长：不到 1 秒 / 秒 / 分秒 / 小时分。 */
+function fmtSpan(ms) {
+  if (ms == null) return tr('未知');
+  if (ms < 1000) return tr('不到 1 秒');
+  const seconds = Math.round(ms / 1000);
+  if (seconds < 60) return tr`${seconds} 秒`;
+  const minutes = Math.floor(seconds / 60);
+  if (minutes < 60) return tr`${minutes} 分 ${seconds % 60} 秒`;
+  return tr`${Math.floor(minutes / 60)} 小时 ${minutes % 60} 分`;
+}
+
+/** 一次模型调用的读数：用量、缓存、时长。供列表行使用。 */
+function traceCallText(call) {
+  const usage = call.usage || {};
+  const unknown = usage.state === 'missing' || usage.state === 'invalid';
+  const usageText = unknown
+    ? tr('这次调用没有用量记录')
+    : `${tr`入 ${fmtOrUnknown(usage.inputTokens, fmtTokens)}`} · ${tr`出 ${fmtOrUnknown(usage.outputTokens, fmtTokens)}`}`;
+  const cacheText = !unknown && (usage.cacheReadInputTokens != null || usage.cacheCreationInputTokens != null)
+    ? tr`缓存读 ${fmtOrUnknown(usage.cacheReadInputTokens, fmtTokens)} · 缓存写 ${fmtOrUnknown(usage.cacheCreationInputTokens, fmtTokens)}`
+    : '';
+  const kind = call.durationKind === 'measured' ? tr('实测') : call.durationKind === 'bounded' ? tr('上界') : '';
+  return { usageText, cacheText, kind, timeText: `${fmtSpan(call.durationMs)}${kind ? ` · ${kind}` : ''}` };
+}
+
+/** 曲线上一根柱的读数（可能合并了几次调用）。 */
+function traceBucketText(bucket, index, chart) {
+  const first = chart.slice(0, index).reduce((sum, item) => sum + item.calls, 0) + 1;
+  const last = first + bucket.calls - 1;
+  const label = bucket.calls === 1 ? tr`第 ${first} 次调用` : tr`第 ${first}–${last} 次调用`;
+  const input = bucket.inputTokens == null
+    ? tr('用量未知')
+    : `${tr`入 ${fmtTokens(bucket.inputTokens)}`}${bucket.kind === 'cache-unknown'
+      ? ` · ${tr('缓存拆分未知')}`
+      : ` · ${tr`缓存读 ${fmtTokens(bucket.cacheReadInputTokens)} · 缓存写 ${fmtTokens(bucket.cacheCreationInputTokens)}`}`}`;
+  return `${label} · ${tr`回合 ${bucket.turn}`} · ${input}`;
+}
+
+function traceHtml(view) {
+  const overview = view.overview;
+  const ledger = overview.ledger;
+  const { turns } = view;
+  const ledgerDiff = overview.modelCalls - ledger.rows;
+  const ledgerText = ledgerDiff === 0
+    ? `${tr`${overview.modelCalls} 次模型调用`} · ${tr`台账 ${ledger.rows} 行`}`
+    : `${tr`${overview.modelCalls} 次模型调用`} · ${tr`台账 ${ledger.rows} 行`} · ${tr`与台账相差 ${Math.abs(ledgerDiff)}`}`;
+  const notes = [];
+  if (ledger.ledgerOnly + ledger.nativeUsage + ledger.unmeasured > 0) {
+    notes.push(tr`台账对照：${ledger.matched} 行对上、${ledger.ledgerOnly} 行只有台账、${ledger.nativeUsage} 次调用只有原生用量、${ledger.unmeasured} 次未计量`);
+  }
+  if (overview.failures == null) notes.push(tr('工具结果未入索引，失败数未知'));
+  const hitRate = overview.cacheHitRate == null ? tr('未知') : `${Math.round(overview.cacheHitRate * 100)}%`;
+  const text = {
+    label: () => tr('prompt 曲线：每根柱是一次模型调用的输入（含缓存）'),
+    title: (bucket, index) => traceBucketText(bucket, index, view.chart || []),
+    compaction: (turn) => tr`回合 ${turn} 在这里压缩了上下文`,
+  };
+  return `
+    <h3>${tr('轨迹')}<span class="muted">${tr('回合 → 模型调用 → 工具调用')}</span></h3>
+    <div class="trace-overview">
+      <span>${tr`回合 ${overview.turns}`}</span>
+      <span>${ledgerText}</span>
+      <span>${tr`缓存命中率 ${hitRate}`}</span>
+      <span>${tr`${overview.toolCalls} 次工具调用`} · ${tr`${overview.subAgents} 个子 Agent`} · ${tr`失败 ${fmtOrUnknown(overview.failures, String)} 次`}</span>
+      <span>${tr`模型耗时 ${fmtSpan(overview.modelTimeMs)}`}</span>
+      <span>${tr`会话耗时 ${fmtSpan(overview.spanMs)}（上界）`}</span>
+      ${overview.compactions > 0 ? `<span>${tr`上下文压缩 ${overview.compactions} 次`}</span>` : ''}
+    </div>
+    ${TraceChart.chart(view, text)}
+    <div class="trace-legend">
+      <span><i class="sw-uncached"></i>${tr('未命中')}</span>
+      <span><i class="sw-read"></i>${tr('缓存读')}</span>
+      <span><i class="sw-write"></i>${tr('缓存写')}</span>
+      <span><i class="sw-cache-unknown"></i>${tr('缓存拆分未知')}</span>
+      <span><i class="sw-unknown"></i>${tr('用量未知')}</span>
+      <span><i class="sw-compact"></i>${tr('上下文压缩')}</span>
+    </div>
+    ${notes.map((note) => `<div class="trace-warn">${escapeHtml(note)}</div>`).join('')}
+    <ol class="trace-turns">${turns.items.map(traceTurnHtml).join('')}</ol>
+    ${traceMoreHtml(turns)}
+  `;
+}
+
+function traceMoreHtml(turns) {
+  if (turns.next_offset == null) return '';
+  const label = turns.next_call_offset == null ? tr('加载更多回合') : tr('加载更多调用');
+  return `<button type="button" class="secondary-btn trace-more" data-trace-more="${turns.next_offset}" data-trace-call="${turns.next_call_offset ?? ''}">${label}</button>`;
+}
+
+function traceTurnHtml(turn) {
+  const summary = turn.summary;
+  const shown = turn.modelCalls.length;
+  const partial = shown < turn.calls_total
+    ? `<div class="trace-warn">${escapeHtml(tr`显示第 ${turn.calls_from}–${turn.calls_from + shown - 1} 次调用，共 ${turn.calls_total} 次`)}</div>`
+    : '';
+  return `
+    <li class="trace-turn" data-trace-turn="${turn.index}">
+      <button type="button" class="trace-turn-head" data-trace-toggle aria-expanded="false">
+        <span class="trace-turn-title">${escapeHtml(tr`回合 ${turn.index}`)} ${escapeHtml(turn.userMessage?.preview || tr('没有用户消息'))}</span>
+        <span class="trace-turn-meta">${escapeHtml(tr`${summary.steps} 步 · ${summary.toolCalls} 次工具 · ${summary.subAgents} 个子 Agent`)}</span>
+        <span class="trace-turn-meta">${escapeHtml(tr`失败 ${fmtOrUnknown(summary.failures, String)} 次`)} · ${escapeHtml(fmtSpan(turn.durationMs))}</span>
+      </button>
+      <div class="trace-calls" hidden>${partial}${turn.modelCalls.map((call, index) => traceCallHtml(call, turn.calls_from + index - 1)).join('')}</div>
+    </li>`;
+}
+
+function traceCallHtml(call, index) {
+  const { usageText, cacheText, timeText } = traceCallText(call);
+  const tools = call.toolCalls
+    .map((tool) => `<span class="${tool.isError === true ? 'err' : ''}">${escapeHtml(tool.name)}${tool.isError === true ? ` (${tr('出错')})` : ''}</span>`)
+    .join(' · ');
+  return `
+    <div class="trace-call${call.status === 'error' ? ' is-error' : ''}">
+      <span class="trace-call-ordinal">#${index + 1}</span>
+      <span class="trace-call-model">${escapeHtml(call.model || tr('未知'))}</span>
+      <span class="trace-call-usage">${escapeHtml(usageText)}${cacheText ? ` · ${escapeHtml(cacheText)}` : ''}</span>
+      <span class="trace-call-time">${escapeHtml(timeText)}</span>
+      ${tools ? `<span class="trace-tools">${tools}</span>` : ''}
+    </div>`;
+}
+
+function bindTraceToggles(root) {
+  root.querySelectorAll('[data-trace-toggle]').forEach((button) => {
+    button.addEventListener('click', () => {
+      const panel = button.parentElement.querySelector('.trace-calls');
+      if (!panel) return;
+      panel.hidden = !panel.hidden;
+      button.setAttribute('aria-expanded', String(!panel.hidden));
+    });
+  });
+}
+
+/** 追加下一页:续读位置在同一个回合内时,把调用接到那个回合下面;否则追加新的回合。没有下一页时去掉按钮。 */
+function bindTraceMore(box, id) {
+  box.querySelector('[data-trace-more]')?.addEventListener('click', async (event) => {
+    const button = event.currentTarget;
+    button.disabled = true;
+    const offset = Number(button.getAttribute('data-trace-more'));
+    const callOffset = Number(button.getAttribute('data-trace-call')) || 1;
+    try {
+      const query = `offset=${offset}&limit=${TRACE_PAGE}${callOffset > 1 ? `&call_offset=${callOffset}` : ''}`;
+      const view = await request(`/api/sessions/${encodeURIComponent(id)}/trace?${query}`);
+      const list = box.querySelector('.trace-turns');
+      if (!list) return;
+      const fragment = document.createElement('template');
+      fragment.innerHTML = view.turns.items.map(traceTurnHtml).join('');
+      const [head, ...rest] = [...fragment.content.querySelectorAll('.trace-turn')];
+      const first = view.turns.items[0];
+      const continuing = first && first.calls_from > 1 && list.querySelector(`.trace-turn[data-trace-turn="${first.index}"] .trace-calls`);
+      if (continuing && head) {
+        // 续读的那一回合已经画过:只把新的调用行接上去(它是展开状态)
+        continuing.hidden = false;
+        continuing.insertAdjacentHTML('beforeend', head.querySelector('.trace-calls')?.innerHTML ?? '');
+        list.append(...rest);
+      } else {
+        list.append(fragment.content);
+      }
+      bindTraceToggles(box);
+      const more = traceMoreHtml(view.turns);
+      if (more) button.insertAdjacentHTML('afterend', more);
+      button.remove();
+      if (more) bindTraceMore(box, id);
+    } catch (error) {
+      showToast(error.message, true);
+    } finally {
+      button.disabled = false;
+    }
+  });
 }
 
 // ── 归因链展示:文件 touch + commit ─────────────────────────────
@@ -3104,6 +3305,7 @@ function sessionDetailHtml(session, pool) {
     <div id="sessionFiles" class="session-attrs"></div>
     <div id="sessionCommits" class="session-attrs"></div>
     ${relatedHtml}
+    <div id="sessionTrace" class="session-trace"></div>
     <div id="sessionTranscript" class="session-transcript"></div>
   `;
 }
