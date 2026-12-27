@@ -74,6 +74,12 @@ planofplan auth clear <slug>             清掉手动 key
   记录到的请求（assistant 主响应不落 usage，不虚构）；豆包（DoubaoWork）
   会话目录与编程 agent 文件快照接入（chat IndexedDB leveldb + `coding/snapshot`），
   本地无 token 数据、消耗显示 Unknown（sdk_storage 全加密，不虚构）；
+  LumenBox（AgentBox）的 `~/.agentbox`（`AGENTBOX_HOME` 可改）按只读 L0 源接入：用量台账
+  `usage.jsonl` 按 `seq` 游标续扫，provider 记为 `lumenbox`，四段 token 原样入库并保留
+  用途（kind）、计量状态（metering）与 agent / work / turn 标识；被拒绝的调用与零 token
+  行不入账；`metering` 标了却不是 `complete` 的行 token 照收、成本显示 Unknown（与
+  LumenBox 自己的花费报表同规则：计数不计价）；home 的 `FORMAT` 高于本版本读过的（3）时
+  整个来源跳过；
   MiniMax Code CLI（`~/.minimax/v2/sessions/**/messages.jsonl`，usage 四字段
   不相交，与 claude 壳路由的 MiniMax 轨道分开统计）。
 - Droid/Factory 的 `~/.factory/sessions` 当前只有 session/message 元数据，没有可靠的
@@ -419,8 +425,10 @@ adapter 接口见 `src/types.ts`。MiniMax 的端点/解析规格出处：CodexB
 
 ### 本地会话与 token 来源
 
-session 目录覆盖 14 个 provider：Claude Code、Codex、Grok CLI、DSH、Kimi CLI、ZCode、
-Factory Droid、Antigravity、OpenCode、Amp、WorkBuddy、豆包（DoubaoWork）、MiniMax Code、Devin。
+session 目录覆盖 15 个 provider：Claude Code、Codex、Grok CLI、DSH、Kimi CLI、ZCode、
+Factory Droid、Antigravity、OpenCode、Amp、WorkBuddy、豆包（DoubaoWork）、MiniMax Code、Devin、
+LumenBox（`~/.agentbox/agents/<agentId>/` 下的 `conversation.jsonl` 与 `conversations/*.jsonl`，
+含 `/new` 之后的各上下文 epoch；user 角色里 host 写的续跑提示、同事唤醒与模板提示不当用户原话）。
 其中 token 消耗能否入账取决于本地日志是否带可靠 usage，详见上文 Usage & Spend 说明；
 没有可靠 token 数据的来源显示 Unknown，不虚构。
 

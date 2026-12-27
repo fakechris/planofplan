@@ -18,6 +18,7 @@ import { collectSessionCatalog } from './sessions.ts';
 import { modelPriceFor } from './pricing.ts';
 import { extractAntigravityUsage, antigravityConversationId } from './antigravity-usage.ts';
 import { wholeMtimeMs } from './mtime.ts';
+import { lumenboxSourceAvailable, lumenboxUsagePath } from './lumenbox-session.ts';
 import { workBuddyModelOf, workBuddyNumericUsage, workbuddyProjectsRoot } from './workbuddy-session.ts';
 import { minimaxCodeModelOf, minimaxCodeNumericUsage, minimaxCodeSessionsRoot } from './minimax-code-session.ts';
 
@@ -53,6 +54,8 @@ export interface CollectUsageOptions extends UsageScanOptions {
   workbuddyRoot?: string;
   doubaoRoot?: string;
   minimaxCodeRoot?: string;
+  /** LumenBox home(默认 ~/.agentbox,AGENTBOX_HOME 可改)。 */
+  lumenboxRoot?: string;
 }
 
 function finiteNumber(value: unknown): number {
@@ -738,6 +741,162 @@ export function scanMinimaxCodeLogs(root: string, since = Date.now() - 30 * DAY_
   );
 }
 
+// ── LumenBox 用量台账(INV-3624) ───────────────────────────────────
+// `~/.agentbox/usage.jsonl`:一次模型调用一行,seq 单调递增、跨重启与压缩保留——LumenBox 的
+// 文档把它定位为给外部 collector 拉取的,读者记一个 seq 游标就够了。四段 token 本来就不
+// 重叠(inputTokens 不含缓存),不拆列。只追加新行,不按扫描窗口删改。
+
+const LUMENBOX_USAGE_CURSOR_VERSION = 1;
+/** metering 标了却不是 complete:token 照实入库,但成本不估(LumenBox spend.ts 同规则:计数不计价)。 */
+const LUMENBOX_UNMEASURED = new Set(['cache_unknown', 'missing', 'invalid']);
+
+export interface LumenBoxUsageCursor {
+  v: typeof LUMENBOX_USAGE_CURSOR_VERSION;
+  /** 已读过的最大 seq;下一轮只读比它大的行。 */
+  seq: number;
+}
+
+export interface LumenBoxUsageStats {
+  /** 游标之后读过的行(含坏行)。 */
+  lines: number;
+  /** 解析不了、不是对象、缺 seq 或时间读不出的行。 */
+  badLines: number;
+  /** 四段都是 0 的行(anomaly 记录、没有上报用量的回合)。 */
+  skippedZero: number;
+  /** 其中是被拒绝的调用(quota_hold / retry_after):tokens 为 0,本来就不是用量。 */
+  skippedRejected: number;
+  /** metering 不是 complete 的入库行:成本记 Unknown。 */
+  unmeasured: number;
+}
+
+export interface LumenBoxUsageScan {
+  records: UsageRecord[];
+  cursor: LumenBoxUsageCursor;
+  stats: LumenBoxUsageStats;
+}
+
+export function parseLumenBoxUsageCursor(json: string | null | undefined): LumenBoxUsageCursor | null {
+  if (!json) return null;
+  try {
+    const parsed = JSON.parse(json) as Partial<LumenBoxUsageCursor>;
+    if (parsed.v !== LUMENBOX_USAGE_CURSOR_VERSION) return null;
+    const seq = parsed.seq;
+    if (typeof seq !== 'number' || !Number.isSafeInteger(seq) || seq < 0) return null;
+    return { v: LUMENBOX_USAGE_CURSOR_VERSION, seq };
+  } catch {
+    return null;
+  }
+}
+
+/**
+ * 读台账里 seq 大于游标的行。文件读不到返回 null。
+ * - 末尾没有换行的一行是正在写的:留给下一轮,游标不越过它。
+ * - 文件里最大的 seq 比游标还小,说明台账被换过(压缩后只剩尾部,或清空重来):从头重读。
+ *   行的 id 带着 `at`,同一行重读 id 不变(入库是 upsert),新台账里的同号行是另一条记录。
+ */
+export function scanLumenBoxUsageLedger(path: string, previous: LumenBoxUsageCursor | null): LumenBoxUsageScan | null {
+  let raw: string;
+  try {
+    raw = readFileSync(path, 'utf8');
+  } catch {
+    return null;
+  }
+  const lines = raw.split('\n');
+  if (lines.at(-1) === '') lines.pop();
+  else if (!raw.endsWith('\n')) lines.pop();
+  const stats: LumenBoxUsageStats = { lines: 0, badLines: 0, skippedZero: 0, skippedRejected: 0, unmeasured: 0 };
+  const seqOf = (value: unknown): number | null => {
+    if (!value || typeof value !== 'object' || Array.isArray(value)) return null;
+    const seq = (value as { seq?: unknown }).seq;
+    return typeof seq === 'number' && Number.isSafeInteger(seq) && seq > 0 ? seq : null;
+  };
+  let maxSeq = 0;
+  for (const line of lines) {
+    if (!line.trim()) continue;
+    let value: unknown;
+    try {
+      value = JSON.parse(line);
+    } catch {
+      continue;
+    }
+    maxSeq = Math.max(maxSeq, seqOf(value) ?? 0);
+  }
+  const sinceSeq = previous != null && maxSeq >= previous.seq ? previous.seq : 0;
+  const records: UsageRecord[] = [];
+  for (const line of lines) {
+    if (!line.trim()) continue;
+    let value: unknown;
+    try {
+      value = JSON.parse(line);
+    } catch {
+      stats.badLines += 1;
+      stats.lines += 1;
+      continue;
+    }
+    const seq = seqOf(value);
+    if (seq == null) {
+      stats.badLines += 1;
+      stats.lines += 1;
+      continue;
+    }
+    if (seq <= sinceSeq) continue;
+    stats.lines += 1;
+    const row = value as Record<string, unknown>;
+    const at = typeof row.at === 'string' ? row.at : '';
+    const timestamp = Date.parse(at);
+    if (!at || !Number.isFinite(timestamp)) {
+      stats.badLines += 1;
+      continue;
+    }
+    const inputTokens = finiteNumber(row.inputTokens);
+    const cachedInputTokens = finiteNumber(row.cacheReadTokens);
+    const cacheCreationInputTokens = finiteNumber(row.cacheWriteTokens);
+    const outputTokens = finiteNumber(row.outputTokens);
+    if (inputTokens + cachedInputTokens + cacheCreationInputTokens + outputTokens === 0) {
+      if (row.rejection != null) stats.skippedRejected += 1;
+      else stats.skippedZero += 1;
+      continue;
+    }
+    const text = (field: unknown): string | null => (typeof field === 'string' && field ? field : null);
+    const agentId = text(row.agentId);
+    const conversation = text(row.conversation);
+    const metering = text(row.metering);
+    const recordRow = record(
+      `local:lumenbox:${seq}:${at}`,
+      'lumenbox',
+      stableModel(row.model),
+      timestamp,
+      {
+        inputTokens,
+        cachedInputTokens,
+        cacheCreationInputTokens,
+        outputTokens,
+        reasoningOutputTokens: 0,
+        totalTokens: inputTokens + cachedInputTokens + cacheCreationInputTokens + outputTokens,
+      },
+      'local',
+      'measured',
+      {
+        // 会话 id 与会话目录对齐(lumenbox:<agentId>:<conversation>);没有 conversation 的调用
+        // (摘要、记忆这类 aside 调用)不挂会话,agent / work 标识照留。
+        sessionId: agentId != null && conversation != null ? `${agentId}:${conversation}` : null,
+        sourceFile: path,
+      },
+    );
+    if (metering != null && LUMENBOX_UNMEASURED.has(metering)) {
+      recordRow.estimatedCostUsd = null;
+      stats.unmeasured += 1;
+    }
+    recordRow.kind = text(row.kind);
+    recordRow.metering = metering;
+    recordRow.agentId = agentId;
+    recordRow.workId = text(row.workId);
+    recordRow.turnId = text(row.turnId);
+    records.push(recordRow);
+  }
+  return { records, cursor: { v: LUMENBOX_USAGE_CURSOR_VERSION, seq: maxSeq }, stats };
+}
+
 // cursor 版本：v1 错误地把 last_token_usage（每 turn 完整值）当累计值做差分，
 // 跨 turn 大幅少算。v2 改用 total_token_usage（session 级累计，实测单调递增）
 // 做差分。v3(2026-11-10) 改回 last_token_usage 优先直加 + 元组去重 +
@@ -1295,6 +1454,17 @@ interface LocalScanFile extends UsageScanFile {
   project?: string | null;
 }
 
+/** LumenBox 的用量台账一个 home 只有一份;home 的格式读不了(或更新)时整体跳过。 */
+function lumenboxUsageFiles(root?: string): string[] {
+  if (!lumenboxSourceAvailable(root)) return [];
+  const path = lumenboxUsagePath(root);
+  try {
+    return statSync(path).isFile() ? [path] : [];
+  } catch {
+    return [];
+  }
+}
+
 function localScanFiles(options: CollectUsageOptions, since: number): LocalScanFile[] {
   const codexRoot = options.codexRoot ?? process.env.CODEX_HOME ?? join(homedir(), '.codex');
   const claudeRoots = options.claudeRoots ?? [
@@ -1353,6 +1523,10 @@ function localScanFiles(options: CollectUsageOptions, since: number): LocalScanF
     {
       provider: 'minimax-code',
       files: jsonlFiles(minimaxCodeSessionsRoot(options.minimaxCodeRoot), since),
+    },
+    {
+      provider: 'lumenbox',
+      files: lumenboxUsageFiles(options.lumenboxRoot),
     },
   ];
   return roots.flatMap(({ provider, files, project }) => files.flatMap((path) => {
@@ -1431,6 +1605,9 @@ function scanLocalFile(
       return scanWorkBuddyLogs(file.path, since, until);
     case 'minimax-code':
       return scanMinimaxCodeLogs(file.path, since, until);
+    case 'lumenbox':
+      // 无游标整读:collectUsageReport 走带游标的续扫分支,这里是兜底。
+      return scanLumenBoxUsageLedger(file.path, null)?.records ?? [];
     default:
       return [];
   }
@@ -1466,6 +1643,17 @@ export async function collectUsageReport(store: Store, options: CollectUsageOpti
   }> = [];
   for (const file of changed) {
     const previous = cached.get(file.path);
+    if (file.provider === 'lumenbox') {
+      // 按 seq 续扫,只追加新行;文件没变时上面已经滤掉,这里变了也只读游标之后的部分。
+      const result = scanLumenBoxUsageLedger(file.path, previous?.provider === 'lumenbox' ? parseLumenBoxUsageCursor(previous.cursorJson) : null);
+      if (result) {
+        if (result.stats.badLines > 0) {
+          console.error(`[lumenbox] usage ledger: skipped ${result.stats.badLines} unreadable line(s) (cursor at seq ${result.cursor.seq})`);
+        }
+        store.appendUsageRecordsForFile(file, result.records, migrationSince, file.size, JSON.stringify(result.cursor));
+      }
+      continue;
+    }
     const cursor = previous?.provider === 'codex'
       ? parseCodexCursor(previous.cursorJson)
       : null;

@@ -1,6 +1,7 @@
 import { watch, statSync, type FSWatcher } from 'node:fs';
 import { basename, join } from 'node:path';
 import { sessionWatchRoots } from './sessions.ts';
+import { lumenboxWatchRelevant } from './lumenbox-session.ts';
 
 // 静默窗 + 有界等待(参照 obelisk ADR-0009 的形态):活跃 session 持续追加时,
 // 每次事件重置静默计时,但 maxWait 到点强制 flush——吵闹的写入者不能饿死索引。
@@ -147,6 +148,8 @@ export function startSessionWatcher(
         if (typeof filename !== 'string') return;
         const path = join(root, filename);
         if (!isRelevantWatchName(basename(path))) return;
+        // LumenBox 的 agents 根下 memory / 配置版本 / 站立文件也是 .jsonl,只有 transcript 算会话变更。
+        if (!lumenboxWatchRelevant(path)) return;
         scheduler.add(path);
       });
       // 断流(目录被删/权限变化)只关掉这一个 watcher,不拖垮进程

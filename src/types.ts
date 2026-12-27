@@ -183,6 +183,16 @@ export interface UsageRecord {
   source: UsageSource;
   confidence: UsageConfidence;
   fetchedAt?: number;
+  /** 调用的用途(lumenbox:turn / memory / summarize / review …);来源没写时为空。 */
+  kind?: string | null;
+  /** 计量状态(lumenbox:complete / cache_unknown / missing / invalid);来源没标时为空。 */
+  metering?: string | null;
+  /** 花这笔用量的 agent(LumenBox 的 agentId)。 */
+  agentId?: string | null;
+  /** 这笔用量属于哪件工作(跨 resume 稳定)。 */
+  workId?: string | null;
+  /** 这笔用量属于哪次尝试。 */
+  turnId?: string | null;
 }
 
 /** Catalog row for one coding-agent session (work-graph M3). Token columns are

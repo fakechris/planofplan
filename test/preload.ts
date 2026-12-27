@@ -18,3 +18,8 @@ if (!process.env.PLANOFPPLAN_HOME) {
 if (!process.env.ANTIGRAVITY_HOME) {
   process.env.ANTIGRAVITY_HOME = join(tmpdir(), 'planofplan-test-none-');
 }
+// LumenBox home 同理(INV-3624):本机 ~/.agentbox 有一百多 MB 的对话记录,漏隔离会让
+// 不传 lumenboxRoot 的用例整份扫进来(与 INV-3233 同一类问题)。
+if (!process.env.AGENTBOX_HOME) {
+  process.env.AGENTBOX_HOME = join(tmpdir(), 'planofplan-test-none-');
+}
