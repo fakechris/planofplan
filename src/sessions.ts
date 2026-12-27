@@ -23,7 +23,7 @@ import type { Store } from './db.ts';
 import { buildWorkGraph } from './graph.ts';
 import { repoRefOf, sessionProjectNames } from './repos.ts';
 import { attachRepos, extractSessionRepos, TOUCH_BYTES } from './session-repos.ts';
-import { messagesFromRecord, messagesFromZcodeDb, isClaudeMetaRecord, isClaudeCompactSummary, isCodexMetaUserText, MESSAGE_PARSER_VERSION } from './transcript.ts';
+import { messagesFromRecord, messagesFromZcodeDb, isClaudeMetaRecord, isClaudeCompactSummary, isCodexMetaUserText, MESSAGE_PARSER_VERSION, zcodeUserMessageClass } from './transcript.ts';
 import { touchesFromRecord } from './file-touches.ts';
 import {
   commitMessageWitnessesFromRecord,
@@ -1075,6 +1075,46 @@ function mergeSessionRepos(existing: SessionRepo[], fresh: SessionRepo[]): Sessi
  * 返回该 session 最终的 repos。
  */
 /** 单个源文件的索引写入失败:事务已回滚、水位未前进,记录后继续扫其余文件。 */
+/** zcode 存量对账的哨兵(maintenance_state):修复前入过库的运行时注入行只清一遍。 */
+const ZCODE_INJECTION_RECONCILE_STATE_KEY = 'zcode_user_injection_reconcile_v1';
+
+/**
+ * zcode 存量对账(INV-3672):zcode 的消息索引每轮总是重扫,但只 upsert、不删源里已经不再
+ * 产生的行——解析器不再产出运行时注入之后,修复前入过库的那些行不会自己消失。这里按原生库
+ * 的来源标注(message.data.semantics)把已入库的 role=user 行重新归类:注入行删除,压缩摘要
+ * 行改成 role=system / kind=summary。失败时哨兵不落,下一轮重试。
+ */
+function reconcileZcodeUserInjections(store: Store, conn: Database): void {
+  if (store.getMaintenanceState(ZCODE_INJECTION_RECONCILE_STATE_KEY) === 'done') return;
+  const classes = new Map<string, 'summary' | null>();
+  // 先筛出 user 角色的消息再连 part:json_extract 只跑在消息表上,不跟着 part 行数放大。
+  const parts = conn.query(
+    `WITH user_messages AS MATERIALIZED (
+       SELECT id, data FROM message
+       WHERE json_extract(CASE WHEN json_valid(data) THEN data ELSE '{}' END, '$.role') = 'user'
+     )
+     SELECT p.session_id AS session_id, p.id AS part_id,
+            json_extract(user_messages.data, '$.semantics.origin') AS origin,
+            json_extract(user_messages.data, '$.semantics.kind') AS kind
+     FROM user_messages JOIN part p ON p.message_id = user_messages.id`,
+  ).iterate() as IterableIterator<{ session_id: string | null; part_id: string; origin: string | null; kind: string | null }>;
+  for (const row of parts) {
+    if (row.session_id == null) continue;
+    const userClass = zcodeUserMessageClass({ semantics: { origin: row.origin, kind: row.kind } });
+    if (userClass === 'user') continue;
+    classes.set(`zcode:${row.session_id}:${row.part_id}`, userClass);
+  }
+  const indexed = store.listZcodeUserMessageIds();
+  const remove: string[] = [];
+  const summary: string[] = [];
+  for (const [id, userClass] of classes) {
+    if (!indexed.has(id)) continue;
+    (userClass === 'summary' ? summary : remove).push(id);
+  }
+  store.applyZcodeUserMessageClasses(remove, summary);
+  store.setMaintenanceState(ZCODE_INJECTION_RECONCILE_STATE_KEY, 'done');
+}
+
 function logIndexFailure(path: string, error: unknown): void {
   const message = error instanceof Error ? error.message : String(error);
   console.error(`[sessions] index failed for ${path}: ${message} (will retry next scan)`);
@@ -1501,6 +1541,14 @@ export async function collectSessionCatalog(store: Store, options: SessionCollec
           // 原生 JSON 解析的海量临时对象在紧循环里不会触发 JSC 主动回收,
           // 实测把 RSS 推到 1.2GB;每块收尾强制回收,压住高水位(INV-1329)
           Bun.gc(true);
+        }
+        // 存量对账(INV-3672):修复前入过库的运行时注入行不会因重扫自己消失。
+        if (conn) {
+          try {
+            reconcileZcodeUserInjections(store, conn);
+          } catch (error) {
+            logIndexFailure(readPath, error);
+          }
         }
       } finally {
         conn?.close();

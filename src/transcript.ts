@@ -615,6 +615,40 @@ export function messagesFromRecords(
 /** ZCode 的消息在其自有 sqlite 里,part 表自带 id,upsert 幂等,配合"总是重扫"。
  *  shared:调用方持有的只读连接(zcode 全部 session 同库,一轮扫描只开一次,
  *  INV-1329);不传则自开自关。 */
+/**
+ * zcode 往会话里注入 user 角色的消息:系统提醒、todo 提醒、后台任务与子 agent 通知、压缩摘要。
+ * 原生库在 message.data.semantics 里标了来源与类别,真实用户输入是 origin=real_user / kind=user_prompt
+ * (2026-12 本机实测:没有一条 user 角色消息缺标注)。返回:
+ * - 'user':用户原话,或没有标注的旧记录(行为不变);
+ * - 'summary':压缩摘要,与 claude 的 compact 摘要同口径——role=system、kind=summary,可搜,但不进
+ *   需求抽取,也不出现在 read_session role=user 里;
+ * - null:运行时注入,不入消息索引(INV-3672)。
+ */
+export function zcodeUserMessageClass(message: unknown): 'user' | 'summary' | null {
+  const semantics = (message as { semantics?: unknown } | null)?.semantics;
+  if (semantics == null || typeof semantics !== 'object') return 'user';
+  const { origin, kind } = semantics as { origin?: unknown; kind?: unknown };
+  if (typeof origin !== 'string' && typeof kind !== 'string') return 'user';
+  if (kind === 'compact_summary') return 'summary';
+  return origin === 'real_user' || kind === 'user_prompt' ? 'user' : null;
+}
+
+export function zcodeSummaryRow(
+  sessionId: string,
+  id: string,
+  seq: number,
+  text: string,
+  timestamp: number | null,
+): SessionMessageRow | null {
+  const trimmed = text.trim();
+  if (!trimmed) return null;
+  return {
+    id, sessionId, seq, role: 'system', kind: 'summary', toolName: null,
+    text: clipField(trimmed), fullText: trimmed, parserVersion: MESSAGE_PARSER_VERSION,
+    timestamp, model: null, inputTokens: null, outputTokens: null,
+  };
+}
+
 export function messagesFromZcodeDb(path: string, nativeId: string, sessionId: string, shared?: Database): SessionMessageRow[] {
   const rows: SessionMessageRow[] = [];
   let db: Database | null = null;
@@ -637,6 +671,15 @@ export function messagesFromZcodeDb(path: string, nativeId: string, sessionId: s
         };
         const id = `${sessionId}:${row.part_id}`;
         const role = message.role === 'user' ? 'user' : 'assistant';
+        // user 角色的消息先按来源分类:运行时注入不产生任何行,压缩摘要单独成行(INV-3672)。
+        const userClass = role === 'user' ? zcodeUserMessageClass(message) : 'user';
+        if (userClass !== 'user') {
+          if (userClass === 'summary' && part.type === 'text' && part.text) {
+            const summary = zcodeSummaryRow(sessionId, id, seq, part.text, row.created);
+            if (summary) rows.push(summary);
+          }
+          continue;
+        }
         if (part.type === 'text' && part.text) {
           const text = textRow(sessionId, id, seq, role, part.text, row.created);
           if (text) rows.push(text);

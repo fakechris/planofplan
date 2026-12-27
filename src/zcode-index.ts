@@ -9,6 +9,7 @@ import {
   type CommitMessageWitness,
   type CommitWitness,
 } from './commit-witness.ts';
+import { zcodeSummaryRow, zcodeUserMessageClass } from './transcript.ts';
 import type { SessionFileTouch, SessionMessageRow } from './types.ts';
 
 /**
@@ -104,6 +105,7 @@ export function extractZcodeSessionStreaming(
     seq += 1;
     partRefs.push({ id: row.part_id, created: row.created, partCreated: row.part_created });
     let role: string | undefined;
+    let userClass: 'user' | 'summary' | null = 'user';
     let part: {
       type?: string;
       text?: string;
@@ -117,6 +119,9 @@ export function extractZcodeSessionStreaming(
       const message = JSON.parse(row.message) as { role?: string };
       part = JSON.parse(row.part) as typeof part;
       role = message.role;
+      // user 角色的消息按来源分类(INV-3672,与 messagesFromZcodeDb 同口径):运行时注入
+      // 不产生任何行,压缩摘要是 role=system / kind=summary。
+      userClass = role === 'user' ? zcodeUserMessageClass(message) : 'user';
     } catch {
       /* 单条 part 解析失败跳过(旧三路径同条同步失败) */
       continue;
@@ -128,7 +133,12 @@ export function extractZcodeSessionStreaming(
     const roleUserAssistant = role === 'user' ? 'user' : 'assistant';
     const ts = row.created;
 
-    if (part.type === 'text' && part.text) {
+    if (userClass === 'summary') {
+      const summary = part.type === 'text' && part.text ? zcodeSummaryRow(sessionId, id, seq, part.text, ts) : null;
+      if (summary) messageBatch.push(summary);
+    } else if (userClass !== 'user') {
+      /* 运行时注入:不入消息索引 */
+    } else if (part.type === 'text' && part.text) {
       const text = textRow(sessionId, id, seq, roleUserAssistant, part.text, ts);
       if (text) messageBatch.push(text);
     } else if (part.type === 'tool' || part.type === 'tool-call') {

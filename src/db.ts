@@ -2704,6 +2704,36 @@ export class Store {
   }
 
   /**
+   * role=user 的 zcode 消息行 id(INV-3672 的存量对账用)。zcode 会话 id 以 `zcode:` 开头,
+   * 消息行 id 是 `<会话 id>:<part id>`,字典序落在 `zcode:` 与 `zcode;` 之间——按主键区间取。
+   */
+  listZcodeUserMessageIds(): Set<string> {
+    const rows = this.db.query(
+      `SELECT id FROM session_messages WHERE role = 'user' AND id >= 'zcode:' AND id < 'zcode;'`,
+    ).all() as Array<{ id: string }>;
+    return new Set(rows.map((row) => row.id));
+  }
+
+  /**
+   * zcode 存量对账(INV-3672):修复前入过库的运行时注入行删掉,压缩摘要行改成
+   * role=system / kind=summary。同一个事务里完成,全文索引由触发器同步。
+   */
+  applyZcodeUserMessageClasses(removeIds: string[], summaryIds: string[]): void {
+    if (removeIds.length === 0 && summaryIds.length === 0) return;
+    this.withTransaction(() => {
+      this.deleteByPaths('DELETE FROM session_messages WHERE id IN', removeIds);
+      // SQLite 绑定参数上限 999,分块改。
+      for (let i = 0; i < summaryIds.length; i += 500) {
+        const chunk = summaryIds.slice(i, i + 500);
+        this.db.query(
+          `UPDATE session_messages SET role = 'system', kind = 'summary'
+           WHERE role = 'user' AND id IN (${chunk.map(() => '?').join(',')})`,
+        ).run(...chunk);
+      }
+    });
+  }
+
+  /**
    * read_session 工具的分页读:按 seq 升序返回该会话的消息行(信封过滤
    * 已在入库时完成)。offset 是 1 起的行序(不是源文件 seq——各 provider
    * 的 seq 是稀疏行号,行序才是模型能机械续读的契约),与返回体里的 #n
