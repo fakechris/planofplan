@@ -638,6 +638,14 @@ export class Store {
     } catch {
       // Existing databases already have the column, or were created by the current schema.
     }
+    // INV-3624:LumenBox 台账带来的归因列,其它 provider 为空。
+    for (const column of ['kind', 'metering', 'agent_id', 'work_id', 'turn_id']) {
+      try {
+        db.exec(`ALTER TABLE usage_records ADD COLUMN ${column} TEXT`);
+      } catch {
+        // Existing databases already have the column, or were created by the current schema.
+      }
+    }
     db.exec('CREATE INDEX IF NOT EXISTS idx_usage_records_source_file ON usage_records(source, source_file)');
     try {
       db.exec('ALTER TABLE usage_scan_files ADD COLUMN scanned_since INTEGER NOT NULL DEFAULT 0');
@@ -1844,8 +1852,9 @@ export class Store {
          source_file,
          input_tokens, cached_input_tokens, cache_creation_input_tokens,
          output_tokens, reasoning_output_tokens, total_tokens,
-         billable_tokens, estimated_cost_usd, source, confidence, fetched_at, updated_at
-       ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+         billable_tokens, estimated_cost_usd, source, confidence, fetched_at, updated_at,
+         kind, metering, agent_id, work_id, turn_id
+       ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
        ON CONFLICT(id) DO UPDATE SET
          day = excluded.day,
          timestamp = excluded.timestamp,
@@ -1865,7 +1874,12 @@ export class Store {
          source = excluded.source,
          confidence = excluded.confidence,
          fetched_at = excluded.fetched_at,
-         updated_at = excluded.updated_at`,
+         updated_at = excluded.updated_at,
+         kind = excluded.kind,
+         metering = excluded.metering,
+         agent_id = excluded.agent_id,
+         work_id = excluded.work_id,
+         turn_id = excluded.turn_id`,
     );
     for (const record of records) {
       stmt.run(
@@ -1889,6 +1903,11 @@ export class Store {
         record.confidence,
         record.fetchedAt ?? null,
         updatedAt,
+        record.kind ?? null,
+        record.metering ?? null,
+        record.agentId ?? null,
+        record.workId ?? null,
+        record.turnId ?? null,
       );
     }
   }
@@ -2145,7 +2164,7 @@ export class Store {
                 input_tokens, cached_input_tokens, cache_creation_input_tokens,
                 output_tokens, reasoning_output_tokens, total_tokens,
                 billable_tokens, estimated_cost_usd, source, confidence
-                , fetched_at
+                , fetched_at, kind, metering, agent_id, work_id, turn_id
          FROM usage_records
          WHERE timestamp >= ? AND timestamp < ?
          ORDER BY timestamp ASC, id ASC`,
@@ -2170,6 +2189,11 @@ export class Store {
       source: UsageRecord['source'];
       confidence: UsageRecord['confidence'];
       fetched_at: number | null;
+      kind: string | null;
+      metering: string | null;
+      agent_id: string | null;
+      work_id: string | null;
+      turn_id: string | null;
     }>;
     return rows.map((row) => ({
       id: row.id,
@@ -2191,6 +2215,11 @@ export class Store {
       source: row.source,
       confidence: row.confidence,
       fetchedAt: row.fetched_at ?? undefined,
+      kind: row.kind,
+      metering: row.metering,
+      agentId: row.agent_id,
+      workId: row.work_id,
+      turnId: row.turn_id,
     }));
   }
 
@@ -2203,7 +2232,7 @@ export class Store {
               input_tokens, cached_input_tokens, cache_creation_input_tokens,
               output_tokens, reasoning_output_tokens, total_tokens,
               billable_tokens, estimated_cost_usd, source, confidence
-              , fetched_at
+              , fetched_at, kind, metering, agent_id, work_id, turn_id
        FROM usage_records
        WHERE timestamp >= ? AND timestamp < ?
        ORDER BY timestamp ASC, id ASC`,
@@ -2228,6 +2257,11 @@ export class Store {
       source: UsageRecord['source'];
       confidence: UsageRecord['confidence'];
       fetched_at: number | null;
+      kind: string | null;
+      metering: string | null;
+      agent_id: string | null;
+      work_id: string | null;
+      turn_id: string | null;
     }>) {
       yield {
         id: row.id,
@@ -2249,6 +2283,11 @@ export class Store {
         source: row.source,
         confidence: row.confidence,
         fetchedAt: row.fetched_at ?? undefined,
+        kind: row.kind,
+        metering: row.metering,
+        agentId: row.agent_id,
+        workId: row.work_id,
+        turnId: row.turn_id,
       };
     }
   }

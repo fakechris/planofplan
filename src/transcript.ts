@@ -13,6 +13,7 @@ import { sourcePathFor } from './session-repos.ts';
 import { resumeFor } from './resume.ts';
 import { messagesFromAntigravityRecord } from './antigravity-session.ts';
 import { messagesFromWorkBuddyRecord } from './workbuddy-session.ts';
+import { messagesFromLumenBoxEntry } from './lumenbox-session.ts';
 import { messagesFromMinimaxCodeRecord } from './minimax-code-session.ts';
 import { turnsFromOpencodeDb } from './opencode-session.ts';
 import { turnsFromAmpThread } from './amp-session.ts';
@@ -597,6 +598,8 @@ export function messagesFromRecord(
       return messagesFromWorkBuddyRecord(sessionId, record, seq);
     case 'minimax-code':
       return messagesFromMinimaxCodeRecord(sessionId, record, seq);
+    case 'lumenbox':
+      return messagesFromLumenBoxEntry(sessionId, record, seq);
     default:
       return [];
   }
