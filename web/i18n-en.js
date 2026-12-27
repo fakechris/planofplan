@@ -460,6 +460,14 @@ const EN_TEXT = {
   '有效(已审核未过期)': 'Active (reviewed, not expired)',
   '待审核': 'To review',
   '已驳回': 'Rejected',
+  '来源': 'Source',
+  'agent 自报': 'Reported by agent',
+  '人工直录': 'Entered by hand',
+  '本地验证': 'Verified locally',
+  '外部来源,未信任': 'External, untrusted',
+  '来源未知': 'Unknown source',
+  '来源未标注': 'Source not recorded',
+  '未审核,不作依据': 'Not reviewed; not authoritative',
   '来源:需求详情「存为经验卡」或手工新建;审核通过后 task_brief / knowledge_query 才会把它作为建议返回。':
     'Cards come from Save as knowledge card on a requirement, or are created by hand. task_brief and knowledge_query suggest a card only after it is approved.',
   '有效 {0} · 待审核 {1} · 已过期 {2} · 已驳回 {3}。未审核卡不进 agent 默认查询。':

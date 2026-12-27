@@ -24,6 +24,7 @@ import { analyzeRepoHistory, resolveRepoTarget } from './repo-history.ts';
 import { rotateServeLogIfNeeded } from './serve-log.ts';
 import { DEFAULT_ALERT_SETTINGS } from './quota-alerts.ts';
 import { synthesizeExperienceGraph, refineExperienceSummaries } from './experience-graph.ts';
+import { knowledgeCommand } from './knowledge-import.ts';
 
 const argv = process.argv.slice(2);
 
@@ -49,6 +50,7 @@ function help(): void {
   planofplan tokens [--json] [--days N] [--provider sl] token usage & spend 报表
   planofplan sessions [--json] [--days N] [--provider sl] [--search q] [--refresh] 本地 session 目录
   planofplan experience [--refresh] [--max-nodes N] [--yes]  经验图谱节点(合成/列表;超阈值需 --yes)
+  planofplan knowledge import <交接包.md> [--repo r] [--all] [--dry-run] [--json]  交接包「经验候选」段里勾选的条目导入为 candidate 经验卡
   planofplan repo-history <repo> [--days N|--all] [--refresh] [--json]  仓库 Commit 级多 Agent 与模型归因考古
   planofplan skills [--json] [--search q] [--refresh] 本机 150+ coding agent skills 目录
   planofplan pricing refresh                拉取 LiteLLM 模型价格快照(离线时用内置家族表估算)
@@ -668,6 +670,9 @@ switch (cmd) {
     break;
   case 'experience':
     await experienceCmd();
+    break;
+  case 'knowledge':
+    process.exitCode = await knowledgeCommand(argv.slice(1));
     break;
   case 'pricing':
     await pricingCmd();

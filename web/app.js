@@ -2441,6 +2441,17 @@ function knowledgeStatusBadge(card, now = Date.now()) {
   return `<span class="plan-audit-warn">${tr('待审核')}</span>`;
 }
 
+/** 来源类别(INV-3647):谁写下的这张卡;旧行与表单建卡没有标注。 */
+function knowledgeSourceLabel(card) {
+  if (card.sourceClass === 'agent_inferred') return tr('agent 自报');
+  return {
+    user_direct: tr('人工直录'),
+    local_verified: tr('本地验证'),
+    external_untrusted: tr('外部来源,未信任'),
+    unknown: tr('来源未知'),
+  }[card.sourceClass] || tr('来源未标注');
+}
+
 function knowledgeCardHtml(card) {
   const now = Date.now();
   const scope = [card.repo, (card.scopePaths || []).join(', '), card.versionRange].filter(Boolean).join(' · ');
@@ -2466,6 +2477,7 @@ function knowledgeCardHtml(card) {
   return `
     <div class="session-detail-grid">
       <dt>${tr('类型')}</dt><dd>${KNOWLEDGE_KIND_LABELS[card.kind] || card.kind} ${knowledgeStatusBadge(card)}</dd>
+      <dt>${tr('来源')}</dt><dd>${knowledgeSourceLabel(card)}${card.status === 'candidate' ? ` ${tr('未审核,不作依据')}` : ''}</dd>
       <dt>${tr('问题/场景')}</dt><dd>${escapeHtml(card.problem)}</dd>
       <dt>${tr('结论/动作')}</dt><dd>${escapeHtml(card.action)}</dd>
       ${card.preconditions ? `<dt>${tr('前置条件')}</dt><dd>${escapeHtml(card.preconditions)}</dd>` : ''}

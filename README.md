@@ -50,6 +50,7 @@ planofplan serve [--demo] [--port N]    启动守护进程 + Web dashboard
 planofplan usage [--json] [--provider sl] 全 plan 配额输出
 planofplan tokens [--json] [--days N] [--provider sl] token usage & spend 报表
 planofplan sessions [--json] [--days N] [--provider sl] [--search q] [--refresh] 本地 session 目录
+planofplan knowledge import <交接包.md> [--repo r] [--all] [--dry-run] [--json]  交接包「经验候选」段里勾选的条目导入为 candidate 经验卡（INV-3647）
 planofplan skills [--json] [--search q] [--refresh] 本机 coding agent skills 目录
 planofplan pricing refresh|status        拉取 / 查看 LiteLLM 模型价格快照
 planofplan hook install [--repo 路径]    装 commit trailer 钩子（见下文 declared 归因）
@@ -138,14 +139,16 @@ daemon 在 `POST http://localhost:<port>/mcp` 提供只读 MCP（streamable HTTP
   源日志已变化时返回 `STALE_SOURCE`）
 - `session_handoff` 导出会话或单个需求的交接包（三段信封 INV-2168：Core 自包含摘要 /
   References 显式引用清单（`@session:{…}` 带 source_revision、commit、文件路径）/ Excluded
-  排除项及原因（越界路径/URL 未物化），包尾附复述验收自检门；可选附最近对话附录）
+  排除项及原因（越界路径/URL 未物化），包尾附复述验收自检门；可选附最近对话附录；
+  Excluded 之后有「经验候选」段，留给交接方 agent 写下这次踩过的坑——planofplan 只给
+  模板、不生成条目，人勾选后 `planofplan knowledge import` 落为 candidate 经验卡）
 - `planofplan_search_skills` 跨本机 150+ coding agent skills 库快速检索与路由
 - `planofplan_project_context` 跨项目切换时的上下文透视（需求、落地 commits、活跃会话与 zg 语义索引就绪状态）
 - `planofplan_task_brief` 任务开始前的项目简报:给定项目与本次任务,组合相关历史需求
   (带 span commit 证据等级)、已审核经验卡、近期 commit、文件触碰流与 zg 状态;
   `exclude_session` 排除调用者自己
 - `knowledge_query` 查询已人工审核且未过期的经验卡(约束/决定/失败尝试,INV-485);
-  待审核候选需显式 `include_candidates` 且不作依据
+  待审核候选需显式 `include_candidates` 且不作依据(交接包导入的卡标 `[agent 自报]`)
 - `experience_graph` 查询研发经验图谱节点（INV-2169，M8）：仓库 index 与需求簇 leaf
   的五元组契约（path/summary/interface/invariants/side_effects），断言每条带可解析
   证据引用与等级（无证据不入库）；合成走 `planofplan experience --refresh`

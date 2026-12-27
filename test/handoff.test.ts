@@ -3,7 +3,7 @@ import { mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { openMemoryDb } from '../src/db.ts';
-import { buildHandoffPackage, deliverHandoff, extractSessionRefs, repairHandoffReferences, sessionRef } from '../src/handoff.ts';
+import { buildHandoffPackage, CANDIDATES_HEADER, CANDIDATES_MARKER, deliverHandoff, extractSessionRefs, repairHandoffReferences, sessionRef } from '../src/handoff.ts';
 import { handleMcpBody } from '../src/mcp.ts';
 import { createServer } from '../src/server.ts';
 import { DEFAULT_PLANS } from '../src/config.ts';
@@ -322,6 +322,49 @@ describe('交接信封三段结构(INV-2168)', () => {
       const store = await envelopeStore(root);
       store.setSessionHidden('claude:e1', true);
       expect(buildHandoffPackage(store, 'session', 'claude:e1', LINK)).toBeNull();
+      store.close();
+    } finally {
+      rmSync(root, { recursive: true, force: true });
+    }
+  });
+});
+
+describe('经验候选段(INV-3647)', () => {
+  test('三种来源的包都有这一段:在 Excluded 与复述门之间;段里只有模板与规则;两出口文本一致', async () => {
+    const root = mkdtempSync(join(tmpdir(), 'planofplan-handoff-candidates-'));
+    try {
+      writeFileSync(join(root, 'task_plan.md'), TASK_PLAN);
+      const store = await seededStore(root);
+      const sectionOf = (markdown: string): string => markdown.slice(markdown.indexOf(CANDIDATES_HEADER), markdown.indexOf('## 复述验收'));
+      const packages = [
+        buildHandoffPackage(store, 'session', 'claude:h1', LINK)!.markdown,
+        buildHandoffPackage(store, 'requirement', 'req:claude:h1:1', LINK)!.markdown,
+        buildHandoffPackage(store, 'planfile', store.listPlanFiles()[0]!.id, LINK)!.markdown,
+      ];
+      for (const markdown of packages) {
+        const at = markdown.indexOf(CANDIDATES_HEADER);
+        expect(at).toBeGreaterThan(markdown.indexOf('## Excluded(排除项及原因)'));
+        expect(at).toBeGreaterThan(0);
+        expect(at).toBeLessThan(markdown.indexOf('## 复述验收'));
+        const section = sectionOf(markdown);
+        expect(section).toContain('未审核,不作依据');
+        expect(section).toContain('planofplan 不生成任何条目');
+        expect(section).toContain(CANDIDATES_MARKER);
+        // 条目格式只以示例出现在代码块里,且未勾选
+        expect(section).toContain('- [ ] [failed-attempt] <什么情况> → <什么尝试不行 / 结论>');
+        expect(section).toContain('planofplan knowledge import');
+      }
+      // 两出口一致:MCP 与 HTTP 的包都带这一段,段落文本与 buildHandoffPackage 相同
+      const mcp = handleMcpBody(store, { port: 9291, plans: [] }, {
+        jsonrpc: '2.0', id: 1, method: 'tools/call',
+        params: { name: 'session_handoff', arguments: { session_id: 'claude:h1' } },
+      }) as { result: { content: Array<{ text: string }> } };
+      const server = createServer(store, scheduler as never, { port: 9291, plans: DEFAULT_PLANS });
+      const http = await (await server.request('http://localhost/api/handoff/session/claude:h1')).json() as { markdown: string };
+      for (const text of [mcp.result.content[0]!.text, http.markdown]) {
+        expect(text).toContain(CANDIDATES_MARKER);
+        expect(sectionOf(text)).toBe(sectionOf(packages[0]!));
+      }
       store.close();
     } finally {
       rmSync(root, { recursive: true, force: true });

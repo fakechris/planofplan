@@ -92,6 +92,23 @@ function setup(dom: Record<string, unknown> = {}) {
   return { store, page, click, settle };
 }
 
+describe('经验卡的来源类别(INV-3647)', () => {
+  test('页面按来源类别显示;卡片详情有「来源」行,候选注明未审核不作依据', () => {
+    const label = new Function('localStorage', 'document', `
+      ${i18nJs}
+      ${slice('function knowledgeSourceLabel', 'function knowledgeCardHtml')}
+      return knowledgeSourceLabel;
+    `)({ getItem: () => 'zh' }, { documentElement: { dataset: {} } }) as (card: { sourceClass?: string | null }) => string;
+    expect(label({ sourceClass: 'agent_inferred' })).toBe('agent 自报');
+    expect(label({ sourceClass: 'user_direct' })).toBe('人工直录');
+    expect(label({ sourceClass: 'local_verified' })).toBe('本地验证');
+    expect(label({})).toBe('来源未标注');
+    const html = slice('function knowledgeCardHtml', 'function knowledgeFormHtml');
+    expect(html).toContain("<dt>${tr('来源')}</dt><dd>${knowledgeSourceLabel(card)}");
+    expect(html).toContain("tr('未审核,不作依据')");
+  });
+});
+
 const FORM = {
   '#kcKind': 'decision',
   '#kcProblem': '选 SQLite 不选 Postgres',
