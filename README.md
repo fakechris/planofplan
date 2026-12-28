@@ -56,6 +56,7 @@ planofplan hook install [--repo 路径]    装 commit trailer 钩子（见下文
 planofplan alerts [--usage N|off] [--balance N|off] 额度告警阈值（通知由 menubar 发出）
 planofplan status                        各 plan 调度/凭据/最近抓取状态
 planofplan refresh [slug]                手动刷新一个/全部 plan
+planofplan db maintain [--json] [--db 路径]  housekeeping 子进程：清理过期配额快照 + FTS 合并（daemon 自动派生，也可手动跑）
 planofplan browser-auth                  读取 Safari kimi-auth 并刷新 Kimi（其他浏览器经 menubar 选择）
 planofplan factory-auth                  从 droid CLI 登录态导入 Factory 会话
 planofplan auth set <slug> --key <v>     存手动 key（credentials.json, 0600）
@@ -95,6 +96,10 @@ planofplan auth clear <slug>             清掉手动 key
   之后由文件监听（`src/watcher.ts`）实时驱动：session 目录有写入就自动触发增量扫描
   并通过 SSE（`/api/events`）推送 dashboard 刷新，无需打开页面或手动扫描；
   未变文件按行级水位跳过，扫描过程分片让出事件循环。
+- daemon 主进程与扫描子进程共用一个库的写锁。主进程的写（星标 / 隐藏 / 经验卡 / 告警 /
+  配额轮询落库）走异步写通道：子进程持锁期间读请求照常响应，写请求挂起等锁而不占事件
+  循环，最长 30 s，到期回 `503` + `Retry-After`；过期快照清理与 FTS 合并由
+  `planofplan db maintain` 子进程执行，与扫描子进程串行。
 
 JSON API：
 

@@ -59,6 +59,53 @@ export function snapshotRetentionDays(): number {
 /** 库空间回收阈值:空闲页超过它才值得 VACUUM/增量回收,常态扫描零成本。 */
 export const SPACE_RECLAIM_THRESHOLD_BYTES = 256 * 1024 * 1024;
 
+/** 连接缺省等锁时长(INV-2010:写者排队等过彼此的长事务)。 */
+export const DEFAULT_BUSY_TIMEOUT_MS = 15_000;
+
+/** 写通道缺省期限(INV-2076):请求路径等锁的异步上限,到期抛 DbBusyError(HTTP 回 503)。 */
+export const WRITE_LANE_DEADLINE_MS = 30_000;
+
+/** 调度器落库的等锁期限:后台轮询没有人在等响应,宁可多等也不丢这一轮读数。 */
+export const SCHEDULER_WRITE_LANE_DEADLINE_MS = 120_000;
+
+/** 写通道等了这么久还没拿到锁就记一行日志(运维据此看出子进程持锁过久)。 */
+export const WRITE_LANE_SLOW_LOG_MS = 2_000;
+
+/**
+ * 写锁被别的连接(扫描子进程)占着,重试到期仍拿不到(INV-2076)。HTTP 层映射成
+ * 503 + Retry-After;调度器据此放弃本轮落库而不是崩。
+ */
+export class DbBusyError extends Error {
+  readonly attempts: number;
+  readonly waitedMs: number;
+  constructor(attempts: number, waitedMs: number) {
+    super(`database is locked: write lane gave up after ${attempts} attempts / ${waitedMs}ms`);
+    this.name = 'DbBusyError';
+    this.attempts = attempts;
+    this.waitedMs = waitedMs;
+  }
+}
+
+/** SQLite 的「锁被占」一族:SQLITE_BUSY / SQLITE_BUSY_SNAPSHOT / SQLITE_LOCKED 的报错文本。 */
+export function isSqliteBusyError(error: unknown): boolean {
+  const message = error instanceof Error ? error.message : String(error);
+  return /database (is|table is|schema is) locked/i.test(message);
+}
+
+export interface WriteLaneOptions {
+  /** 等锁上限,到期抛 DbBusyError。 */
+  deadlineMs?: number;
+  /** 重试之间的等待(测试注入)。 */
+  sleep?: (ms: number) => Promise<void>;
+}
+
+/** 写通道重试退避:20ms 起步翻倍,封顶 250ms,带 ±50% 抖动。每次尝试只是一次立刻返回的
+ *  BEGIN IMMEDIATE(微秒级),封顶取小一点:子进程的长事务一结束就能接上,不多等。 */
+function writeLaneBackoffMs(attempt: number): number {
+  const base = Math.min(20 * 2 ** Math.min(attempt - 1, 4), 250);
+  return Math.round(base * (0.5 + Math.random()));
+}
+
 /** 单条会话允许归属为项目活跃证据的最大 touch 仓库数(INV-2200):
  *  全盘清理/备份/盘点类会话常一次 touch 10~60 个仓库,超过此阈值时仅保留其 role='work'/'commit',
  *  不再向所有路过仓库广播「刚活跃」假象。 */
@@ -567,6 +614,20 @@ export class Store {
   /** 简易嵌套事务:外层已开事务时直接执行,避免嵌套 BEGIN 报错。 */
   private txDepth = 0;
 
+  /** 本连接的等锁时长(PRAGMA busy_timeout)。写通道尝试期间临时置 0,之后恢复成它。 */
+  private busyTimeoutMsValue = DEFAULT_BUSY_TIMEOUT_MS;
+
+  get busyTimeoutMs(): number {
+    return this.busyTimeoutMsValue;
+  }
+
+  /** 调整本连接的等锁时长。daemon 主进程开库后调小它:漏网的同步写最多堵这么久就
+   *  报 BUSY,而不是把事件循环按住 15s(INV-2076)。 */
+  setBusyTimeoutMs(ms: number): void {
+    this.busyTimeoutMsValue = Math.max(0, Math.floor(ms));
+    this.db.exec(`PRAGMA busy_timeout = ${this.busyTimeoutMsValue};`);
+  }
+
   /**
    * 当前是否在 withTransaction 里。调用方据此把「分块落库」之类的大写入挪到
    * 事务外(INV-3309):落进别人的事务里虽然能跑,但那一批回滚时会连带丢掉。
@@ -579,14 +640,14 @@ export class Store {
    * 残留未结事务,此后每次 BEGIN 都报 "cannot start a transaction within a
    * transaction"(旧日志 11135 次,直到进程重启才恢复)。这里先 ROLLBACK
    * 清场再重试一次;仍失败才把原始 BEGIN 错误抛出去。 */
-  private beginSelfHealing(): void {
+  private beginSelfHealing(keyword: 'BEGIN' | 'BEGIN IMMEDIATE' = 'BEGIN'): void {
     try {
-      this.db.exec('BEGIN');
+      this.db.exec(keyword);
       return;
     } catch (beginError) {
       try {
         this.db.exec('ROLLBACK');
-        this.db.exec('BEGIN');
+        this.db.exec(keyword);
         return;
       } catch {
         throw beginError;
@@ -601,8 +662,12 @@ export class Store {
    * flush 带进 zcode 分块事务,旧日志 5 万次报错,zcode 会话索引成批丢失)。
    */
   withTransaction<T>(work: () => T): T {
+    return this.transact(work, 'BEGIN');
+  }
+
+  private transact<T>(work: () => T, begin: 'BEGIN' | 'BEGIN IMMEDIATE'): T {
     if (this.txDepth > 0) return work();
-    this.beginSelfHealing();
+    this.beginSelfHealing(begin);
     this.txDepth += 1;
     try {
       const result = work();
@@ -619,6 +684,44 @@ export class Store {
       throw error;
     } finally {
       this.txDepth -= 1;
+    }
+  }
+
+  /**
+   * 不阻塞事件循环的写通道(INV-2076)。daemon 主进程与扫描子进程共用一个库的写锁;
+   * 子进程的大事务 / VACUUM 期间,主线程上任何一次同步写都会在 busy handler 里睡到
+   * busy_timeout(15s),多个写连起来就是分钟级停摆。这里把等锁挪出事件循环:
+   * 尝试期间把本连接的 busy_timeout 置 0(拿不到锁立刻返回 BUSY,不睡),失败就
+   * await 让出事件循环,退避后再试;到期仍拿不到抛 DbBusyError。
+   * work 在 BEGIN IMMEDIATE 里执行:进通道就把写锁拿到手,work 内部的多条语句
+   * 原子、且不会再撞 BUSY。work 必须是同步的——里面的 await 会让事务跨 await 悬着。
+   */
+  async writeLane<T>(work: () => T, options: WriteLaneOptions = {}): Promise<T> {
+    // 已经在别人的事务里(同步调用路径):没有让出事件循环的余地,直接执行。
+    if (this.txDepth > 0) return work();
+    const deadlineMs = options.deadlineMs ?? WRITE_LANE_DEADLINE_MS;
+    const sleep = options.sleep ?? ((ms: number) => Bun.sleep(ms));
+    const startedAt = Date.now();
+    let attempts = 0;
+    for (;;) {
+      attempts += 1;
+      this.db.exec('PRAGMA busy_timeout = 0;');
+      try {
+        const result = this.transact(work, 'BEGIN IMMEDIATE');
+        const waitedMs = Date.now() - startedAt;
+        if (attempts > 1 && waitedMs >= WRITE_LANE_SLOW_LOG_MS) {
+          console.warn(`[db] write lane waited ${waitedMs}ms (${attempts} attempts) for the write lock`);
+        }
+        return result;
+      } catch (error) {
+        if (!isSqliteBusyError(error)) throw error;
+        const waitedMs = Date.now() - startedAt;
+        if (waitedMs >= deadlineMs) throw new DbBusyError(attempts, waitedMs);
+      } finally {
+        this.db.exec(`PRAGMA busy_timeout = ${this.busyTimeoutMsValue};`);
+      }
+      // BUSY 但没到期:让出事件循环,退避后再试
+      await sleep(writeLaneBackoffMs(attempts));
     }
   }
 
@@ -1823,12 +1926,18 @@ export class Store {
   }
 
   /** FTS5 死段合并:外部内容表的 delete+insert churn 会积累死 segment,
-   *  只有 'optimize' 能原地回收。调度器低频调用,失败不阻塞。 */
-  optimizeSearchIndex(): void {
+   *  只有 'optimize' 能原地回收。调度器低频调用,失败不阻塞。
+   *  返回是否真的执行了(库忙 / 索引尚未建为 false,下轮再试)。
+   *  注意语句必须带 VALUES:此前写成 `INSERT INTO fts(fts, 'optimize')`,是语法错误,
+   *  被 catch 吞掉——这步合并从未真正跑过(INV-2076 改为返回布尔值后暴露)。本机
+   *  1.99GB 库的副本上实测:首次 27.8s,FTS 675MB → 376MB,WAL 峰值 ~396MB;紧接着
+   *  再跑 0ms(已是单段时为空操作),之后每轮只合并期间新增的 churn。 */
+  optimizeSearchIndex(): boolean {
     try {
-      this.db.exec(`INSERT INTO session_messages_fts(session_messages_fts, 'optimize')`);
+      this.db.exec(`INSERT INTO session_messages_fts(session_messages_fts) VALUES('optimize')`);
+      return true;
     } catch {
-      /* 索引尚未建/库忙时跳过,下轮再试 */
+      return false;
     }
   }
 
@@ -4556,7 +4665,7 @@ function sessionFromRow(row: {
   };
 }
 
-export function openDb(path: string): Store {
+export function openDb(path: string, options: { busyTimeoutMs?: number } = {}): Store {
   const db = new Database(path, { strict: true });
   db.exec(`PRAGMA journal_mode = WAL;`);
   // 多写者共存:daemon 内(调度器/启动扫描)与扫描子进程会并发写同一 DB。
@@ -4564,8 +4673,15 @@ export function openDb(path: string): Store {
   // 直接把未捕获异常抛到顶层。5s 实测仍不够跨过 housekeeping 批量删除/
   // 启动扫描的长写事务(INV-2010:BUSY 打断 ROLLBACK 后残留事务,连接报错
   // 风暴直到进程重启),提到 15s 让写者排队等过事务串。
-  db.exec(`PRAGMA busy_timeout = 15000;`);
-  return new Store(db);
+  db.exec(`PRAGMA busy_timeout = ${DEFAULT_BUSY_TIMEOUT_MS};`);
+  const store = new Store(db);
+  // 开库时的 SCHEMA / user_version 迁移(可能含 VACUUM)按缺省时长等锁;之后才按调用方
+  // 要求调小——daemon 主进程要的是「漏网的同步写最多堵 busyTimeoutMs」,不是让迁移在
+  // 上一个 daemon 的子进程还持锁时直接失败(INV-2076)。
+  if (options.busyTimeoutMs != null && options.busyTimeoutMs !== DEFAULT_BUSY_TIMEOUT_MS) {
+    store.setBusyTimeoutMs(options.busyTimeoutMs);
+  }
+  return store;
 }
 
 export function openMemoryDb(): Store {
