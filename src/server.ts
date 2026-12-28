@@ -30,7 +30,7 @@ import { registerMcpRoutes } from './mcp.ts';
 import { buildLineageReport } from './lineage-report.ts';
 import { analyzeRepoHistory, readCachedRepoHistory, sliceHistoryReport } from './repo-history.ts';
 import { getAgentStatus } from './agent-status.ts';
-import { spawnSelf } from './spawn.ts';
+import { selfSpawn } from './spawn.ts';
 import { ScanQueue } from './scan-queue.ts';
 import { registerMessageEvidenceRoutes } from './message-evidence.ts';
 import { checkQuotaAlerts, DEFAULT_ALERT_SETTINGS } from './quota-alerts.ts';
@@ -133,9 +133,10 @@ export function createServer(store: Store, scheduler: Scheduler, cfg: AppConfig,
   const usageReportCache = new Map<string, { report: ReturnType<typeof buildUsageReport>; at: number }>();
   const USAGE_CACHE_TTL_MS = 60_000;
 
-  // spawnSelf 显式快照 process.env:Bun.spawn 的默认 env 只含启动时快照,
-  // 运行时注入的变量(preload 的测试隔离 home)不会下发(INV-1329)。
-  const spawnScan = options.spawnScan ?? ((args: string[]) => spawnSelf(args));
+  // 默认入口 selfSpawn.scan 就是 spawnSelf:显式快照 process.env(Bun.spawn 的默认 env
+  // 只含启动时快照,运行时注入的变量不会下发,INV-1329)。每次调用时再取,测试预载才能
+  // 把它整体换成不派生进程的桩(INV-3667);显式传 spawnScan 的调用方不受影响。
+  const spawnScan = options.spawnScan ?? ((args: string[]) => selfSpawn.scan(args));
   const scanQueue = new ScanQueue(async (request) => {
     if (request.kind === 'usage') await runUsageRefresh(request.days, request.includeOfficial ?? false, request.source);
     else if (request.kind === 'experience') await runExperienceSynthesis(request.source, request.maxNodes, request.confirm ?? false);

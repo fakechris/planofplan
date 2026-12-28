@@ -46,3 +46,11 @@ export function spawnSelf(cliArgs: string[]): Bun.Subprocess {
     env: childEnv(),
   });
 }
+
+/**
+ * createServer 默认的「重执行本 CLI」入口。产品运行时就是 spawnSelf;test/preload.ts
+ * 在测试进程里把它换成不派生进程的桩(INV-3667):服务端用例不传 spawnScan 时,空库上
+ * 访问 /api/sessions 会触发 startSessionIndex,真实的 `sessions --refresh` 子进程在测试
+ * 进程退出后成为孤儿、继续扫数分钟。显式传 spawnScan 的用例不受影响。
+ */
+export const selfSpawn: { scan: (cliArgs: string[]) => Pick<Bun.Subprocess, 'exited'> } = { scan: spawnSelf };

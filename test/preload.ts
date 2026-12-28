@@ -5,6 +5,13 @@
 import { mkdtempSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
+import { selfSpawn } from '../src/spawn.ts';
+// 服务端用例默认的 spawnScan(INV-3667):createServer 不传 spawnScan 时默认真实重执行
+// 本 CLI;空库上访问 /api/sessions 会派生 `sessions --refresh --days 30`,测试进程退出后
+// 它成为孤儿(ppid 1)继续扫数分钟,还继承 stderr 让 `bun test | tail` 迟迟不返回。
+// 这里把默认入口换成不派生进程、立即以 0 结束的桩:显式传 spawnScan 的四个用例文件
+// 不受影响,daemon 运行时行为不变。锁定用例见 test/server-default-spawn.test.ts。
+selfSpawn.scan = () => ({ exited: Promise.resolve(0) });
 
 if (!process.env.PLANOFPPLAN_HOME) {
   const home = mkdtempSync(join(tmpdir(), 'planofplan-test-home-'));
