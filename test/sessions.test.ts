@@ -12,6 +12,7 @@ import {
   sessionKey,
   titleify,
 } from '../src/sessions.ts';
+import { isolatedRoots } from './isolated-roots.ts';
 
 function tempRoot(): string {
   return mkdtempSync(join(tmpdir(), 'planofplan-sessions-'));
@@ -309,23 +310,12 @@ describe('claude subagent discovery', () => {
         { type: 'user', uuid: 'u1', timestamp: '2026-08-20T10:00:00.000Z', message: { content: [{ type: 'text', text: '请审查以下改动,重点看鉴权边界和事务完整性' }] }, cwd: '/tmp/demo' },
         { type: 'assistant', uuid: 'u2', message: { content: [{ type: 'text', text: '先看 diff' }] } },
       ]));
-      await collectSessionCatalog(store, {
+      // 全隔离根(INV-3233):此前漏了 devinRoot,会回落到真实 home
+      await collectSessionCatalog(store, isolatedRoots(root, {
         since: Date.now() - 86_400_000,
         until: Date.now() + 1000,
         claudeRoots: [join(root, 'claude')],
-        codexRoot: join(root, 'm1'),
-        grokRoot: join(root, 'm2'),
-        dshRoot: join(root, 'm3'),
-        kimiRoot: join(root, 'm4'),
-        droidRoot: join(root, 'm5'),
-        zcodeRoot: join(root, 'm6'),
-        antigravityRoot: join(root, 'm7'),
-        opencodeRoot: join(root, 'm8'),
-        ampRoot: join(root, 'm9'),
-        workbuddyRoot: join(root, 'm9'),
-        doubaoRoot: join(root, 'm9'),
-        minimaxCodeRoot: join(root, 'm9'),
-      });
+      }));
       const row = store.getSession('claude:agent-a3192a0f');
       expect(row).not.toBeNull();
       expect(row?.title).toBe('请审查以下改动,重点看鉴权边界和事务完整性');
