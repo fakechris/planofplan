@@ -5,6 +5,8 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { openDb, openMemoryDb , SCHEMA_VERSION } from '../src/db.ts';
 import { collectSessionCatalog, pathPresence } from '../src/sessions.ts';
+import type { SessionCollectOptions } from '../src/sessions.ts';
+import { isolatedRoots } from './isolated-roots.ts';
 import type { SessionMessageRow } from '../src/types.ts';
 
 const UUID = 'abcdef01-2345-6789-abcd-ef0123456789';
@@ -90,27 +92,13 @@ describe('库维护:孤儿水位与保留期', () => {
     return { store: openMemoryDb(), file };
   }
 
-  function makeRoots(root: string, extra: Record<string, unknown> = {}) {
-    return {
-      claudeRoots: [join(root, 'claude', 'projects')],
-      codexRoot: join(root, 'codex'),
-      grokRoot: join(root, 'grok'),
-      dshRoot: join(root, 'dsh'),
-      kimiRoot: join(root, 'kimi'),
-      droidRoot: join(root, 'factory'),
-      zcodeRoot: join(root, 'zcode'),
-      antigravityRoot: join(root, 'antigravity'),
-      opencodeRoot: join(root, 'opencode'),
-      ampRoot: join(root, 'amp'),
-      workbuddyRoot: join(root, 'workbuddy'),
-      doubaoRoot: join(root, 'doubao'),
-      minimaxCodeRoot: join(root, 'minimax-code'),
-      devinRoot: join(root, 'missing-devin'),
-      since: Date.now() - 86_400_000,
-      until: Date.now() + 86_400_000,
-      ...extra,
-    };
-  }
+  // 全隔离根(INV-3233):每个 provider 都指到临时目录下不存在的路径,漏一个就会回落到真实 home
+  const makeRoots = (root: string, extra: SessionCollectOptions = {}): SessionCollectOptions => isolatedRoots(root, {
+    claudeRoots: [join(root, 'claude', 'projects')],
+    since: Date.now() - 86_400_000,
+    until: Date.now() + 86_400_000,
+    ...extra,
+  });
 
   test('磁盘上不存在的孤儿水位被清理', async () => {
     const root = mkdtempSync(join(tmpdir(), 'pop-orphans-'));
@@ -306,13 +294,12 @@ describe('写入失败不推进水位(INV-903)', () => {
       const failingFile = write(failing, '写入会失败的会话');
       const healthyFile = write(healthy, '正常入库的会话');
       const store = openMemoryDb();
-      const roots = {
+      // 全隔离根(INV-3233):此前只传 10 个根,workbuddy / doubao / minimax-code / devin
+      // 回落到真实 home,真实会话混进来后 materializePlanFiles 对上百个真实仓库跑 git
+      const roots = isolatedRoots(root, {
         claudeRoots: [join(root, 'claude', 'projects')],
-        codexRoot: join(root, 'codex'), grokRoot: join(root, 'grok'), dshRoot: join(root, 'dsh'),
-        kimiRoot: join(root, 'kimi'), droidRoot: join(root, 'factory'), zcodeRoot: join(root, 'zcode'),
-        antigravityRoot: join(root, 'antigravity'), opencodeRoot: join(root, 'opencode'), ampRoot: join(root, 'amp'),
         since: Date.now() - 86_400_000, until: Date.now() + 86_400_000,
-      };
+      });
 
       const upsert = store.upsertSessionMessages.bind(store);
       let failOnce = true;
