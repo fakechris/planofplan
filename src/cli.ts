@@ -51,6 +51,8 @@ function help(): void {
   planofplan sessions [--json] [--days N] [--provider sl] [--search q] [--refresh] 本地 session 目录
   planofplan experience [--refresh] [--max-nodes N] [--yes]  经验图谱节点(合成/列表;超阈值需 --yes)
   planofplan knowledge import <交接包.md> [--repo r] [--all] [--dry-run] [--json]  交接包「经验候选」段里勾选的条目导入为 candidate 经验卡
+  planofplan knowledge import --from-memory <path|id> --kind constraint|decision|failed-attempt [--problem s] [--action s] [--repo r] [--dry-run] [--json]
+                                                                                把一条 agent 记忆(Claude auto-memory / Codex learned memory)导入为 candidate 经验卡
   planofplan repo-history <repo> [--days N|--all] [--refresh] [--json]  仓库 Commit 级多 Agent 与模型归因考古
   planofplan skills [--json] [--search q] [--refresh] 本机 150+ coding agent skills 目录
   planofplan pricing refresh                拉取 LiteLLM 模型价格快照(离线时用内置家族表估算)

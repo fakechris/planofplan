@@ -43,6 +43,12 @@ triggers:
   无证据不入库;引用指向隐藏会话的断言已滤除)。经验卡原文用
   `knowledge_query`;图谱尚未合成时提示用户跑
   `planofplan experience --refresh`。
+- **Agent 自己记下的经验**:"以前记过关于 X 的笔记吗" "上次这条经验记在哪" →
+  `agent_memory_search`(再 `agent_memory_read { id }` 读全文)。它检索的是 Claude
+  auto-memory 与 Codex learned memory 里 agent 自己写下的笔记(INV-3747),每条带
+  来源会话 `@session:{…}` / `pop:` 引用、文件路径与 `content_hash`,并固定标注
+  "agent 自报 · 未审核 · 不作依据"——转述时保留这个标注,不要把它当成已审核的结论;
+  隐藏或已删除会话关联的条目不会返回。
 
 ## 交接时怎么写经验候选
 
@@ -63,6 +69,12 @@ triggers:
 勾选的条目落为 candidate 经验卡(来源类别 `agent_inferred`,不进默认建议),
 经人工署名晋级后 `knowledge_query` 与 `experience_graph` 才把它作为建议返回。
 MCP 工具全部只读:导入是 CLI,不是 MCP 写入。
+
+第二个候选来源是 agent 记忆本身:`planofplan knowledge import --from-memory <path|id>
+--kind constraint|decision|failed-attempt`(可选 `--problem` / `--action` 改写,默认取
+记忆原话)把人选中的一条记忆落为 candidate 卡,`sourceRefs` = 来源会话 `@session:{…}` +
+记忆文件路径 + `content_hash`。连不上来源会话、或关联隐藏/已删除会话的条目不建卡;
+重复导入幂等。kind 必须由人指定——不从内容猜分类。
 
 ## 惯例与坑
 

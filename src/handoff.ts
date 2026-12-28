@@ -28,6 +28,7 @@ import { findExecutable } from './resume.ts';
 import type { PlanFileRecord, ProgressNoteRecord, SessionCommit, SessionRecord, TodoSnapshotRecord } from './types.ts';
 import { readRequirementEvidence } from './requirement-evidence.ts';
 import { buildConversationTail, type TailMessage } from './handoff-tail.ts';
+import { memoryRefLines } from './agent-memory.ts';
 
 export type HandoffSourceType = 'session' | 'requirement' | 'planfile';
 
@@ -322,6 +323,8 @@ interface EnvelopeArgs {
   sessionLines: string[];
   /** References:子代理注(可并入会话行后)。 */
   subagentNote: string;
+  /** References:关联记忆行(INV-3747;无关联记忆时不渲染这一小节)。 */
+  memoryLines?: string[];
   /** 跨系统引用与 URL 的扫描源(Core 文本)。 */
   coreText: string;
   /** 可选附录(INV-916 尾对话;信封之外,仅显式给预算时存在)。 */
@@ -332,6 +335,18 @@ interface EnvelopeArgs {
 }
 
 const CORE_HEADER = '## Core(自包含,零上下文可读)';
+const MEMORY_HEADER = '### 关联记忆(agent 自报 · 未审核,不作依据)';
+
+/** References 的关联记忆小节:有界、只给路径 / content_hash / 一行描述,不内联全文。 */
+function memoryBlock(lines: string[] | undefined): string {
+  if (!lines || lines.length === 0) return '';
+  return `\n${MEMORY_HEADER}
+
+> agent 自己写下的记忆笔记(Claude auto-memory / Codex learned memory),未审核,不作依据;只给路径、content_hash 与一行描述,不内联全文,读全文用 agent_memory_read { id }。
+
+${lines.join('\n')}
+`;
+}
 const REFERENCES_HEADER = '## References(显式引用清单,由收包方逐跳展开)';
 const EXCLUDED_HEADER = '## Excluded(排除项及原因)';
 
@@ -372,7 +387,7 @@ ${REFERENCES_HEADER}
 ### 会话
 
 ${args.sessionLines.join('\n')}${args.subagentNote ? `\n${args.subagentNote.trim()}` : ''}
-
+${memoryBlock(args.memoryLines)}
 ### 关联 commit
 
 ${commitLines(args.commits)}
@@ -449,6 +464,7 @@ export function buildHandoffPackage(
       files: spanFiles,
       sessionLines: [sessionRefLine(store, session, '源会话(需求载体)')],
       subagentNote: subagentBlock(store, req.sessionId),
+      memoryLines: memoryRefLines(store, req.sessionId),
       coreText: [goal, ...evidence.notes.map((note) => note.text)].join('\n'),
       tailSection: req.seq < 0 ? undefined : tailBlock(store, req.sessionId, options.tailChars, req.seq, next ? next.seq : null),
       defaultDir: session.cwd,
@@ -481,6 +497,7 @@ export function buildHandoffPackage(
         ? sessions.slice(0, 5).map((s) => sessionRefLine(store, s, 'observed(文件触碰)'))
         : ['(窗口内没有 session 触碰过该文件)'],
       subagentNote: latestSession ? subagentBlock(store, latestSession.id) : '',
+      memoryLines: latestSession ? memoryRefLines(store, latestSession.id) : undefined,
       coreText: [goal, ...(latestSession ? store.progressNotesForSession(latestSession.id).map((note) => note.text) : [])].join('\n'),
       tailSection: latestSession ? tailBlock(store, latestSession.id, options.tailChars) : undefined,
       defaultDir: planDir,
@@ -514,6 +531,7 @@ function sessionPackage(store: Store, session: SessionRecord, deepLink: string, 
     files: fileEnvelope(store, session.id, boundaryRootsFor(store, session.id, session)),
     sessionLines: [sessionRefLine(store, session, `源会话 · cwd ${session.cwd || '--'}`)],
     subagentNote: subagentBlock(store, session.id),
+    memoryLines: memoryRefLines(store, session.id),
     coreText: [goal, progressSection, ...notes.map((note) => note.text)].join('\n'),
     tailSection: tailBlock(store, session.id, options.tailChars),
     defaultDir: session.cwd,

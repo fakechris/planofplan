@@ -13,6 +13,12 @@ if (!process.env.PLANOFPPLAN_HOME) {
     try { rmSync(home, { recursive: true, force: true }); } catch {}
   });
 }
+// Agent 记忆目录(INV-3747)同理:不显式传根的 collectSessionCatalog 不许扫真实的
+// ~/.claude/projects/*/memory 与 ~/.codex/memories*(L0,且条数随开发机漂移)。
+// Bun.spawn 子进程默认继承本进程环境,夹具子进程也随之隔离。
+if (!process.env.PLANOFPLAN_AGENT_MEMORY_HOME) {
+  process.env.PLANOFPLAN_AGENT_MEMORY_HOME = join(tmpdir(), 'planofplan-test-memory-none-');
+}
 // provider 根隔离:不显式传 root 的发现路径不许碰真实 home(antigravity
 // 实测踩过——本机有数据导致测试多扫一个文件)。指向不存在的临时路径。
 if (!process.env.ANTIGRAVITY_HOME) {
