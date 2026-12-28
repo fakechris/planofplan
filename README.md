@@ -162,7 +162,12 @@ daemon 在 `POST http://localhost:<port>/mcp` 提供只读 MCP（streamable HTTP
   不进默认建议；隐藏或已删除会话关联的条目不返回。HTTP 同源：
   `GET /api/agent-memories?q=…&provider=claude|codex`、`GET /api/agent-memories/:id`。
   交接包 References 的「关联记忆」小节列出与源会话关联的条目（有界、不内联全文）；
-  人工选中的条目可用 `planofplan knowledge import --from-memory` 落为 candidate 经验卡
+  人工选中的条目可用 `planofplan knowledge import --from-memory` 落为 candidate 经验卡。
+  **来源 transcript 已被宿主清理的记忆**（INV-3844）：Claude Code 按保留期清掉旧 transcript，而记忆
+  文件活得比 transcript 久，所以不少记忆写的 `originSessionId` 在索引里已找不到对应会话。规则维持
+  「来源 transcript 不在 = 无来源」：这类记忆照常检索、带标注，**不建卡**；但读取面（MCP / HTTP 的
+  `originState`：`linked` / `missing` / `none`）与 `--from-memory` 的拒绝原因会把「来源 transcript 已不在
+  索引里」与「记忆没写来源」分开说，不混为一谈。
 
 交接包（handoff）与 agent 产出文本中的会话指针统一为 `@session:{<sessionId>}`
 引用格式：后继 agent 拿到引用可直接调 `read_session` 深读（两跳：先取 `SourceRef`

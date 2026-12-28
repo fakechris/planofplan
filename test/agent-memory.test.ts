@@ -585,6 +585,10 @@ describe('agent 记忆:检索与出处', () => {
         popRef: `pop:claude:${ORIGIN}`,
         repo: 'github.com/acme/app',
         citedBy: [],
+        originState: 'linked',
+        originNativeId: ORIGIN,
+        originSessionId: `claude:${ORIGIN}`,
+        originNote: null,
       });
       expect(AGENT_MEMORY_NOTICE).toBe('agent 自报 · 未审核 · 不作依据');
       // 分节正文里的中文也能搜到(FTS trigram)
@@ -995,4 +999,86 @@ describe('agent 记忆:交接包 References', () => {
       _clearRepoCache();
     }
   });
+});
+
+// ── 来源状态:「记忆没写来源」与「来源 transcript 已不在」要分开说(INV-3844)────
+// 规则按 A 落地(维持现状,不改 INV-3747 合同):来源 transcript 不在 = 无来源,照常
+// 检索、带标注、不建卡;但读取面与导入拒绝的原因要区分这两种情形——Claude Code 会按
+// 保留期清理 transcript,而记忆文件活得比 transcript 久(本机 345 条 claude 记忆:116 没写
+// 来源、189 来源已不在、40 连得上)。
+describe('来源状态区分「没写来源」与「来源 transcript 已不在」(INV-3844)', () => {
+  const withStore = (run: (store: ReturnType<typeof openMemoryDb>, fx: Fixture) => void): void => {
+    const fx = makeFixture();
+    const store = openMemoryDb();
+    try {
+      run(store, fx);
+    } finally {
+      store.close();
+      rmSync(fx.root, { recursive: true, force: true });
+      _clearRepoCache();
+    }
+  };
+
+  test('provenance.originState:linked / missing / none,带原值与可读原因', () => withStore((store, fx) => {
+    indexAgentMemories(store, rootsOf(fx)); // 来源会话尚未入索引
+    const missing = memoryProvenance(store, store.agentMemoryByPath(fx.claudeNote)!);
+    expect(missing).toMatchObject({
+      originState: 'missing', originNativeId: ORIGIN, originSessionId: `claude:${ORIGIN}`, sessionRef: null, popRef: null,
+    });
+    expect(missing.originNote).toContain('transcript 已不在索引里');
+    expect(missing.originNote).not.toContain('没有写来源');
+    const none = memoryProvenance(store, store.agentMemoryByPath(fx.claudePlain)!);
+    expect(none).toMatchObject({ originState: 'none', originNativeId: null, originSessionId: null, sessionRef: null });
+    expect(none.originNote).toContain('没有写来源');
+    store.upsertSessions([session(`claude:${ORIGIN}`, 'claude', ORIGIN, fx.repo)]);
+    indexAgentMemories(store, rootsOf(fx));
+    const linked = memoryProvenance(store, store.agentMemoryByPath(fx.claudeNote)!);
+    expect(linked).toMatchObject({
+      originState: 'linked', originNativeId: ORIGIN, originSessionId: `claude:${ORIGIN}`,
+      sessionRef: `@session:{claude:${ORIGIN}}`, popRef: `pop:claude:${ORIGIN}`,
+    });
+    expect(linked.originNote).toBeNull();
+  }));
+
+  test('MCP agent_memory_search / agent_memory_read 对两种情形给出区分性的出处', () => withStore((store, fx) => {
+    indexAgentMemories(store, rootsOf(fx));
+    const call = (name: string, args: Record<string, unknown>) => (handleMcpBody(store, { port: 9291, plans: [] }, {
+      jsonrpc: '2.0', id: 1, method: 'tools/call', params: { name, arguments: args },
+    }) as { result: { content: Array<{ text: string }> } }).result.content[0]!.text;
+    const missing = call('agent_memory_search', { query: '重定向到文件' });
+    expect(missing).toContain(`来源会话 claude:${ORIGIN} 的 transcript 已不在索引里`);
+    expect(missing).not.toContain('没有写来源');
+    const none = call('agent_memory_search', { query: '先写测试再改实现' });
+    expect(none).toContain('记忆没有写来源');
+    expect(none).not.toContain('transcript 已不在索引里');
+    const read = call('agent_memory_read', { id: store.agentMemoryByPath(fx.claudeNote)!.id });
+    expect(read).toContain('transcript 已不在索引里');
+    expect(read).toContain(AGENT_MEMORY_NOTICE);
+  }));
+
+  test('--from-memory 的拒绝原因区分两种情形;结果带 originState', () => withStore((store, fx) => {
+    indexAgentMemories(store, rootsOf(fx));
+    const missing = importMemoryAsCandidate(store, fx.claudeNote, { kind: 'constraint' });
+    expect(missing).toMatchObject({ ok: false, originState: 'missing', card: null });
+    expect(missing.reason).toContain(`来源会话 claude:${ORIGIN} 的 transcript 已不在索引里`);
+    expect(missing.reason).not.toContain('没有写来源');
+    const none = importMemoryAsCandidate(store, fx.claudePlain, { kind: 'constraint' });
+    expect(none).toMatchObject({ ok: false, originState: 'none', card: null });
+    expect(none.reason).toContain('记忆没有写来源');
+    expect(none.reason).not.toContain('transcript 已不在');
+    expect(importMemoryAsCandidate(store, fx.claudeNote, { kind: 'constraint', dryRun: true }))
+      .toMatchObject({ ok: false, dryRun: true, originState: 'missing', card: null });
+    expect(store.listKnowledgeCards({ view: 'all' })).toEqual([]);
+  }));
+
+  test('HTTP /api/agent-memories 的 provenance 带 originState', () => withStore((store, fx) => {
+    indexAgentMemories(store, rootsOf(fx));
+    const app = createServer(store, { refreshPlan: async () => ({ ok: true, slug: 'x', windows: [] }) } as never, { port: 9291, plans: DEFAULT_PLANS });
+    return (async () => {
+      const res = await app.request('http://localhost/api/agent-memories?q=重定向到文件');
+      const body = (await res.json()) as { hits: Array<{ provenance: { originState: string; originNote: string } }> };
+      expect(body.hits[0]!.provenance).toMatchObject({ originState: 'missing' });
+      expect(body.hits[0]!.provenance.originNote).toContain('transcript 已不在索引里');
+    })();
+  }));
 });
