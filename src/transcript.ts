@@ -14,6 +14,7 @@ import { resumeFor } from './resume.ts';
 import { messagesFromAntigravityRecord } from './antigravity-session.ts';
 import { messagesFromWorkBuddyRecord } from './workbuddy-session.ts';
 import { messagesFromMinimaxCodeRecord } from './minimax-code-session.ts';
+import { messagesFromOrbitalRecord } from './orbital-session.ts';
 import { turnsFromOpencodeDb } from './opencode-session.ts';
 import { turnsFromAmpThread } from './amp-session.ts';
 
@@ -579,6 +580,8 @@ export function messagesFromRecord(
   seq: number,
 ): SessionMessageRow[] {
   switch (provider) {
+    case 'orbital':
+      return messagesFromOrbitalRecord(sessionId, record, seq);
     case 'claude':
       return messagesFromClaudeRecord(sessionId, record, seq);
     case 'codex':

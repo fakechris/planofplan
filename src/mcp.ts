@@ -12,7 +12,7 @@ import { searchMessageEvidence, searchSessionsByContent, messageEvidenceItem, re
 import { buildLineageReport, driftCleanMessage } from './lineage-report.ts';
 import { readCachedRepoHistory, resolveRepoTarget } from './repo-history.ts';
 import { existsSync } from 'node:fs';
-import { join } from 'node:path';
+import { basename, join } from 'node:path';
 import type { SessionCommit, SessionRecord, UsageRecord } from './types.ts';
 import { searchSkills, syncSkillsCatalog } from './skills.ts';
 
@@ -94,6 +94,40 @@ function fmtReset(resetAt: number | null, now: number): string {
   const hours = Math.floor(minutes / 60);
   if (hours < 48) return `resets in ${hours}h${minutes % 60}m`;
   return `resets in ${Math.floor(hours / 24)}d`;
+}
+
+import { orbitalWorkspaceStatuses } from './orbital-session.ts';
+
+/** Orbital 工作区状态(只读 <workspace>/orbital):队列运行态、在跑 / 卡住的任务、
+ *  等用户决断的 open ask、记忆条目数。 */
+function toolOrbitalStatus(): string {
+  const workspaces = orbitalWorkspaceStatuses();
+  if (workspaces.length === 0) {
+    return 'No Orbital workspace found on this machine (looked in Orbital projects.json and PLANOFPLAN_ORBITAL_ROOTS).';
+  }
+  const lines: string[] = ['Orbital workspaces (read-only, from <workspace>/orbital):'];
+  for (const ws of workspaces) {
+    lines.push(`- ${ws.name ?? basename(ws.workspace)} (${ws.workspace})`);
+    if (!ws.queue) {
+      lines.push('  queue: missing or unreadable');
+    } else {
+      const counts = new Map<string, number>();
+      for (const item of ws.queue.items) counts.set(item.state ?? 'unknown', (counts.get(item.state ?? 'unknown') ?? 0) + 1);
+      const summary = [...counts].map(([state, count]) => `${count} ${state}`).join(', ');
+      lines.push(`  queue: ${ws.queue.state ?? 'unknown'}${ws.queue.state === 'paused' && ws.queue.pauseReason ? ` (${ws.queue.pauseReason})` : ''} (${summary || 'no items'})`);
+      for (const item of ws.queue.items) {
+        if (item.state !== 'running' && item.state !== 'blocked') continue;
+        const why = item.state === 'blocked' ? ` — ${item.blockReasonCode ?? item.blockReason ?? 'no reason given'}` : '';
+        lines.push(`    ${item.state}: ${item.content}${why}`);
+      }
+    }
+    for (const ask of ws.asks) {
+      if (ask.state !== 'open') continue;
+      lines.push(`  open ask ${ask.id}${ask.due ? ` (due ${ask.due})` : ''}: ${ask.text}`);
+    }
+    lines.push(`  memory: ${ws.decisions.length} decisions, ${ws.lessons.length} lessons`);
+  }
+  return lines.join('\n');
 }
 
 function toolPlanQuotaStatus(store: Store, cfg: AppConfig): string {
@@ -874,6 +908,13 @@ const TOOLS: ToolDef[] = [
     description: '查询本机所有 AI coding plan 订阅的配额窗口状态(5H/周/月用量百分比与重置倒计时)。用户问"额度还剩多少""5H 窗口什么时候重置"时用它。',
     inputSchema: { type: 'object', properties: {}, additionalProperties: false },
     run: (store, cfg) => toolPlanQuotaStatus(store, cfg),
+  },
+  {
+    name: 'orbital_status',
+    title: 'Orbital workspace status',
+    description: '查询本机 Orbital 项目工作区的状态(只读 <workspace>/orbital 下的 queue.json 与 ASKS.md):每个工作区的队列运行态、在跑 / 卡住的任务、等用户决断的 open ask、决策与教训条目数。用户问"Orbital 的项目在跑什么 / 卡在哪 / 有什么等我决定"时用。',
+    inputSchema: { type: 'object', properties: {}, additionalProperties: false },
+    run: () => toolOrbitalStatus(),
   },
   {
     name: 'usage_summary',

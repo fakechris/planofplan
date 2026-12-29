@@ -146,6 +146,26 @@ function specsFromRecord(record: Record<string, unknown>): TouchSpec[] {
     }
   }
 
+  // openai 风格:assistant 行顶层的 tool_calls(orbital 会话 JSONL;arguments 是 JSON 字符串,
+  // parse 后才能取结构化 file_path)
+  if (record.role === 'assistant' && Array.isArray(record.tool_calls)) {
+    for (const call of record.tool_calls) {
+      if (!call || typeof call !== 'object') continue;
+      const fn = (call as { function?: unknown }).function;
+      const source = fn && typeof fn === 'object' ? fn as Record<string, unknown> : call as Record<string, unknown>;
+      if (typeof source.name !== 'string') continue;
+      let input: unknown = source.arguments ?? source.input;
+      if (typeof input === 'string') {
+        try {
+          input = JSON.parse(input);
+        } catch {
+          /* 非 JSON 入参(如 shell command),不提取 */
+        }
+      }
+      specs.push({ toolName: source.name, input, timestamp: ts, cwd, index: specs.length });
+    }
+  }
+
   // kimi wire 风格:context.append_loop_event 里的 tool.call
   if (record.type === 'context.append_loop_event') {
     const event = record.event && typeof record.event === 'object'

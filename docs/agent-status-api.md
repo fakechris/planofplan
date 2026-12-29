@@ -67,9 +67,45 @@ GET /api/agent-status?disable=amp,agy   # 本次临时禁用若干源
 | droid | hooks 文件(同 claude)→ `~/.factory/sessions` jsonl 尾行关键词 → 进程 | 分层 |
 | grok | `grok sessions list` 表 + UPDATED 日期 | 启发式 |
 | agy | 进程 etime(无本地会话存储) | 只有 working |
+| orbital | 每个 Orbital 工作区读 `<workspace>/orbital/queue.json` 与 `ASKS.md`(只读;工作区来自 Orbital 的 projects.json 与 `PLANOFPLAN_ORBITAL_ROOTS`) | 准 |
+
+orbital 一个工作区至多一路:queue 暂停 → needs-you;有 `blocked` 条目 → needs-you(文本
+`blocked: <block_reason_code>`);有 `running` 条目 → working;`done` 且待审或 10 分钟内结束
+→ review;只剩 open ask → needs-you(`asks: N open — …`);空闲不进槽位。
+`disable=orbital` 可临时关掉。
 
 mtime 类的物理上限:"最近动过"≠"此刻在跑";这些 CLI 没有状态接口时的
 最好近似。某源给出正式接口后只改 `src/agent-status.ts` 一处。
+
+## `GET /api/orbital`(Orbital 工作区明细)
+
+`/api/agent-status` 只给 4 个槽位;要知道「具体在跑什么 / 卡在哪 / 等用户什么」,
+读这个只读端点。它读工作区里的 plain files,不请求 Orbital 的守护进程;本机没有
+Orbital 工作区时 `workspaces` 为空数组。
+
+```json
+{
+  "generatedAt": 1798557169208,
+  "workspaces": [
+    {
+      "workspace": "/Users/me/code/api", "name": "api", "via": "registry",
+      "queue": { "version": 1, "state": "running", "pausedUntil": null, "pauseReason": null,
+                "items": [ { "id": "item_…", "content": "Deploy to staging", "state": "running",
+                              "attempts": 1, "lastOutcome": null, "blockReasonCode": null, "…": "…" } ] },
+      "asks": [ { "id": "d4e5f6", "text": "Review the billing migration", "due": null,
+                  "state": "open", "opened": "2026-12-22", "updated": "2026-12-24", "closedBy": null, "note": "" } ],
+      "openAsks": 2, "decisions": 2, "lessons": 2,
+      "memory": { "decisions": [], "lessons": [] }
+    }
+  ]
+}
+```
+
+- `via`:`registry`(Orbital 自己的 projects.json)或 `roots`(`PLANOFPLAN_ORBITAL_ROOTS`);
+- `queue`:文件缺失或不是合法 JSON 时为 `null`(不猜);条目字段见 `docs/session-format-sources.md`;
+- `asks`:折叠后的事件日志,状态 = 该 id 的最后一个事件;`openAsks` 是其中 `state === "open"` 的条数;
+- `decisions` / `lessons`:条目计数;`memory` 里是条目的标题与 `<!--mem …-->` 元数据,正文只给开头 400 字
+  (这里是状态面,不是记忆文件的阅读器)。
 
 ## 实时性
 

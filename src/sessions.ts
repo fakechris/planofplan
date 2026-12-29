@@ -70,6 +70,7 @@ import {
   recordsFromAmpThread,
 } from './amp-session.ts';
 import { wholeMtimeMs } from './mtime.ts';
+import { discoverOrbitalWorkspaces, extractOrbitalSession, isOrbitalSessionFile } from './orbital-session.ts';
 import { extractWorkBuddySession, isWorkBuddySessionFile, workbuddyProjectsRoot } from './workbuddy-session.ts';
 import { collectDoubaoSnapshotTouches, doubaoChatLdbDir, doubaoSnapshotRoot, extractDoubaoSessions } from './doubao-session.ts';
 import { extractMinimaxCodeSession, isMinimaxCodeSessionFile, minimaxCodeSessionsRoot } from './minimax-code-session.ts';
@@ -79,6 +80,10 @@ import { devinAcpMessagesRoot, extractDevinSessionFile, openDevinSqlite, parseDe
 export interface SessionCollectOptions {
   since?: number;
   until?: number;
+  /** Orbital 候选根(INV-1254):本身是工作区,或其直接子目录里有 orbital/。缺省取 PLANOFPLAN_ORBITAL_ROOTS。 */
+  orbitalRoots?: string[] | null;
+  /** Orbital 数据目录(读它自己的项目注册表 projects.json);null 关闭,缺省 AGENT_OS_DATA_DIR 或 ~/.orbital。 */
+  orbitalDataDir?: string | null;
   codexRoot?: string;
   claudeRoots?: string[];
   droidRoot?: string;
@@ -127,7 +132,7 @@ const USAGE_PROVIDER_ALIAS: Record<string, string> = {
   'kimi-cli': 'kimi',
 };
 
-export const CATALOG_PROVIDERS = ['claude', 'codex', 'grok', 'dsh', 'kimi', 'zcode', 'factory', 'antigravity', 'opencode', 'amp', 'workbuddy', 'doubao', 'minimax-code', 'devin'] as const;
+export const CATALOG_PROVIDERS = ['claude', 'codex', 'grok', 'dsh', 'kimi', 'zcode', 'factory', 'antigravity', 'opencode', 'amp', 'workbuddy', 'doubao', 'minimax-code', 'devin', 'orbital'] as const;
 export type CatalogProvider = (typeof CATALOG_PROVIDERS)[number];
 
 export function sessionKey(provider: string, nativeId: string): string {
@@ -641,6 +646,8 @@ function extractZcodeDb(path: string, mtimeMs: number): SessionRecord[] {
 
 export function extractSessionFile(provider: string, path: string, mtimeMs: number): SessionRecord | null {
   switch (provider) {
+    case 'orbital':
+      return extractOrbitalSession(path, mtimeMs);
     case 'claude':
       return extractClaude(path, mtimeMs);
     case 'codex':
@@ -802,6 +809,11 @@ export function discoverSessionFiles(options: SessionCollectOptions, since: numb
         return existsSync(dir) ? [dir] : [];
       })(),
     },
+    {
+      // Orbital:工作区散在各处,先识别工作区({workspace}/orbital/),再扫各自的会话目录
+      provider: 'orbital',
+      files: orbitalSessionDirs(options).flatMap((dir) => walkFiles(dir, since, isOrbitalSessionFile)),
+    },
   ];
   return groups.flatMap(({ provider, files }) => files.flatMap((path) => {
     try {
@@ -810,6 +822,16 @@ export function discoverSessionFiles(options: SessionCollectOptions, since: numb
       return [];
     }
   }));
+}
+
+/** Orbital 各工作区的会话目录;识别来源(注册表 / 候选根)与 discoverSessionFiles 同源。 */
+function orbitalSessionDirs(options: Pick<SessionCollectOptions, 'orbitalRoots' | 'orbitalDataDir'> = {}): string[] {
+  try {
+    return discoverOrbitalWorkspaces({ roots: options.orbitalRoots, dataDir: options.orbitalDataDir })
+      .map((ws) => join(ws.orbitalDir, 'sessions'));
+  } catch {
+    return []; // 识别失败只影响这一个源,不拖累整轮发现
+  }
 }
 
 /** watcher 用:catalog 扫描涉及的全部根目录(去重)。根的推导必须与 discoverSessionFiles 保持同源。 */
@@ -824,6 +846,8 @@ export function sessionWatchRoots(): string[] {
   return [...new Set([
     process.env.CODEX_HOME ? join(process.env.CODEX_HOME, 'sessions') : join(home, '.codex', 'sessions'),
     ...claudeRoots,
+    // Orbital 的工作区散在各处:根由识别结果给出(注册表 / 候选根)
+    ...orbitalSessionDirs(),
     process.env.DSH_HOME ? join(process.env.DSH_HOME, 'sessions') : join(home, '.dsh', 'sessions'),
     join(grokHome, 'sessions'),
     process.env.KIMI_CODE_HOME ? join(process.env.KIMI_CODE_HOME, 'sessions') : join(home, '.kimi-code', 'sessions'),

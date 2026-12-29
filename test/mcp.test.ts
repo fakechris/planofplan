@@ -1,4 +1,7 @@
 import { describe, expect, test } from 'bun:test';
+import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
 import { createServer } from '../src/server.ts';
 import { openMemoryDb } from '../src/db.ts';
 import { DEFAULT_PLANS } from '../src/config.ts';
@@ -117,7 +120,8 @@ describe('mcp handshake', () => {
     expect(tools.map((t) => t.name).sort()).toEqual([
       'experience_graph', 'knowledge_query', 'lineage_report', 'message_search', 'plan_quota_status', 'planofplan_project_context', 'planofplan_search_skills', 'planofplan_task_brief',
       'read_message', 'read_session', 'recent_edits', 'repo_history', 'repo_lineage', 'requirement_status', 'session_handoff', 'session_search', 'usage_summary',
-    ]);
+      'orbital_status',
+    ].sort());
     for (const tool of tools) {
       expect(tool.inputSchema).toBeDefined();
       expect(tool.title).toBeTruthy();
@@ -143,6 +147,40 @@ describe('mcp tools', () => {
   test('plan_quota_status 列出 plan 与窗口', async () => {
     const text = await callTool(app(), 'plan_quota_status', {});
     expect(text).toContain(DEFAULT_PLANS[0]!.slug);
+  });
+
+  test('orbital_status 列出 Orbital 工作区的队列运行态、在跑的任务与待决 ask;没有工作区时如实说明', async () => {
+    const root = mkdtempSync(join(tmpdir(), 'pop-mcp-orbital-'));
+    const ws = join(root, 'demo');
+    mkdirSync(join(ws, 'orbital', 'sessions'), { recursive: true });
+    writeFileSync(join(ws, 'orbital', 'queue.json'), JSON.stringify({
+      version: 1, state: 'running',
+      items: [
+        { id: 'item_1', content: 'Write the migration', state: 'done', attempts: [] },
+        { id: 'item_2', content: 'Deploy to staging', state: 'running', attempts: [] },
+      ],
+    }));
+    writeFileSync(join(ws, 'orbital', 'ASKS.md'), '- open d4e5f6 2026-12-22 Review the billing migration\n- done d4e5f6 2026-12-23 by:user "ok"\n- open a1b2c3 2026-12-20 due:2026-12-30 Decide the retention window\n');
+    const previousRoots = process.env.PLANOFPLAN_ORBITAL_ROOTS;
+    const previousData = process.env.AGENT_OS_DATA_DIR;
+    try {
+      // 没有工作区:不编造
+      process.env.PLANOFPLAN_ORBITAL_ROOTS = join(root, 'nowhere');
+      process.env.AGENT_OS_DATA_DIR = join(root, 'no-data');
+      expect(await callTool(app(), 'orbital_status', {})).toContain('No Orbital workspace found');
+
+      process.env.PLANOFPLAN_ORBITAL_ROOTS = root;
+      const text = await callTool(app(), 'orbital_status', {});
+      expect(text).toContain('- demo (');
+      expect(text).toContain('queue: running (1 done, 1 running)');
+      expect(text).toContain('running: Deploy to staging');
+      expect(text).toContain('open ask a1b2c3 (due 2026-12-30): Decide the retention window');
+      expect(text).not.toContain('d4e5f6'); // 已关闭的 ask 不列为待决
+    } finally {
+      if (previousRoots === undefined) delete process.env.PLANOFPLAN_ORBITAL_ROOTS; else process.env.PLANOFPLAN_ORBITAL_ROOTS = previousRoots;
+      if (previousData === undefined) delete process.env.AGENT_OS_DATA_DIR; else process.env.AGENT_OS_DATA_DIR = previousData;
+      rmSync(root, { recursive: true, force: true });
+    }
   });
 
   test('plan_quota_status 只渲染原始窗口，不渲染预测', async () => {

@@ -118,10 +118,12 @@ claude/droid hooks 文件、codex/kimi/zcode/grok 会话新鲜度、amp/agy 进�
 daemon 在 `POST http://localhost:<port>/mcp` 提供只读 MCP（streamable HTTP，
 无会话状态；Host 头校验同样生效）。被监控的 agent 可以反过来查配额与谱系——
 这是三家里没人做的错位面：agentsview/obelisk 的 agent 面是通用历史检索，
-这里集成配额、谱系、技能库与跨项目上下文。十五个工具，全部带 `readOnlyHint`
+这里集成配额、谱系、技能库与跨项目上下文。十八个工具，全部带 `readOnlyHint`
 注解（受限客户端可自动放行）；列表类工具截断时尾部给出可执行改参建议：
 
 - `plan_quota_status` 各订阅的配额窗口、重置倒计时与本地消耗预测
+- `orbital_status` Orbital 项目工作区的队列运行态、在跑 / 卡住的任务与待决 ask（只读
+  `<workspace>/orbital`；本机没有 Orbital 工作区时如实说明）
 - `usage_summary` 本地日志的 token 用量/成本估算（按天/provider/模型）
 - `session_search` 跨全部 agent 会话的元数据 ∪ 消息正文 FTS 搜索
   （`exclude` 参数可排除调用者自己的 session id——agent 搜历史时不把当前会话误当证据）
@@ -386,7 +388,7 @@ src/adapters/     每 plan 一个 adapter：detectCredentials -> fetchUsage -> Q
 src/usage.ts      本地 JSONL scanner、token 去重、日期/model/provider 聚合
 src/pricing.ts    模型价格快照（LiteLLM 拉取 + 家族表兜底）
 src/sessions.ts   session 目录（catalog + 消息级索引 + 行级水位 + 墓碑过滤）
-src/*-session.ts  各 agent 会话 parser（amp / antigravity / devin / doubao / minimax-code / opencode …）
+src/*-session.ts  各 agent 会话 parser（amp / antigravity / devin / doubao / minimax-code / opencode / orbital …）
 src/commit-attribution.ts  会话 × commit 归因（declared / witness / 启发式分级）
 src/agent-status.ts        实时 agent 状态快照（/api/agent-status）
 src/watcher.ts    文件监听：根目录 recursive watch + 静默窗/maxWait 防抖
@@ -419,8 +421,16 @@ adapter 接口见 `src/types.ts`。MiniMax 的端点/解析规格出处：CodexB
 
 ### 本地会话与 token 来源
 
-session 目录覆盖 14 个 provider：Claude Code、Codex、Grok CLI、DSH、Kimi CLI、ZCode、
-Factory Droid、Antigravity、OpenCode、Amp、WorkBuddy、豆包（DoubaoWork）、MiniMax Code、Devin。
+session 目录覆盖 15 个 provider：Claude Code、Codex、Grok CLI、DSH、Kimi CLI、ZCode、
+Factory Droid、Antigravity、OpenCode、Amp、WorkBuddy、豆包（DoubaoWork）、MiniMax Code、Devin、
+Orbital。
+
+Orbital 是第三方项目智能体运行时，状态落在**用户工作区**的 `<workspace>/orbital/` 里（会话 JSONL、
+`queue.json`、`ASKS.md` 与记忆文件），planofplan 只读接入：工作区来自 Orbital 自己的
+`projects.json`（`~/.orbital`，或 `AGENT_OS_DATA_DIR`）和候选根 `PLANOFPLAN_ORBITAL_ROOTS`
+（路径分隔符隔开；根本身带 `orbital/`，或其直接子目录带）。会话进会话索引与全文检索；
+`GET /api/orbital` 给出逐工作区的队列、待决 ask 与记忆条目，`/api/agent-status` 把在跑 /
+卡住 / 等用户的工作区并进槽位。文件里没有可靠的 usage，消耗显示 Unknown。
 其中 token 消耗能否入账取决于本地日志是否带可靠 usage，详见上文 Usage & Spend 说明；
 没有可靠 token 数据的来源显示 Unknown，不虚构。
 
