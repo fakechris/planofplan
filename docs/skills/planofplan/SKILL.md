@@ -20,6 +20,8 @@ triggers:
 用户问以下任何一类问题时,优先调 planofplan 工具而不是猜或搜索:
 
 - **额度**:"我还剩多少额度" "5H 窗口什么时候重置" → `plan_quota_status`
+- **Orbital 项目状态**:"Orbital 的项目在跑什么 / 卡在哪 / 有什么等我决定" → `orbital_status`
+  (读工作区里的 queue.json 与 ASKS.md;本机没装 Orbital 时它会说没有工作区,不是出错)
 - **用量**:"最近烧了多少 token" "这周花了多少钱" → `usage_summary`(注意:本地日志估算,不是账单)
 - **找历史对话**:"之前哪个对话聊过 X" → `session_search`
 - **深读会话**:"那个对话具体聊了什么" → 拿到 id 后用 `read_session` 分页读。
