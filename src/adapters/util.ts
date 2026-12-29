@@ -11,6 +11,13 @@ export function clampPct(value: number): number {
   return Math.round(clamped * 100) / 100;
 }
 
+/** 时间戳(毫秒)超出 Date 可表示范围时不是重置时刻:返回 null。
+ *  上游字段坏只丢该字段——窗口照常展示,不捏造重置时间。 */
+export function validEpochMs(ms: number | null): number | null {
+  if (ms == null) return null;
+  return Number.isFinite(new Date(ms).getTime()) ? ms : null;
+}
+
 /** 任意小数最多保留两位（不强制 0-100，用于 USD 之类的绝对值）。 */
 export function round2(value: number): number {
   if (!Number.isFinite(value)) return 0;

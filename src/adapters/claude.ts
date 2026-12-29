@@ -19,7 +19,7 @@ import { promisify } from 'node:util';
 import type { AdapterContext, Credential, PlanAdapter, QuotaWindow } from '../types.ts';
 import { AdapterError } from '../types.ts';
 import { applyQuotaProxy, fetchQuota } from './http.ts';
-import { clampPct } from './util.ts';
+import { clampPct, validEpochMs } from './util.ts';
 
 const execFileAsync = promisify(execFile);
 const USAGE_URL = 'https://api.anthropic.com/api/oauth/usage';
@@ -73,11 +73,10 @@ function num(v: unknown): number | null {
 
 function resetTimeMs(value: unknown): number | null {
   if (typeof value === 'number' && Number.isFinite(value)) {
-    return value > 1e12 ? value : value * 1000;
+    return validEpochMs(value > 1e12 ? value : value * 1000);
   }
   if (typeof value !== 'string' || !value.trim()) return null;
-  const parsed = Date.parse(value);
-  return Number.isFinite(parsed) ? parsed : null;
+  return validEpochMs(Date.parse(value));
 }
 
 export function normalizeClaude(raw: unknown): QuotaWindow[] {
