@@ -1,7 +1,7 @@
 import { Hono } from 'hono';
 import { bearerMatches } from './bind.ts';
 import { streamSSE, type SSEStreamingApi } from 'hono/streaming';
-import { dirname, resolve, isAbsolute } from 'node:path';
+import { basename, dirname, resolve, isAbsolute } from 'node:path';
 import { existsSync } from 'node:fs';
 import type { AppConfig } from './config.ts';
 import type { Store } from './db.ts';
@@ -30,6 +30,7 @@ import { registerMcpRoutes } from './mcp.ts';
 import { buildLineageReport } from './lineage-report.ts';
 import { analyzeRepoHistory, readCachedRepoHistory, sliceHistoryReport } from './repo-history.ts';
 import { getAgentStatus } from './agent-status.ts';
+import { orbitalWorkspaceStatuses } from './orbital-session.ts';
 import { spawnSelf } from './spawn.ts';
 import { ScanQueue } from './scan-queue.ts';
 import { registerMessageEvidenceRoutes } from './message-evidence.ts';
@@ -78,6 +79,9 @@ export interface ServerOptions {
   usageRefreshIntervalMs?: number;
   /** When set, every request must send `Authorization: Bearer <token>` (INV-897, see bind.ts). */
   authToken?: string | null;
+  /** Orbital 候选根 / 数据目录(INV-1254),供 /api/agent-status 与 /api/orbital 读取;缺省取环境与 ~/.orbital。 */
+  orbitalRoots?: string[] | null;
+  orbitalDataDir?: string | null;
 }
 
 export function createServer(store: Store, scheduler: Scheduler, cfg: AppConfig, options: ServerOptions = {}): Hono {
@@ -209,8 +213,37 @@ export function createServer(store: Store, scheduler: Scheduler, cfg: AppConfig,
   // 机制与语义文档:docs/agent-status-api.md
   app.get('/api/agent-status', async (c) => {
     const disabled = c.req.query('disable') ?? '';
-    const snap = await getAgentStatus({ disabled, force: c.req.query('force') === '1' });
+    const snap = await getAgentStatus({
+      disabled,
+      force: c.req.query('force') === '1',
+      orbitalRoots: options.orbitalRoots,
+      orbitalDataDir: options.orbitalDataDir,
+    });
     return c.json(snap);
+  });
+
+  // Orbital 工作区只读状态面(INV-1254):逐工作区的队列、待决 ask 与记忆条目。
+  // 只读 plain files,不请求 Orbital 守护进程;没有 Orbital 工作区时 workspaces 为空。
+  app.get('/api/orbital', (c) => {
+    const workspaces = orbitalWorkspaceStatuses({
+      roots: options.orbitalRoots,
+      dataDir: options.orbitalDataDir,
+    }).map((status) => ({
+      workspace: status.workspace,
+      name: status.name ?? basename(status.workspace),
+      via: status.via,
+      queue: status.queue,
+      asks: status.asks,
+      openAsks: status.asks.filter((ask) => ask.state === 'open').length,
+      decisions: status.decisions.length,
+      lessons: status.lessons.length,
+      // 条目正文只给开头:这里是状态面,不是记忆文件的阅读器
+      memory: {
+        decisions: status.decisions.map((entry) => ({ ...entry, body: entry.body.slice(0, 400) })),
+        lessons: status.lessons.map((entry) => ({ ...entry, body: entry.body.slice(0, 400) })),
+      },
+    }));
+    return c.json({ generatedAt: Date.now(), workspaces });
   });
 
   // SSE:dashboard 常驻订阅,索引开始/完成实时推送;15s ping 防中间层掐空闲连接。

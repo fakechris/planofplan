@@ -3,14 +3,15 @@
 // 痕迹,归并进 4 个优先级槽位。6 态模型与桌面宠固件协议一致:
 //   0 idle / 1 working / 2 needs-you / 3 review / 4 failed / 5 celebrate。
 // 三类机制,精度递减:HTTP 问状态(dsh/opencode) > hooks 事件文件(claude/droid)
-// > 文件 mtime + 进程存活(codex/kimi/zcode/amp/grok/agy)。源缺席自动跳过,
-// 绝不瞎猜——测不到的源不进槽位。
+// > 文件 mtime + 进程存活(codex/kimi/zcode/amp/grok/agy)> 工作区 plain files
+// (orbital)。源缺席自动跳过,绝不瞎猜——测不到的源不进槽位。
 import { execFile } from 'node:child_process';
 import { existsSync, readdirSync, readFileSync, statSync } from 'node:fs';
 import { homedir } from 'node:os';
 import { basename, dirname, join } from 'node:path';
 import { promisify } from 'node:util';
 import { wholeMtimeMs } from './mtime.ts';
+import { orbitalAgentViews, orbitalWorkspaceStatuses } from './orbital-session.ts';
 
 const execFileAsync = promisify(execFile);
 
@@ -43,6 +44,9 @@ export interface AgentStatusOptions {
   disabled?: string;
   home?: string;               // 注入根目录(测试用);默认真实 home
   force?: boolean;             // 跳过 TTL 缓存强制重扫
+  /** Orbital 候选根 / 数据目录(INV-1254);见 orbital-session.ts。 */
+  orbitalRoots?: string[] | null;
+  orbitalDataDir?: string | null;
 }
 
 const RECENT = 150;    // 秒:transcript/store 这么新 = 活跃 turn
@@ -344,6 +348,13 @@ export async function pollGrok(): Promise<AgentView[]> {
 }
 
 /** agy v1.1.26:无本地会话存储,活 turn 只能靠进程 etime。 */
+/** orbital:每个工作区读 queue.json 与 ASKS.md,映射成至多一路(见 orbitalAgentViews)。 */
+export function pollOrbital(
+  options: { roots?: string[] | null; dataDir?: string | null } = {},
+): AgentView[] {
+  return orbitalWorkspaceStatuses(options).flatMap((status) => orbitalAgentViews(status));
+}
+
 export async function pollAgy(): Promise<AgentView[]> {
   let stdout: string;
   try {
@@ -445,6 +456,7 @@ export async function getAgentStatus(options: AgentStatusOptions = {}): Promise<
   jobs.push(run('droid', () => pollDroid(homeDir)));
   jobs.push(run('grok', () => pollGrok()));
   jobs.push(run('agy', () => pollAgy()));
+  jobs.push(run('orbital', () => pollOrbital({ roots: options.orbitalRoots, dataDir: options.orbitalDataDir })));
   const views = (await Promise.all(jobs)).flat();
   const snap = toSnapshot(views);
   cache = { atMs: Date.now(), snap };
