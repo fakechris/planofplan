@@ -79,6 +79,8 @@ planofplan auth clear <slug>             清掉手动 key
 - Droid/Factory 的 `~/.factory/sessions` 当前只有 session/message 元数据，没有可靠的
   per-turn token ledger，因此不会把 `summaryTokens` 或消息数伪装成 token usage；Droid
   的真实组织 token consumption 仍使用 Factory Analytics。
+- Orbital 工作区的 token 台账 `<workspace>/orbital/ledger/usage.jsonl`（每次模型响应
+  一行）：四段 token 原样入账，provider 记为 `orbital`，不归入任何 plan。
 - 统计 input、cache read、cache creation、output、reasoning、total，并按日期、provider、
   model、source 聚合。
 - 本地成本是价格表估算，不是账单；未知模型不显示虚构价格。
@@ -430,7 +432,9 @@ Orbital 是第三方项目智能体运行时，状态落在**用户工作区**�
 `projects.json`（`~/.orbital`，或 `AGENT_OS_DATA_DIR`）和候选根 `PLANOFPLAN_ORBITAL_ROOTS`
 （路径分隔符隔开；根本身带 `orbital/`，或其直接子目录带）。会话进会话索引与全文检索；
 `GET /api/orbital` 给出逐工作区的队列、待决 ask 与记忆条目，`/api/agent-status` 把在跑 /
-卡住 / 等用户的工作区并进槽位。文件里没有可靠的 usage，消耗显示 Unknown。
+卡住 / 等用户的工作区并进槽位。token 消耗来自 Orbital 自己的台账 `orbital/ledger/usage.jsonl`
+（每次模型响应一行）：四段 token 原样进 Token 页，provider 记为 `orbital`，不归入任何 plan；
+美元只按价格表派生，价格表没有的模型显示 Unknown。
 其中 token 消耗能否入账取决于本地日志是否带可靠 usage，详见上文 Usage & Spend 说明；
 没有可靠 token 数据的来源显示 Unknown，不虚构。
 

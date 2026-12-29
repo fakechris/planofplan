@@ -15,6 +15,7 @@ import type {
 } from './types.ts';
 import { fetchOfficialUsage } from './official-usage.ts';
 import { collectSessionCatalog } from './sessions.ts';
+import { discoverOrbitalWorkspaces } from './orbital-session.ts';
 import { modelPriceFor } from './pricing.ts';
 import { extractAntigravityUsage, antigravityConversationId } from './antigravity-usage.ts';
 import { wholeMtimeMs } from './mtime.ts';
@@ -40,6 +41,9 @@ interface UsageScanOptions {
 
 export interface CollectUsageOptions extends UsageScanOptions {
   includeOfficial?: boolean;
+  /** Orbital 台账的工作区来源(见 orbital-session.ts 的 discoverOrbitalWorkspaces);dataDir 传 null 关闭注册表。 */
+  orbitalRoots?: string[] | null;
+  orbitalDataDir?: string | null;
   codexRoot?: string;
   claudeRoots?: string[];
   droidRoot?: string;
@@ -1056,6 +1060,9 @@ function sortAggregates(a: UsageAggregate, b: UsageAggregate): number {
  */
 export function usagePlanFor(provider: string, model: string): string | null {
   const m = model.toLowerCase();
+  // Orbital 是多家 provider 的编排壳:台账行里的 provider/model 是它转述的上游,看不出
+  // 走的是订阅还是 API key——归进任何一个 plan 都是猜,留在全局 totals。
+  if (provider === 'orbital') return null;
   if (m.startsWith('kimi') || provider === 'kimi-cli') return 'kimi';
   if (m.startsWith('glm') || provider === 'zcode') return 'glm';
   if (m.includes('minimax')) return 'minimax';
@@ -1355,7 +1362,7 @@ function localScanFiles(options: CollectUsageOptions, since: number): LocalScanF
       files: jsonlFiles(minimaxCodeSessionsRoot(options.minimaxCodeRoot), since),
     },
   ];
-  return roots.flatMap(({ provider, files, project }) => files.flatMap((path) => {
+  const scanFile = (path: string, provider: string, project: string | null): LocalScanFile[] => {
     try {
       const stat = statSync(path);
       return [{
@@ -1372,7 +1379,12 @@ function localScanFiles(options: CollectUsageOptions, since: number): LocalScanF
     } catch {
       return [];
     }
-  }));
+  };
+  return [
+    ...roots.flatMap(({ provider, files, project }) => files.flatMap((path) => scanFile(path, provider, project ?? null))),
+    // Orbital 台账(INV-3948):每个工作区一个 append-only 文件,project = 工作区路径
+    ...orbitalLedgerFiles(options).flatMap(({ path, project }) => scanFile(path, 'orbital', project)),
+  ];
 }
 
 /** gen_metadata → usage 记录;时间戳用 .db mtime 近似(会话粒度日分桶)。 */
@@ -1486,6 +1498,29 @@ export async function collectUsageReport(store: Store, options: CollectUsageOpti
       );
       continue;
     }
+    if (file.provider === 'orbital') {
+      // Orbital 台账是 append-only:有旧水位且文件没变短就从水位续扫,只读新增字节
+      //(首次或窗口变化时已从头读过全部行,续扫不受窗口影响);文件变短说明它不再是
+      // append-only,整体重扫。稳定 id = 文件 + 行号,两条路都幂等。
+      const previousCursor = previous?.provider === 'orbital' ? parseOrbitalLedgerCursor(previous.cursorJson) : null;
+      const resume = previous != null && previousCursor != null && file.size >= previous.parsedBytes
+        ? { parsedBytes: previous.parsedBytes, cursor: previousCursor }
+        : null;
+      const result = scanOrbitalLedgerFile(file.path, { project: file.project ?? null, resume });
+      const cursorJson = JSON.stringify(result.cursor);
+      if (resume) {
+        store.appendUsageRecordsForFile(file, result.records, migrationSince, result.parsedBytes, cursorJson);
+      } else {
+        replacements.push({
+          file,
+          records: result.records,
+          scannedSince: migrationSince,
+          parsedBytes: result.parsedBytes,
+          cursorJson,
+        });
+      }
+      continue;
+    }
     if (file.provider === 'codex') {
       const result = scanCodexFile(file.path, migrationSince, range.until);
       replacements.push({
@@ -1508,4 +1543,167 @@ export async function collectUsageReport(store: Store, options: CollectUsageOpti
   store.upsertUsageRecords(official);
   await collectSessionCatalog(store, options);
   return store.getUsageReport(range.since, range.until);
+}
+
+// ── Orbital token 台账(INV-3948)─────────────────────────────────────────
+// Orbital 把每次 LLM 响应记成一行,append-only,写在
+// `{workspace}/orbital/ledger/usage.jsonl`(Orbital agent_os/budget/ledger.py:5-30、
+// :104-117 的 to_record、:183-209 的 append_event;钉定提交 bc206f7a):
+//   {ts, session_id, source, provider, model,
+//    uncached_input, cache_read, cache_write, output[, reported_cost, reported_cost_currency]}
+// 四段 token 互不相交(normalize.py:81-99),与本处存储口径 1:1 对应:
+// uncached_input→inputTokens(非缓存输入)、cache_read→cachedInputTokens、
+// cache_write→cacheCreationInputTokens。台账里没有美元:reported_cost 是 Orbital
+// 原样转记的上游报价,这里不读——美元只按价格表派生,价格表没有的模型记 null。
+
+export interface OrbitalLedgerCursor {
+  v: 1;
+  /** 已消费的行数(含坏行与空行);追加的行从这里接着编号,稳定 id = 文件 + 行号。 */
+  lines: number;
+  /** 累计跳过的坏行数。 */
+  skipped: number;
+}
+
+export interface OrbitalLedgerScan {
+  records: UsageRecord[];
+  /** 新水位:只含完整行,没写完的半行留给下一次续扫。 */
+  parsedBytes: number;
+  /** 本次实际读取的字节数(旧水位到文件尾)。 */
+  readBytes: number;
+  lines: number;
+  skipped: number;
+  cursor: OrbitalLedgerCursor;
+}
+
+export function parseOrbitalLedgerCursor(value: string | null | undefined): OrbitalLedgerCursor | null {
+  if (!value) return null;
+  try {
+    const { v, lines, skipped } = JSON.parse(value) as Partial<OrbitalLedgerCursor>;
+    if (v !== 1 || lines == null || skipped == null || !Number.isInteger(lines) || !Number.isInteger(skipped) || lines < 0 || skipped < 0) {
+      return null;
+    }
+    return { v: 1, lines, skipped };
+  } catch {
+    return null;
+  }
+}
+
+/** 各 Orbital 工作区的台账文件;没有台账的工作区静默跳过(台账目录按需才创建)。 */
+export function orbitalLedgerFiles(
+  options: Pick<CollectUsageOptions, 'orbitalRoots' | 'orbitalDataDir'> = {},
+): Array<{ path: string; project: string }> {
+  let workspaces: ReturnType<typeof discoverOrbitalWorkspaces>;
+  try {
+    workspaces = discoverOrbitalWorkspaces({ roots: options.orbitalRoots, dataDir: options.orbitalDataDir });
+  } catch {
+    return [];
+  }
+  const out: Array<{ path: string; project: string }> = [];
+  for (const workspace of workspaces) {
+    const path = join(workspace.orbitalDir, 'ledger', 'usage.jsonl');
+    try {
+      if (!statSync(path).isFile()) continue;
+    } catch {
+      continue;
+    }
+    out.push({ path, project: workspace.workspace });
+  }
+  return out;
+}
+
+/** Orbital 的时间戳:ISO8601 UTC(ledger.py:194,带微秒与 +00:00);旧数据可能是不带时区的
+ *  naive 时间——Orbital 自己按 UTC 读(ledger.py:327-331),这里同样补成 UTC,而不是
+ *  让 Date.parse 当成本地时间。 */
+function orbitalLedgerTimestamp(value: unknown): number | null {
+  if (typeof value === 'number' && Number.isFinite(value)) {
+    return value > 1e12 ? value : value * 1000;
+  }
+  if (typeof value !== 'string' || !value.trim()) return null;
+  let text = value.trim();
+  // JS 只保证毫秒精度:把超过三位的小数截到毫秒,避免个别引擎拒绝六位小数
+  text = text.replace(/(\.\d{3})\d+(?=[+-]\d{2}:?\d{2}$|Z$|$)/, '$1');
+  if (/^\d{4}-\d{2}-\d{2}[T ]\d{2}:\d{2}(:\d{2}(\.\d+)?)?$/.test(text)) text = `${text.replace(' ', 'T')}Z`;
+  const parsed = Date.parse(text);
+  return Number.isFinite(parsed) ? parsed : null;
+}
+
+/** 台账的一行 → usage_records 行。坏行(非对象 / 四段 token 或时间戳缺失、坏类型)返回 null。 */
+export function orbitalLedgerRecord(path: string, project: string | null, line: number, value: unknown): UsageRecord | null {
+  if (!value || typeof value !== 'object' || Array.isArray(value)) return null;
+  const row = value as Record<string, unknown>;
+  const count = (key: string): number | null => {
+    const raw = row[key];
+    return typeof raw === 'number' && Number.isFinite(raw) && raw >= 0 ? raw : null;
+  };
+  const uncachedInput = count('uncached_input');
+  const cacheRead = count('cache_read');
+  const cacheWrite = count('cache_write');
+  const output = count('output');
+  if (uncachedInput == null || cacheRead == null || cacheWrite == null || output == null) return null;
+  const timestamp = orbitalLedgerTimestamp(row.ts);
+  if (timestamp == null) return null;
+  return record(
+    `local:orbital:${path}:${line}`,
+    // provider 记为 orbital:行内的 provider 是 Orbital 转述的上游,不是我们读到的来源
+    'orbital',
+    stableModel(row.model),
+    timestamp,
+    {
+      inputTokens: uncachedInput,
+      cachedInputTokens: cacheRead,
+      cacheCreationInputTokens: cacheWrite,
+      outputTokens: output,
+      reasoningOutputTokens: 0,
+      totalTokens: uncachedInput + cacheRead + cacheWrite + output,
+    },
+    'local',
+    'measured',
+    {
+      sessionId: typeof row.session_id === 'string' && row.session_id ? row.session_id : null,
+      project,
+      sourceFile: path,
+    },
+  );
+}
+
+/** 扫一个台账文件:从旧水位起只读新增字节;没有旧水位就从头读。只读(fd 以 'r' 打开)。 */
+export function scanOrbitalLedgerFile(
+  path: string,
+  options: { project?: string | null; resume?: { parsedBytes: number; cursor: OrbitalLedgerCursor } | null } = {},
+): OrbitalLedgerScan {
+  const fromBytes = options.resume?.parsedBytes ?? 0;
+  let lines = options.resume?.cursor.lines ?? 0;
+  let skipped = options.resume?.cursor.skipped ?? 0;
+  const project = options.project ?? null;
+  const records: UsageRecord[] = [];
+  let parsedBytes = fromBytes;
+  try {
+    parsedBytes = forEachJsonlLine(path, fromBytes, (text) => {
+      lines += 1;
+      if (!text.trim()) {
+        skipped += 1;
+        return;
+      }
+      let value: unknown;
+      try {
+        value = JSON.parse(text);
+      } catch {
+        skipped += 1;
+        return;
+      }
+      const row = orbitalLedgerRecord(path, project, lines, value);
+      if (row) records.push(row);
+      else skipped += 1;
+    });
+  } catch {
+    // 文件不存在或不可读:静默,水位不动(下次再试)
+  }
+  return {
+    records,
+    parsedBytes,
+    readBytes: parsedBytes - fromBytes,
+    lines,
+    skipped,
+    cursor: { v: 1, lines, skipped },
+  };
 }
