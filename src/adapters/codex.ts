@@ -16,7 +16,7 @@ import { readdirSync, statSync, openSync, readSync, closeSync } from 'node:fs';
 import type { AdapterContext, Credential, PlanAdapter, QuotaWindow } from '../types.ts';
 import { fetchQuota } from './http.ts';
 import { AdapterError } from '../types.ts';
-import { clampPct } from './util.ts';
+import { clampPct, validEpochMs } from './util.ts';
 import { wholeMtimeMs } from '../mtime.ts';
 
 const USAGE_URL = 'https://chatgpt.com/backend-api/wham/usage';
@@ -80,6 +80,25 @@ interface UsagePayload {
 function num(v: unknown): number | null {
   if (typeof v !== 'number' || !Number.isFinite(v)) return null;
   return v;
+}
+
+/** 已知的 Codex 订阅窗口时长(分钟):300 → 5h,10080 → 周。上游没有为其它时长
+ *  承诺语义(primary / secondary 的顺序也不保证),所以时长已知但不在表里的窗口
+ *  直接丢弃,不按"≤6h 算 5h、否则算周"去猜(那会把每日 / 每小时的窗口标成周限额);
+ *  时长缺省或不是数字时才退回槽位顺序。 */
+const CODEX_FIVE_HOUR_MINUTES = 300;
+const CODEX_WEEKLY_MINUTES = 7 * 24 * 60;
+
+function codexWindowKind(windowMinutes: number | null, slotIsPrimary: boolean): 'rolling_5h' | 'weekly' | null {
+  if (windowMinutes == null) return slotIsPrimary ? 'rolling_5h' : 'weekly';
+  if (windowMinutes === CODEX_FIVE_HOUR_MINUTES) return 'rolling_5h';
+  if (windowMinutes === CODEX_WEEKLY_MINUTES) return 'weekly';
+  return null;
+}
+
+/** wham/usage 的窗口时长是秒(limit_window_seconds),rollout 是分钟(window_minutes):统一成分钟查表。 */
+function windowMinutesFromSeconds(seconds: number | null): number | null {
+  return seconds == null ? null : seconds / 60;
 }
 
 interface LocalRateLimitRecord {
@@ -153,7 +172,7 @@ function parseRateLimitsPayload(node: unknown, atMs = 0): LocalRateLimitRecord |
     const resetsInSec = num(w.resets_in_seconds);
     const windowMinutes = num(w.window_minutes);
     const calculatedResetsAt = resetsAt != null
-      ? resetsAt * 1000
+      ? validEpochMs(resetsAt * 1000) ?? 0
       : resetsInSec != null && atMs > 0
         ? atMs + resetsInSec * 1000
         : 0;
@@ -211,9 +230,9 @@ export function harvestLocalRateLimits(root = codexHome(), now = Date.now()): Qu
       if (!w) return;
       // 窗口已过期(重置时刻在过去超过 1h)说明快照陈旧,不采用
       if (w.resetsAt > 0 && w.resetsAt < now - 3_600_000) return;
-      const isFiveHour = w.windowMinutes != null
-        ? w.windowMinutes <= 6 * 60
-        : defaultFiveHour;
+      const kind = codexWindowKind(w.windowMinutes, defaultFiveHour);
+      if (kind === null) return; // 时长已知但不在映射表里:丢弃该窗口,不猜语义
+      const isFiveHour = kind === 'rolling_5h';
       // 5h 窗口若快照时间距离现在已超过 5 小时且 resetsAt <= now，说明已进入新窗口周期，快照作废
       if (isFiveHour && record!.atMs > 0 && now - record!.atMs > 5 * 3600 * 1000 && w.resetsAt <= now) return;
 
@@ -251,12 +270,17 @@ export function normalizeCodex(raw: unknown): QuotaWindow[] {
     if (!w || typeof w !== 'object') return;
     const usedPercent = num(w.used_percent);
     if (usedPercent == null) return;
-    const duration = num(w.limit_window_seconds);
-    const isFiveHour = classifyDuration && duration != null
-      ? duration <= 6 * 60 * 60
-      : fallbackId === 'rolling_5h';
-    const id = classifyDuration ? (isFiveHour ? 'rolling_5h' : 'weekly') : fallbackId;
-    const label = classifyDuration ? (isFiveHour ? '5小时限额' : '周限额') : fallbackLabel;
+    let id = fallbackId;
+    let label = fallbackLabel;
+    if (classifyDuration) {
+      const kind = codexWindowKind(
+        windowMinutesFromSeconds(num(w.limit_window_seconds)),
+        fallbackId === 'rolling_5h',
+      );
+      if (kind === null) return; // 时长已知但不在映射表里:丢弃该窗口,不猜语义
+      id = kind;
+      label = kind === 'rolling_5h' ? '5小时限额' : '周限额';
+    }
     const resetSec = num(w.reset_at);
     windows.push({
       window: id,
@@ -265,7 +289,7 @@ export function normalizeCodex(raw: unknown): QuotaWindow[] {
       total: null,
       unit: 'percent',
       percentage: clampPct(usedPercent),
-      resetAt: resetSec != null ? resetSec * 1000 : null,
+      resetAt: validEpochMs(resetSec != null ? resetSec * 1000 : null),
       note: null,
     });
   };
@@ -303,10 +327,13 @@ export function normalizeCodex(raw: unknown): QuotaWindow[] {
         if (!payload || typeof payload !== 'object') continue;
         const usedPercent = num(payload.used_percent);
         if (usedPercent == null) continue;
-        const duration = num(payload.limit_window_seconds);
-        const isFiveHour = duration != null
-          ? duration <= 6 * 60 * 60
-          : fallbackId === 'rolling_5h';
+        const kind = codexWindowKind(
+          windowMinutesFromSeconds(num(payload.limit_window_seconds)),
+          fallbackId === 'rolling_5h',
+        );
+        if (kind === null) continue; // 时长已知但不在映射表里:丢弃该窗口,不猜语义
+        const isFiveHour = kind === 'rolling_5h';
+        const resetSec = num(payload.reset_at);
         extraIdx += 1;
         windows.push({
           window: `extra_${isFiveHour ? '5h' : 'weekly'}`,
@@ -315,7 +342,7 @@ export function normalizeCodex(raw: unknown): QuotaWindow[] {
           total: null,
           unit: 'percent',
           percentage: clampPct(usedPercent),
-          resetAt: num(payload.reset_at) != null ? num(payload.reset_at)! * 1000 : null,
+          resetAt: validEpochMs(resetSec != null ? resetSec * 1000 : null),
           note: null,
         });
       }
