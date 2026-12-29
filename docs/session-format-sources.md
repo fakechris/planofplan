@@ -131,7 +131,7 @@
   稳定身份）。tool_calls 的 args 是结构化参数（含 CommandLine 字段）——
   witness 通道后续可从 CommandLine 挖，v1 未接（钩子兜底）。
 
-## orbital（Orbital 工作区，2026-12-29 接入；只读；usage 未接）
+## orbital（Orbital 工作区，2026-12-29 接入；只读；token 台账同日接入）
 
 来源是第三方项目 Orbital（zqiren/Orbital，GPL-3.0；事实钉在提交 `bc206f7a`）落在**用户工作区**里的 plain files，不在 `~/.` 下：`<workspace>/orbital/`（`agent_os/agent/project_paths.py:60-70`）。只借协议事实，代码不抄。
 
@@ -139,13 +139,18 @@
 - **会话文件** `orbital/sessions/<session_uuid>.jsonl`：append-only，一行一 JSON。首行是 `role:"meta"` / `event:"session_start"` 身份头：`session_id`（用户可见的 chat id）、`session_uuid`（= 文件名 stem `{项目名}_{uuid8}`）、`origin`、`provider`、`model`、`sdk`、`fallback_models`、`timestamp`，以及 `name`（会话名，由首条用户输入截断而来，落在同一条记录上；`agent/session.py:378-389`、`539-548`）。没有第一条消息就不落盘（延迟创建）。
   - 消息行：`role` = user / assistant / system / tool；`content` 是字符串或 `[{type:"text", text}]` 块；`source` = user / management / daemon；`timestamp` 是 UTC ISO 8601（`datetime.isoformat()`，可能带 **6 位小数秒**——JS 的日期解析只认毫秒，先截到 3 位）。assistant 的 `tool_calls` 是 OpenAI 形态 `{id, type:"function", function:{name, arguments}}`，`arguments` 是 JSON 字符串（也可能不是 JSON，比如 shell 命令）。tool 行用 `tool_call_id` 回指。
   - 入索引的只有 user / assistant 文本与 assistant 的 tool_calls（工具行）。`system`（Orbital 每轮注入的记忆块，如 `[WORKSPACE MEMORY — Resume Context]`）、`tool`（结果正文）与 `meta`（`model_swap` / `sub_agent_thread` 等取证记录，`session.py:704-723`）刻意不入：注入块会原文重复 DECISIONS 的内容，进了 FTS 只会污染检索。
-  - 身份：`nativeId = session_uuid`（没有身份头的老文件退回文件名），`cwd` = 工作区根（git 归因沿用 cwd → repo 的既有路径）。token 不入账：文件里没有可靠的 usage 字段，消耗显示 Unknown，不虚构。
+  - 身份：`nativeId = session_uuid`（没有身份头的老文件退回文件名），`cwd` = 工作区根（git 归因沿用 cwd → repo 的既有路径）。token 不从会话文件取（文件里没有可靠的 usage 字段）：会话的 token 合计来自下面的台账，对不上台账的会话显示 Unknown，不虚构。
   - 水位：与其它 JSONL 源走同一条行级水位（`session_index_state`），追加只解析新增行。
+- **token 台账** `orbital/ledger/usage.jsonl`（`budget/ledger.py:5-30`、`:104-117`、`:183-209`；INV-3948）：每次 LLM 响应一行、append-only（`json.dumps(ensure_ascii=False)` + 换行，只 flush 不 fsync）：`{ts, session_id, source, provider, model, uncached_input, cache_read, cache_write, output[, reported_cost, reported_cost_currency]}`。`ts` 是 `datetime.now(timezone.utc).isoformat()`——带 `+00:00`，可能带微秒；旧数据可能是不带时区的 naive 时间，Orbital 自己按 UTC 读（`ledger.py:327-331`），这里同样补成 UTC 而不是让 `Date.parse` 当成本地时间。四段 token 互不相交（`normalize.py:81-99`），1:1 进 `usage_records`：`uncached_input→inputTokens`、`cache_read→cachedInputTokens`、`cache_write→cacheCreationInputTokens`、`output→outputTokens`；`provider` 记为 `orbital`（行内的 provider / model 是 Orbital 转述的上游），`project` = 工作区路径，`session_id` 原样进 `sessionId`。
+  - 稳定 id = `local:orbital:<台账路径>:<行号>`。按字节水位续扫：`usage_scan_files.parsed_bytes` + `cursor_json`（`{v:1, lines, skipped}`，已消费行数与累计坏行数），只读新增字节，追加的行从水位接着编号；没写完的半行留在水位后面；文件变短（不再是 append-only）就整体重扫。两条路都按 id 幂等。
+  - 坏行（非对象 / 四段 token 或 `ts` 缺失、坏类型、负数）跳过并计数，不阻塞扫描；`model` 缺省 `unknown`、`session_id` 缺省 null；没有台账的工作区静默（台账目录是第一次写入时才建的）。
+  - `reported_cost` 不读：那是 Orbital 原样转记的上游报价，美元在这里只按价格表派生，价格表没有的模型记 null。Orbital 行不归入任何 plan（`usagePlanFor`）：台账里看不出走的是订阅还是 API key，归进哪个 plan 都是猜。
+  - 管理 Agent 的行 `session_id` 默认就是会话的 `session_uuid`（`session.py:376`），所以会话目录里的 Orbital 会话能拿到 token 合计；子 Agent 行（`source: subagent:*`）的 `session_id` 是子运行 id（`sdk_transport.py:983`、`codex_transport.py:390`），目录里没有对应会话，会以 usage stub 出现。
 - **queue.json**（`queue/models.py:55-111`）：`{version, state: running|paused|idle, items[], paused_until, pause_reason: "user"|"budget"}`；条目 `{id: "item_<uuid12>", content, state: queued|running|done|blocked, priority, review_before_advance, attempts[{session_id, started_at, ended_at, outcome: completed|blocked|interrupted|cancelled, summary, block_reason, block_reason_code}], interrupted_count, created_at, agent}`。没有版本化契约——models.py 只承诺"新字段加在尾部、旧 queue.json 永远能读"，所以宽容解析：未知的状态值原样保留，不猜。
 - **ASKS.md**（`agent/asks.py:19-32`）：append-only 事件日志，一行一事件：`- open <id> <YYYY-MM-DD> [due:YYYY-MM-DD[THH:MM]] <text>` / `- done|dropped|reopen <id> <date> by:<user|agent|editor> <note>`。id 是 Orbital 盖的 6 位小写十六进制；一个 ask 的状态 = 它的最后一个事件。agent 自己写 `- open <text>` 时没有 id，Orbital 按 `sha1("ask:" + 规范化文本)[:6]` 给出确定性 id——这里用同一算法，看到的 id 与 Orbital 下次落盘时盖的一致。"- open facade redesign" 里的 facade 也是 6 位十六进制，所以只有 id 与日期一起出现才算 id。
 - **DECISIONS.md / LESSONS.md**（`agent/memory_entries.py:98-101`、`364-410`）：DECISIONS 以 `^##\s+` 分条，LESSONS 以 `^\d+\.\s+` 分条；标题行尾可带 `<!--mem id:… created:… touched:… tag:…-->`。第一个标志之前是文件标题与 `<!--format …-->` 契约行，不算条目。
 - **消费面**：`/api/agent-status` 的 `orbital` 源（每个工作区至多一路：paused → needs-you；有 blocked 条目 → needs-you；running → working；done 且 `review_before_advance` 或 10 分钟内结束 → review；只剩 open ask → needs-you；空闲不进槽位）与只读端点 `GET /api/orbital`（逐工作区的队列、asks、记忆条目）。见 `docs/agent-status-api.md`。
-- **只读断言**：`test/orbital-session.test.ts` 在扫描前后对 fixture 目录做逐字节快照比对（路径 / 大小 / mtime / 内容摘要），并对 `src/orbital-session.ts` 做静态断言（没有写文件 API，fd 只以 `'r'` 打开）。
+- **只读断言**：`test/orbital-session.test.ts` 在扫描前后对 fixture 目录做逐字节快照比对（路径 / 大小 / mtime / 内容摘要），并对 `src/orbital-session.ts` 做静态断言（没有写文件 API，fd 只以 `'r'` 打开）；`test/orbital-usage.test.ts` 对台账文件与整个 `orbital/` 目录做同样的快照比对。
 
 ## 维护规则（重申）
 
