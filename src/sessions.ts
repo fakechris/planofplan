@@ -70,16 +70,20 @@ import {
   recordsFromAmpThread,
 } from './amp-session.ts';
 import { wholeMtimeMs } from './mtime.ts';
+import { discoverOrbitalWorkspaces, extractOrbitalSession, isOrbitalSessionFile } from './orbital-session.ts';
 import { extractWorkBuddySession, isWorkBuddySessionFile, workbuddyProjectsRoot } from './workbuddy-session.ts';
 import { collectDoubaoSnapshotTouches, doubaoChatLdbDir, doubaoSnapshotRoot, extractDoubaoSessions } from './doubao-session.ts';
 import { extractMinimaxCodeSession, isMinimaxCodeSessionFile, minimaxCodeSessionsRoot } from './minimax-code-session.ts';
 import { devinAcpMessagesRoot, extractDevinSessionFile, openDevinSqlite, parseDevinMessages } from './devin-session.ts';
-import { discoverOrbitalWorkspaces, extractOrbitalSession, isOrbitalSessionFile } from './orbital-session.ts';
 
 /** Subset of usage collect options — kept here to avoid a usage.ts cycle. */
 export interface SessionCollectOptions {
   since?: number;
   until?: number;
+  /** Orbital 候选根(INV-1254):本身是工作区,或其直接子目录里有 orbital/。缺省取 PLANOFPLAN_ORBITAL_ROOTS。 */
+  orbitalRoots?: string[] | null;
+  /** Orbital 数据目录(读它自己的项目注册表 projects.json);null 关闭,缺省 AGENT_OS_DATA_DIR 或 ~/.orbital。 */
+  orbitalDataDir?: string | null;
   codexRoot?: string;
   claudeRoots?: string[];
   droidRoot?: string;
@@ -95,10 +99,6 @@ export interface SessionCollectOptions {
   minimaxCodeRoot?: string;
   /** Devin Desktop 应用数据根（默认 ~/Library/Application Support/Devin）。 */
   devinRoot?: string;
-  /** Orbital 候选根(INV-1254):本身是工作区,或其直接子目录里有 orbital/。缺省取 PLANOFPLAN_ORBITAL_ROOTS。 */
-  orbitalRoots?: string[] | null;
-  /** Orbital 数据目录(读它自己的项目注册表 projects.json);null 关闭,缺省 AGENT_OS_DATA_DIR 或 ~/.orbital。 */
-  orbitalDataDir?: string | null;
   /** 消息/touch/水位保留天数(目录行永久保留);0 = 关闭清理。默认取 PLANOFPLAN_MESSAGE_RETENTION_DAYS 或 60。 */
   messageRetentionDays?: number;
   /**
@@ -646,6 +646,8 @@ function extractZcodeDb(path: string, mtimeMs: number): SessionRecord[] {
 
 export function extractSessionFile(provider: string, path: string, mtimeMs: number): SessionRecord | null {
   switch (provider) {
+    case 'orbital':
+      return extractOrbitalSession(path, mtimeMs);
     case 'claude':
       return extractClaude(path, mtimeMs);
     case 'codex':
@@ -662,8 +664,6 @@ export function extractSessionFile(provider: string, path: string, mtimeMs: numb
       return extractWorkBuddySession(path, mtimeMs);
     case 'minimax-code':
       return extractMinimaxCodeSession(path, mtimeMs);
-    case 'orbital':
-      return extractOrbitalSession(path, mtimeMs);
     default:
       return null;
   }
@@ -846,6 +846,8 @@ export function sessionWatchRoots(): string[] {
   return [...new Set([
     process.env.CODEX_HOME ? join(process.env.CODEX_HOME, 'sessions') : join(home, '.codex', 'sessions'),
     ...claudeRoots,
+    // Orbital 的工作区散在各处:根由识别结果给出(注册表 / 候选根)
+    ...orbitalSessionDirs(),
     process.env.DSH_HOME ? join(process.env.DSH_HOME, 'sessions') : join(home, '.dsh', 'sessions'),
     join(grokHome, 'sessions'),
     process.env.KIMI_CODE_HOME ? join(process.env.KIMI_CODE_HOME, 'sessions') : join(home, '.kimi-code', 'sessions'),
@@ -859,7 +861,6 @@ export function sessionWatchRoots(): string[] {
     doubaoSnapshotRoot(),
     minimaxCodeSessionsRoot(),
     devinAcpMessagesRoot(),
-    ...orbitalSessionDirs(),
   ])];
 }
 

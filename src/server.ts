@@ -25,12 +25,12 @@ import type { PlanConfig, Project, ProjectAgentStat, ProjectListItem, Requiremen
 import { readTranscript } from './transcript.ts';
 import { launchResume } from './resume.ts';
 import { getStartupSettings, setLaunchOnStartup } from './startup.ts';
+import { orbitalWorkspaceStatuses } from './orbital-session.ts';
 import { startSessionWatcher, createRateGate } from './watcher.ts';
 import { registerMcpRoutes } from './mcp.ts';
 import { buildLineageReport } from './lineage-report.ts';
 import { analyzeRepoHistory, readCachedRepoHistory, sliceHistoryReport } from './repo-history.ts';
 import { getAgentStatus } from './agent-status.ts';
-import { orbitalWorkspaceStatuses } from './orbital-session.ts';
 import { spawnSelf } from './spawn.ts';
 import { ScanQueue } from './scan-queue.ts';
 import { registerMessageEvidenceRoutes } from './message-evidence.ts';
@@ -73,15 +73,15 @@ export interface ServerOptions {
   /** true 时启动文件监听,变更自动触发 session 索引(demo 模式传 false)。 */
   live?: boolean;
   startupScan?: boolean;
+  /** Orbital 候选根 / 数据目录(INV-1254),供 /api/agent-status 与 /api/orbital 读取;缺省取环境与 ~/.orbital。 */
+  orbitalRoots?: string[] | null;
+  orbitalDataDir?: string | null;
   /** Injectable process boundary for isolated queue/API tests. */
   spawnScan?: (args: string[]) => Pick<Bun.Subprocess, 'exited'>;
   /** 覆盖 usage 周期刷新间隔(测试注入);缺省走 usageRefreshIntervalMs(env)。 */
   usageRefreshIntervalMs?: number;
   /** When set, every request must send `Authorization: Bearer <token>` (INV-897, see bind.ts). */
   authToken?: string | null;
-  /** Orbital 候选根 / 数据目录(INV-1254),供 /api/agent-status 与 /api/orbital 读取;缺省取环境与 ~/.orbital。 */
-  orbitalRoots?: string[] | null;
-  orbitalDataDir?: string | null;
 }
 
 export function createServer(store: Store, scheduler: Scheduler, cfg: AppConfig, options: ServerOptions = {}): Hono {

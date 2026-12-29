@@ -580,6 +580,8 @@ export function messagesFromRecord(
   seq: number,
 ): SessionMessageRow[] {
   switch (provider) {
+    case 'orbital':
+      return messagesFromOrbitalRecord(sessionId, record, seq);
     case 'claude':
       return messagesFromClaudeRecord(sessionId, record, seq);
     case 'codex':
@@ -598,8 +600,6 @@ export function messagesFromRecord(
       return messagesFromWorkBuddyRecord(sessionId, record, seq);
     case 'minimax-code':
       return messagesFromMinimaxCodeRecord(sessionId, record, seq);
-    case 'orbital':
-      return messagesFromOrbitalRecord(sessionId, record, seq);
     default:
       return [];
   }
