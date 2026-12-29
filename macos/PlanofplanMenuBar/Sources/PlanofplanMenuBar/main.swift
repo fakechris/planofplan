@@ -1281,6 +1281,24 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     private var isMenuOpen = false
     private var pendingMenuRebuild = false
 
+    // MARK: - 测试接缝(INV-2077):XCTest 用真实的 NSStatusItem / NSMenu 驱动「打开期间重建」,
+    // 需要注入 statusItem / 端口 / 读数,并读取待重建标志。生产行为不经过这里。
+    var statusItemForTesting: NSStatusItem? {
+        get { statusItem }
+        set { statusItem = newValue }
+    }
+    var portForTesting: Int {
+        get { port }
+        set { port = newValue }
+    }
+    var overviewForTesting: Overview? {
+        get { overview }
+        set { overview = newValue }
+    }
+    var hasPendingMenuRebuild: Bool { pendingMenuRebuild }
+    var menuIsOpenForTesting: Bool { isMenuOpen }
+    func refreshUISafelyForTesting() { refreshUISafely() }
+
     func applicationDidFinishLaunching(_: Notification) {
         NSApplication.shared.setActivationPolicy(.accessory)
         port = configuredPort()
@@ -1337,7 +1355,17 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         updateMenuBarIcon()
     }
 
-    private func rebuildMenu() {
+    func rebuildMenu() {
+        // INV-2077:菜单打开期间不能换 statusItem.menu——屏幕上显示的还是旧对象,之后
+        // refreshUISafely() 的 refillMenu(statusItem.menu) 重填的是不在屏幕上的新菜单,弹层
+        // 从此收不到更新(Safari 权限已授予的机器上每次刷新都会走到这里)。打开中就在屏幕上
+        // 的菜单里原地重填(倒计时 / 百分比 / 状态跟上;当前页由 selectedPlanIndex 经 startPage
+        // 恢复),结构性的重建记下来留到 menuDidClose。
+        if isMenuOpen, let open = statusItem.menu {
+            refillMenu(open)
+            pendingMenuRebuild = true
+            return
+        }
         let menu = NSMenu()
         menu.delegate = self
         refillMenu(menu)
