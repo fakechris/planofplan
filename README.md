@@ -399,6 +399,8 @@ adapter 接口见 `src/types.ts`。MiniMax 的端点/解析规格出处：CodexB
 
 各 agent 本地 session 格式的证据与坑（动 parser 前必读、动 parser 时必更）：[`docs/session-format-sources.md`](docs/session-format-sources.md)。
 
+Token 台账 `usage_records` 与 Orbital 四段不相交模型的对照：各家原生 token 字段、加性 / 子集语义、三个校准点（分类不相交、美元仅派生、未知价格）与已知差距（动 token 取数时必更）：[`docs/token-ledger-schema.md`](docs/token-ledger-schema.md)。
+
 ## 覆盖矩阵与验证状态（2026-11-24）
 
 ### 额度 adapter
