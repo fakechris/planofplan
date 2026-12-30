@@ -157,6 +157,8 @@ daemon 在 `POST http://localhost:<port>/mcp` 提供只读 MCP（streamable HTTP
 `repairHandoffReferences()` 对 LLM 常见的缺括号/全角括号畸形做容错修复。
 包是三段信封（借鉴 EGM GoldfishContext）：References 只携带引用不携带展开后的内容，
 引用解析出工作目录/仓库范围外的路径与未物化的 URL 一律进 Excluded 并写明原因。
+交接包的设计（References 的权威声明与禁写契约、待决项协议、落地方式、与消息级检索的分工）：
+[`docs/handoff-package-design.md`](docs/handoff-package-design.md)。
 
 
 给 agent 的工具使用指南(何时用哪个工具、自指防护惯例):[`docs/skills/planofplan/SKILL.md`](docs/skills/planofplan/SKILL.md)。
