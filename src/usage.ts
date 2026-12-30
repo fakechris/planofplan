@@ -81,7 +81,11 @@ function dayFor(timestamp: number): string {
 function usageFromRecord(value: Record<string, unknown>): NumericUsage {
   const inputTokens = finiteNumber(value.input_tokens);
   const cachedInputTokens = finiteNumber(value.cached_input_tokens) || finiteNumber(value.cache_read_input_tokens);
-  const cacheCreationInputTokens = finiteNumber(value.cache_creation_input_tokens);
+  // codex 新版日志的缓存写字段叫 cache_write_input_tokens:是 input_tokens 里与缓存读不重叠的
+  // 一部分(真实样本 input 935,040 = 缓存读 875,306 + 缓存写 57,610 + 未缓存 2,124),
+  // splitCachedInput 会把它从 input 里扣掉
+  const cacheCreationInputTokens = finiteNumber(value.cache_creation_input_tokens)
+    || finiteNumber(value.cache_write_input_tokens);
   const outputTokens = finiteNumber(value.output_tokens);
   const reasoningOutputTokens = finiteNumber(value.reasoning_output_tokens);
   const totalTokens = finiteNumber(value.total_tokens)
@@ -148,6 +152,15 @@ function hasTokens(usage: NumericUsage): boolean {
     || usage.outputTokens > 0
     || usage.reasoningOutputTokens > 0
     || usage.totalTokens > 0;
+}
+
+/** 四段里至少一段有量。与 hasTokens 的区别:不看 totalTokens 与 reasoning——前者是派生值、
+ *  后者是 output 的细分,四段全 0 时它们再大也不是一次用量。 */
+function hasComponents(usage: NumericUsage): boolean {
+  return usage.inputTokens > 0
+    || usage.cachedInputTokens > 0
+    || usage.cacheCreationInputTokens > 0
+    || usage.outputTokens > 0;
 }
 
 function stableModel(value: unknown): string {
@@ -911,7 +924,9 @@ function scanCodexFile(
         delta = subtractUsage(current, cursor.previous);
         cursor.previous = current;
       }
-      if (!delta || !hasTokens(delta)) return;
+      // 四段里有量才算一次用量(INV-3952):上下文压缩之后 codex 会发一条 last_token_usage 四段全 0、
+      // 只有 total_tokens(压缩后的上下文长度)的 token_count,累计值不变——它不是用量,不能只看 totalTokens。
+      if (!delta || !hasComponents(delta)) return;
       if (!inRange(timestamp, since, until)) return;
       // (timestamp, in, out, cached) 元组去重:last 直加口径下 codex 偶发
       // 重发的 token_count(同刻同量)不再被差分自然吸收,显式去重(同 ccusage)。
@@ -1504,6 +1519,8 @@ export async function collectUsageReport(store: Store, options: CollectUsageOpti
     }
   }
   store.replaceUsageRecordsForFiles(replacements);
+  // 重扫覆盖不到的文件(窗口外、文件已不在)里留下的 codex 幻影行,每次刷新清一遍;幂等,没有候选行时不开写事务
+  store.deleteCodexPhantomUsageRows();
   const official = options.includeOfficial === false ? [] : await fetchOfficialUsage(range);
   store.upsertUsageRecords(official);
   await collectSessionCatalog(store, options);
