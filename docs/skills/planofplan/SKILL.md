@@ -22,6 +22,11 @@ triggers:
 - **额度**:"我还剩多少额度" "5H 窗口什么时候重置" → `plan_quota_status`
 - **用量**:"最近烧了多少 token" "这周花了多少钱" → `usage_summary`(注意:本地日志估算,不是账单)
 - **找历史对话**:"之前哪个对话聊过 X" → `session_search`
+- **综合一段时间做了什么**:"这周/最近都在忙什么""十月下旬做了哪些事" → 先
+  `session_scope(since, until)` 拿窗内全部会话(不排序,每条带首条提问与最后一句用户
+  消息,页尾给下一页 offset),再挑感兴趣的几条 `read_session`;不要拿 `session_search`
+  靠关键词去猜——它只给排名靠前的几条。首末两句看不出话题时(长会话中途才聊到),
+  用 `message_search` 带同一个 `since`/`until` 在窗内定位,再 `read_session`。
 - **深读会话**:"那个对话具体聊了什么" → 拿到 id 后用 `read_session` 分页读。
   页尾的 `Use offset=N to continue` 是机械续读协议——按指示翻页即可;
   截断告知不是错误。`role=user` 只看用户原话,`role=assistant` 只看模型回复。
