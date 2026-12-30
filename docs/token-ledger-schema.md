@@ -104,7 +104,9 @@
   这种数，确认加性；`reasoningTokens` 每行 ≤ `outputTokens`。
 - kimi-cli：抽样 `inputOther` 2,508 / `inputCacheRead` 7,680，同上，加性。
 - codex：`cached_input_tokens ≤ input_tokens`，`total_tokens = input_tokens + output_tokens`，
-  子集。新版日志多了 `cache_write_input_tokens`，`usageFromRecord` 不读（§5 G5）。
+  子集。新版日志多了 `cache_write_input_tokens`：它是 input 里与缓存读不重叠的一部分（ccusage #1617
+  的真实样本 `input 935,040 = 缓存读 875,306 + 缓存写 57,610 + 未缓存 2,124`，`input + output = total`），
+  INV-3952 起映射到 cache write 并按子集语义从 input 里扣掉（PR #184，在途）；本机该字段全为 0。
 
 **计费差异为什么必须拆**：按我方价格表（`usage.ts:167-203`），cache read 是输入价的
 2.5%–25%（多数 5%–10%），cache write 多为输入价的 125%–130%（Anthropic、DeepSeek、Kimi、
@@ -126,7 +128,7 @@ GLM、MiniMax），gpt-5 系等于输入价，grok-4.7 与混元 hy4 没有这�
 
 | 现象 | 行数 | 时间范围 | 性质 |
 | --- | --- | --- | --- |
-| codex「幻影」行：四段全 0，只有 `total_tokens`（3 万–9.8 万） | 487（合计 27,456,572 token） | 2026-10-13 → 12-29 | **缺陷，main 仍在**（§5 G1） |
+| codex「幻影」行：四段全 0，只有 `total_tokens`（3 万–9.8 万） | 487（合计 27,456,572 token） | 2026-10-13 → 12-29 | **缺陷**，修复见 PR #184（在途，§5 G1）；12-30 复查已增至 497 行 |
 | codex 旧行：input 仍含缓存，`total = input + output` | 42,170（缓存 6.08B） | 2026-08-14 → 11-02 | 拆分修复前入库，没有自愈（§5 G2） |
 | grok-cli 旧行：同上 | 318 | 2026-09-09 → 10-09 | 同上（§5 G2） |
 | zcode 旧行：同上 | 7,917 | 2026-08-30 → 12-29 | main 已有自愈（INV-3629）；线上 daemon 还是 `a140fb0`（早于修复），新行仍在产生，部署后第一次刷新自愈 |
@@ -181,11 +183,11 @@ kimi-cli 有 14 行 input = 0 而 cached > 0（整段 prompt 命中缓存），�
 
 | # | 差距 | 证据 | 影响 | 立项 |
 | --- | --- | --- | --- | --- |
-| G1 | codex 压缩后的非用量 `token_count` 事件被记成用量 | §4.1；`usage.ts:914` 的 `hasTokens` 把 `totalTokens > 0` 也算有量 | 487 行、27.5M 幻影 token 进了合计 | INV-3952（缺陷）：扫描器只在四段有量时出行，清理存量行 |
+| G1 | codex 压缩后的非用量 `token_count` 事件被记成用量 | §4.1；`usage.ts:914` 的 `hasTokens` 把 `totalTokens > 0` 也算有量 | 487 行、27.5M 幻影 token 进了合计 | INV-3952（缺陷）：扫描器只在四段有量时出行，清理存量行——PR #184（在途） |
 | G2 | codex / grok-cli 拆分前的旧行没有自愈 | §4.1；自愈只筛 `provider = 'zcode'`（`src/db.ts:1927-1965`），而筛选条件对这两家的旧行同样精确命中 | 42,488 行 input 含缓存：页面 input 偏高、`total ≠ 四段之和`；存储的美元是当时口径算的 | INV-3953（缺陷）：把自愈推广到这两家 |
 | G3 | 聚合成本不披露无价部分 | §4.3 | codex 96.4% 的用量无价，却只显示一个合计数 | INV-3954（改进，候选）：`usage_summary` 与页面合计带"未计价 token / 行数" |
 | G4 | 美元的价格来源（快照 / 家族兜底）不可见 | §4.3 | 18.7% 的美元是兜底价，与快照价无法区分 | INV-3955（改进，候选）：聚合层标出兜底价的占比 |
-| G5 | codex `cache_write_input_tokens` 未映射 | `usage.ts:81-97` 只读 `cache_creation_input_tokens` | 实测两份 rollout 共 6,533 个事件该字段全为 0，当前无影响 | 随 INV-3952 顺手映射并加夹具 |
+| G5 | codex `cache_write_input_tokens` 未映射 | `usage.ts:81-97` 只读 `cache_creation_input_tokens` | 实测两份 rollout 共 6,533 个事件该字段全为 0，当前无影响 | 随 INV-3952 映射并加夹具——PR #184（在途） |
 | G6 | 美元物化，价格刷新不回溯 | §4.2 | 修价要靠自愈 | 未立项：设计取舍，另议是否改为报表时派生 |
 
 ## 6. 不借的
