@@ -65,7 +65,7 @@ function commitRightAfterCandidatesWereRead(scanner: ReturnType<typeof openDb>, 
   const query = scanner.db.query.bind(scanner.db);
   scanner.db.query = ((text: string) => {
     const statement = query(text);
-    if (!text.includes("provider = 'zcode'")) return statement;
+    if (!text.includes("provider IN ('zcode', 'codex', 'grok-cli')")) return statement;
     const all = statement.all.bind(statement) as () => unknown[];
     statement.all = (() => {
       statement.all = all as typeof statement.all;

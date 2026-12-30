@@ -1923,6 +1923,12 @@ export class Store {
    * 修正后 total = 四段之和,不再命中筛选条件,重复执行是幂等的。价格由调用方给
    * (costFor 在 usage.ts)。返回改写的行数。
    *
+   * 同一签名也命中 codex 与 grok-cli 的旧行(INV-3953):这两家同样是子集语义,拆分上线之前
+   * 入库的行 input 仍含缓存,而重扫够不到 30 天窗口之外、源文件已不在磁盘上的行。本机实测
+   * codex 42,170 行、grok-cli 318 行。筛选按签名不按时间,所以 provider 列表就是全部条件;
+   * 加性语义的 provider(claude、kimi-cli、dsh、minimax-code)不会出现这个形状,不在列表里。
+   * 方法名沿用 INV-3629 时期的 zcode。
+   *
    * 读在事务外,写带旧值比较(INV-3665):deferred 事务里先读后写,读到之后若有别的连接提交
    * (daemon 与扫描子进程并发写同一个库),升级写锁会立刻得到 SQLITE_BUSY_SNAPSHOT,
    * busy_timeout 等不了它,整次刷新就此失败。现在 UPDATE 只在四个分量与读到的旧值完全一致时
@@ -1939,7 +1945,7 @@ export class Store {
     const rows = this.db.query(
       `SELECT id, model, input_tokens, cached_input_tokens, cache_creation_input_tokens, output_tokens
        FROM usage_records
-       WHERE source = 'local' AND provider = 'zcode'
+       WHERE source = 'local' AND provider IN ('zcode', 'codex', 'grok-cli')
          AND cached_input_tokens + cache_creation_input_tokens > 0
          AND cached_input_tokens + cache_creation_input_tokens <= input_tokens
          AND total_tokens = input_tokens + output_tokens`,

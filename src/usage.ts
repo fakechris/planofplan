@@ -451,6 +451,7 @@ export function scanZcodeLogs(root: string, since = Date.now() - 30 * DAY_MS, un
  * 不走"扫描状态升版 → 重扫":zcode 的 model-io 日志随会话结束被删(2026-12 本机实测
  * 8270 行的 127 个源文件里 124 个已不在磁盘上),重扫回填不了,只能就地改写。每次刷新
  * 先跑一遍,按签名筛选是幂等的;旧版 daemon 在两次刷新之间写入的行也会被顺带修正。
+ * codex 与 grok-cli 拆分前的旧行是同一个形状,一并修正(INV-3953);函数名沿用。
  * 返回改写的行数。
  */
 export function healZcodeCachedInput(store: Store): number {
