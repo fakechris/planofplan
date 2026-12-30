@@ -727,7 +727,7 @@ describe('usage report', () => {
     }
   });
 
-  test('the in-place heal touches only zcode rows whose input still includes the cache (INV-3629)', () => {
+  test('the in-place heal touches only rows whose input still includes the cache, never other providers (INV-3629)', () => {
     const row = (
       provider: string,
       id: string,
