@@ -3044,6 +3044,82 @@ export class Store {
     return map;
   }
 
+  /** session_scope(INV-1609)的逐会话明细:消息数、首条与最后一条用户原话。
+   *  给了窗口就取**窗内**的首末用户原话("某段时间做了什么"只关心这段时间里说了什么;
+   *  跨几个月的长会话,生命周期首末消息与窗口无关);窗内没有用户原话才退回生命周期首末,
+   *  并标 outsideWindow。头尾各取 20 行候选(与 firstUserText 同上限),在 JS 里跳过信封行;
+   *  首条剥 <task> 包装(首尾标签都剥,这里要给人读)。窗口查询取齐,不在 JS 里拉整段会话。 */
+  sessionScopeDetails(sessionIds: string[], window: { since: number; until: number } | null = null): Map<string, {
+    messageCount: number;
+    first: { text: string; ts: number | null } | null;
+    last: { text: string; ts: number | null } | null;
+    /** 窗内没有用户原话,首末取的是窗口之外的(给窗口时才有意义)。 */
+    outsideWindow: boolean;
+  }> {
+    type Detail = {
+    messageCount: number;
+    first: { text: string; ts: number | null } | null;
+    last: { text: string; ts: number | null } | null;
+    /** 窗内没有用户原话,首末取的是窗口之外的(给窗口时才有意义)。 */
+    outsideWindow: boolean;
+  };
+    const out = new Map<string, Detail>();
+    if (sessionIds.length === 0) return out;
+    const EDGE_CANDIDATES = 20;
+    const pick = (entry: Detail, row: { text: string | null; timestamp: number | null; rn: number; n: number }): void => {
+      const text = row.text?.trim();
+      if (!text || isKnownEnvelope(text)) return;
+      if (row.rn <= EDGE_CANDIDATES && entry.first == null) {
+        // 子 agent 的派工 prompt 以 <task> 包装:提问是包装里的正文
+        const task = /^<task[^>]*>[^\S\n]*/.exec(text);
+        const body = task ? (text.slice(task[0].length).trim() || text) : text;
+        entry.first = { text: body.replace(/<\/task>\s*$/, '').trim() || body, ts: row.timestamp };
+      }
+      // 行按 seq 升序来:尾部候选一路覆盖,留下的就是最后一条
+      if (row.rn > row.n - EDGE_CANDIDATES) entry.last = { text, ts: row.timestamp };
+    };
+    const userEdges = (ids: string[], scope: { since: number; until: number } | null): void => {
+      const placeholders = ids.map(() => '?').join(', ');
+      const inWindow = scope ? ' AND timestamp >= ? AND timestamp < ?' : '';
+      const rows = this.db.query(
+        `WITH u AS (
+           SELECT session_id, seq, id, text, timestamp,
+             ROW_NUMBER() OVER (PARTITION BY session_id ORDER BY seq, id) AS rn,
+             COUNT(*) OVER (PARTITION BY session_id) AS n
+           FROM session_messages
+           WHERE session_id IN (${placeholders}) AND role = 'user' AND kind = 'text'${inWindow}
+         )
+         SELECT session_id, text, timestamp, rn, n FROM u
+         WHERE rn <= ${EDGE_CANDIDATES} OR rn > n - ${EDGE_CANDIDATES}
+         ORDER BY session_id, seq, id`,
+      ).all(...ids, ...(scope ? [scope.since, scope.until] : [])) as Array<{ session_id: string; text: string | null; timestamp: number | null; rn: number; n: number }>;
+      for (const row of rows) {
+        const entry = out.get(row.session_id);
+        if (entry) pick(entry, row);
+      }
+    };
+    for (let i = 0; i < sessionIds.length; i += 500) {
+      const chunk = sessionIds.slice(i, i + 500);
+      const placeholders = chunk.map(() => '?').join(', ');
+      // 先给每个会话建条目:一条消息都没有的会话也要有(消息数 0),后面的兜底逻辑靠它取值
+      for (const id of chunk) out.set(id, { messageCount: 0, first: null, last: null, outsideWindow: false });
+      const counts = this.db.query(
+        `SELECT session_id, COUNT(*) AS n FROM session_messages WHERE session_id IN (${placeholders}) GROUP BY session_id`,
+      ).all(...chunk) as Array<{ session_id: string; n: number }>;
+      for (const row of counts) out.get(row.session_id)!.messageCount = row.n;
+      userEdges(chunk, window);
+      if (window) {
+        // 窗内没有用户原话(只有模型 / 工具行):退回生命周期首末,并标注它在窗口之外
+        const lacking = chunk.filter((id) => out.get(id)?.first == null);
+        if (lacking.length > 0) {
+          userEdges(lacking, null);
+          for (const id of lacking) out.get(id)!.outsideWindow = out.get(id)!.first != null;
+        }
+      }
+    }
+    return out;
+  }
+
   /** 全部用户消息行(seq 升序,带时间戳),需求实体推导的原料。 */
   listUserMessageRows(): Array<{ sessionId: string; seq: number; ts: number | null; text: string }> {
     return this.db.query(

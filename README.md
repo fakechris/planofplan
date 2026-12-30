@@ -118,13 +118,17 @@ claude/droid hooks 文件、codex/kimi/zcode/grok 会话新鲜度、amp/agy 进�
 daemon 在 `POST http://localhost:<port>/mcp` 提供只读 MCP（streamable HTTP，
 无会话状态；Host 头校验同样生效）。被监控的 agent 可以反过来查配额与谱系——
 这是三家里没人做的错位面：agentsview/obelisk 的 agent 面是通用历史检索，
-这里集成配额、谱系、技能库与跨项目上下文。十五个工具，全部带 `readOnlyHint`
+这里集成配额、谱系、技能库与跨项目上下文。十八个工具，全部带 `readOnlyHint`
 注解（受限客户端可自动放行）；列表类工具截断时尾部给出可执行改参建议：
 
 - `plan_quota_status` 各订阅的配额窗口、重置倒计时与本地消耗预测
 - `usage_summary` 本地日志的 token 用量/成本估算（按天/provider/模型）
 - `session_search` 跨全部 agent 会话的元数据 ∪ 消息正文 FTS 搜索
   （`exclude` 参数可排除调用者自己的 session id——agent 搜历史时不把当前会话误当证据）
+- `session_scope` 按时间窗完整、不排序列出会话（升序，带 `total` / `offset` / `complete``），
+  每条附窗内首条用户提问与最后一句用户消息；"这周做了什么"这类综合问题先 scope 拿全清单再
+  `read_session`（首末看不出话题时用 `message_search` 带同一个时间窗定位），找某一次具体
+  对话才用 `session_search`
 - `read_session` 分页深读一条会话的消息正文（信封已过滤；每条截 2000 字符，
   整页有字节预算，页尾给出 `Use offset=N to continue` 续读指示）
 - `repo_lineage` 一个仓库最近的会话→需求→commit 谱系

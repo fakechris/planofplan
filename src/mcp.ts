@@ -4,6 +4,7 @@ import type { AppConfig } from './config.ts';
 import { buildOverview } from './core.ts';
 import { buildUsageReport } from './usage.ts';
 import { searchSessions } from './sessions.ts';
+import { sessionProject, sessionProjectNames } from './repos.ts';
 import { getBuildInfo } from './build-info.ts';
 import { readRequirementEvidence } from './requirement-evidence.ts';
 import { buildHandoffPackage, sessionTail } from './handoff.ts';
@@ -270,6 +271,95 @@ function toolSessionSearch(store: Store, args: Record<string, unknown>): string 
   lines.push(`Message search mode: ${content.mode}. Search indexes bounded excerpts; read_message returns retained full text; message_search lists every matching message.`);
   lines.push(truncationNote(shown, scored.length, 'pass a higher limit (max 30), narrow the query, or shorten days').trim());
   return lines.filter((line) => line !== '').join('\n');
+}
+
+// ── session_scope:时间窗内的全部会话(INV-1609)────────────────────────
+// session_search 是排序检索,适合"找那一次";"这周做了什么"要的是窗内全部会话。
+// 这里不打分:窗内会话按开始时间升序列全,带 total / offset / complete,每条附**窗内**
+// 首条用户提问与最后一条用户消息(原文截断,不做 LLM 摘要),供 agent 决定读哪几条。
+// 话题出现在长会话中途、首末消息看不出时,再用 message_search 带同一个 since/until 定位。
+
+const SCOPE_DEFAULT_LIMIT = 50;
+const SCOPE_MAX_LIMIT = 100;
+const SCOPE_FIRST_MAX = 160;
+const SCOPE_LAST_MAX = 200;
+
+function scopeTime(value: unknown, key: 'since' | 'until'): number {
+  const text = typeof value === 'string' ? value.trim() : '';
+  const ts = typeof value === 'number' ? value
+    : /^\d+$/.test(text) ? Number(text)
+    : text ? Date.parse(text)
+    : NaN;
+  if (!Number.isSafeInteger(ts) || ts < 0) throw new ToolArgError(`${key} must be epoch milliseconds or an ISO date`);
+  return ts;
+}
+
+function fmtScopeTime(ts: number): string {
+  return new Date(ts).toISOString().slice(5, 16).replace('T', ' ');
+}
+
+function toolSessionScope(store: Store, args: Record<string, unknown>): string {
+  const missing = (args.since ?? '') === '' || (args.until ?? '') === '';
+  if (missing) throw new ToolArgError('since and until are required (epoch milliseconds or ISO date, e.g. since="2026-10-20", until="2026-10-27")');
+  const since = scopeTime(args.since, 'since');
+  const until = scopeTime(args.until, 'until');
+  if (until <= since) throw new ToolArgError('until must be later than since');
+  const limit = Math.min(SCOPE_MAX_LIMIT, Math.max(1, Math.floor(Number(args.limit ?? SCOPE_DEFAULT_LIMIT)) || SCOPE_DEFAULT_LIMIT));
+  const offset = Math.max(0, Math.floor(Number(args.offset ?? 0)) || 0);
+  const text = (key: string): string | null => {
+    const value = args[key];
+    if (value === undefined || value === null) return null;
+    if (typeof value !== 'string' || !value.trim()) throw new ToolArgError(`${key} must be non-empty text`);
+    return value.trim();
+  };
+  const provider = text('provider');
+  const project = text('project');
+  const exclude = text('exclude');
+  const includeSubagents = args.include_subagents === true;
+
+  const userMeta = store.getSessionUserMetaMap();
+  const startOf = (row: SessionRecord): number => row.startedAt ?? row.updatedAt;
+  const all = store.listSessionRows().filter((row) => {
+    // 与其它读面一致:用户隐藏 / 墓碑的不列;子 agent 派工会话默认不列(它不是"做了什么")
+    const meta = userMeta.get(row.id);
+    if (meta?.hidden || meta?.deletedAt != null) return false;
+    if (!includeSubagents && row.origin === 'subagent') return false;
+    if (provider && row.provider !== provider) return false;
+    if (project && !sessionProjectNames(row).includes(project)) return false;
+    if (exclude && row.id === exclude) return false;
+    // 活动落在窗内:最后一次活动 ≥ since,且开始时间 < until——窗前开始、窗内还在动的也算
+    return row.updatedAt >= since && startOf(row) < until;
+  }).sort((a, b) => startOf(a) - startOf(b) || a.id.localeCompare(b.id));
+  const total = all.length;
+  const page = all.slice(offset, offset + limit);
+  const complete = offset + page.length >= total;
+  const filters = [
+    provider ? `provider=${provider}` : null,
+    project ? `project=${project}` : null,
+    exclude ? `exclude=${exclude}` : null,
+    includeSubagents ? 'subagents included' : null,
+  ].filter(Boolean).join(' ');
+  const header = `${total} session(s) active ${fmtScopeTime(since)} → ${fmtScopeTime(until)} UTC${filters ? ` [${filters}]` : ''}; sorted by start time, not ranked; showing ${page.length} of ${total} (offset ${offset}, limit ${limit}, complete=${complete}).`;
+  if (page.length === 0) {
+    return `${header}\n${total === 0 ? 'No sessions in this window.' : 'Nothing at this offset — the window has been listed.'}`;
+  }
+  const details = store.sessionScopeDetails(page.map((row) => row.id), { since, until });
+  const lines = [header];
+  for (const row of page) {
+    const detail = details.get(row.id);
+    // 首末取窗内的用户原话;窗内没说话的会话退回生命周期首末并标出来,不冒充窗内的话
+    const outsideMark = (ts: number | null | undefined): string => ts == null ? '' : ts < since ? ' [before window]' : ts >= until ? ' [after window]' : '';
+    const detailMark = detail?.outsideWindow ? outsideMark(detail.first?.ts) : '';
+    const first = detail?.first?.text;
+    lines.push(`- [${row.provider}] ${fmtScopeTime(startOf(row))} → ${fmtScopeTime(row.updatedAt)} (${detail?.messageCount ?? 0} msg) ${sessionProject(row)} — ${first ? clipLine(first, SCOPE_FIRST_MAX) : 'No user message'}${detailMark} (${row.id})`);
+    const last = detail?.last?.text;
+    const lastMark = detail?.outsideWindow ? outsideMark(detail.last?.ts) : '';
+    lines.push(`    last: ${last ? clipLine(last, SCOPE_LAST_MAX) : 'No user message'}${lastMark}`);
+  }
+  lines.push(complete
+    ? `End of window (${offset + page.length} of ${total} listed).`
+    : `${total - offset - page.length} more — pass offset=${offset + page.length} to continue (complete=false).`);
+  return lines.join('\n');
 }
 
 class ToolArgError extends Error {}
@@ -906,6 +996,27 @@ const TOOLS: ToolDef[] = [
       additionalProperties: false,
     },
     run: (store, _cfg, args) => toolSessionSearch(store, args),
+  },
+  {
+    name: 'session_scope',
+    title: 'List sessions in a time window',
+    description: '按时间窗完整、不排序列出本机全部 coding agent 会话(按开始时间升序,窗前开始、窗内还在动的也算),每条带窗内首条用户提问与最后一条用户消息(原文截断,窗内没说话的标 [before window]),响应带 total/offset/complete。用户问"这周/最近做了什么""某段时间都在忙什么"这类综合问题时先用它拿全清单,再对感兴趣的几条 read_session;话题出现在长会话中途、首末两句看不出时,用 message_search 带同一个 since/until 在窗内定位。找某一次具体对话才用 session_search(排序检索)。与 session_search 一样,建议带 exclude=你自己的 session id。',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        since: { description: '窗口起点(含):epoch 毫秒或 ISO 日期,如 "2026-10-20"', type: ['number', 'string'] },
+        until: { description: '窗口终点(不含):epoch 毫秒或 ISO 日期', type: ['number', 'string'] },
+        provider: { type: 'string', description: '只列某个 provider(claude/codex/kimi/…)' },
+        project: { type: 'string', description: '只列某个项目(cwd / 仓库名,与 /api/sessions 的 project= 同一口径)' },
+        offset: { type: 'integer', minimum: 0, description: '分页起点,默认 0;页尾会给下一页的 offset' },
+        limit: { type: 'integer', minimum: 1, maximum: 100, description: '本页条数上限,默认 50,最大 100' },
+        include_subagents: { type: 'boolean', description: '是否列子 agent 派工会话,默认不列' },
+        exclude: { type: 'string', description: '要排除的 session id(通常是调用者自己的)' },
+      },
+      required: ['since', 'until'],
+      additionalProperties: false,
+    },
+    run: (store, _cfg, args) => toolSessionScope(store, args),
   },
   {
     name: 'read_session',
