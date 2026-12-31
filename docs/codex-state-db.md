@@ -158,8 +158,10 @@
 
 ### 4.2 顺带发现的缺陷：subagent 的 rollout 被记到父会话名下
 
-`extractCodex` 先从文件名取线程 id，随后用首行 `session_meta` 的 `payload.id ?? payload.session_id`
-**覆盖**它（`src/sessions.ts:417-433`）。subagent 的 rollout 会回放父线程的 meta，于是：
+`extractCodex` 先从文件名取线程 id，随后让头部**每条** `session_meta` 的
+`payload.id ?? payload.session_id` **覆盖**它，最后一条说了算（main `cfded00` 的 `src/sessions.ts:417-433`）。
+subagent 的 rollout 会回放父线程的 meta——**第 1 行**是线程自己的，**第 2 行**带的是父线程 id
+（2026-12-31 普查：503 个文件、67 个父线程；全部 2,356 个可读文件第 1 行 meta 的 id 都等于文件名线程 id）。于是：
 
 - 2026-08 → 12 的 **400 个** subagent 线程，经我方解析器得到的是 **66 个**父线程的 id；
 - 这 66 个父会话的目录行里，**54 个**的 `source_file` 指向的是 subagent 的 rollout 文件；
@@ -167,7 +169,8 @@
   "文件消失即删会话"（`src/sessions.ts:1635-1637`）；
 - 覆盖的初衷是"同一 session 拆成多个 rollout 文件"（`:452-453` 的注释、
   `docs/session-format-sources.md` 的"86 个文件共享一个 session id"），但按文件名 id 计，磁盘上
-  **没有**一个 id 出现在两个文件里；那 86 个共享是按首行 meta id 数出来的，来源正是 subagent 回放。
+  **没有**一个 id 出现在两个文件里；那 86 个共享应是按修复前 `extractCodex` 的输出 id（头部最后一条
+  meta）数出来的，来源正是 subagent 回放。修复与存量重建见 INV-3968。
 
 已单独提单：**INV-3968**（缺陷，Ready）。库里的 `threads.id ↔ rollout_path` 与
 `thread_spawn_edges` 恰好是修这个问题所需的权威映射，但修复不必依赖库——以文件名 id 为准即可。
