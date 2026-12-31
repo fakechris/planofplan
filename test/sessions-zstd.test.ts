@@ -89,6 +89,9 @@ async function scanOnce(text: string, compress: boolean): Promise<{ store: Store
   return { store, sourceFile, root };
 }
 
+type MessageRow = { seq: number; role: string; kind: string; tool_name: string | null; text: string; timestamp: number | null };
+type TouchRow = { file_path: string; tool_name: string; op: string; ts: number | null; ordinal: number };
+
 function persistedOf(store: Store, sourceFile: string) {
   const session = store.getSession(`codex:${ID}`);
   if (!session) return null;
@@ -97,12 +100,13 @@ function persistedOf(store: Store, sourceFile: string) {
     catalogRow,
     messages: store.db.query(
       'SELECT seq, role, kind, tool_name, text, timestamp FROM session_messages WHERE session_id = ? ORDER BY seq, id',
-    ).all(session.id),
+    ).all(session.id) as MessageRow[],
     touches: store.db.query(
       'SELECT file_path, tool_name, op, ts, ordinal FROM session_file_touches WHERE session_id = ? ORDER BY ordinal',
-    ).all(session.id),
+    ).all(session.id) as TouchRow[],
     repos: store.listSessionRepos(session.id),
-    watermark: store.db.query('SELECT mtime_ms, parser_version, lines FROM session_index_state WHERE path = ?').get(sourceFile) ?? null,
+    watermark: store.db.query('SELECT mtime_ms, parser_version, lines FROM session_index_state WHERE path = ?')
+      .get(sourceFile) as { mtime_ms: number; parser_version: number; lines: number } | null,
   };
 }
 
@@ -114,7 +118,7 @@ describe('压缩日志入索引 (INV-4000)', () => {
     test.skipIf(!hasZstd)(`${label}的 rollout:落库结果与同一内容未压缩的文件逐行一致`, async () => {
       const text = rolloutText(fillerBytes);
       const plain = await scanOnce(text, false);
-      const zipped = await scanOnce(text, true);
+      const zipped = await scanOnce(text, compress);
       try {
         const expected = persistedOf(plain.store, plain.sourceFile);
         const actual = persistedOf(zipped.store, zipped.sourceFile);
