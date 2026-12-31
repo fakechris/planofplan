@@ -15,7 +15,7 @@
  */
 import { existsSync, readFileSync } from 'node:fs';
 import { firstJsonlLine } from './jsonl-stream.ts';
-import { execFileSync } from 'node:child_process';
+import { zstdPrefix } from './zstd-stream.ts';
 import { homedir } from 'node:os';
 import { join } from 'node:path';
 import type { Store } from './db.ts';
@@ -215,15 +215,13 @@ export function backfillSessionOrigins(store: Store): void {
 }
 
 /** 单行头部读取:dsh 是 zstd 压缩(与 sessions.ts 的 readZstdHead 同一套
- * zstd 解析),factory 是明文 jsonl;两类头部都固定在首行。 */
+ * zstd 读取),factory 是明文 jsonl;两类头部都固定在首行。 */
+const ORIGIN_HEAD_CHARS = 1024 * 1024;
 function readFirstJsonLine(path: string): Record<string, unknown> | null {
   try {
     let line: string;
     if (path.endsWith('.jsonl.zstd') || path.endsWith('.jsonl.zst')) {
-      const zstd = process.env.ZSTD_PATH?.trim()
-        || (existsSync('/opt/homebrew/bin/zstd') ? '/opt/homebrew/bin/zstd' : 'zstd');
-      line = execFileSync(zstd, ['-dc', path], { encoding: 'utf8', maxBuffer: 8 * 1024 * 1024 })
-        .split('\n', 1)[0] ?? '';
+      line = zstdPrefix(path, ORIGIN_HEAD_CHARS).split('\n', 1)[0] ?? '';
     } else {
       line = firstJsonlLine(path) ?? '';
     }

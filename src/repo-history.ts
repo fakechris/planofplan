@@ -9,7 +9,7 @@
  *    `gh pr merge` 仅记 merged-only,绝不冒充代码作者;
  * 4. 增量缓存:已落 commit_provenance 且 analyzer_version 一致的 SHA 永不重算。
  */
-import { execFileSync, spawnSync } from 'node:child_process';
+import { spawnSync } from 'node:child_process';
 import { existsSync, openSync, readFileSync, readSync, readdirSync, statSync, closeSync } from 'node:fs';
 import { basename, dirname, join, resolve } from 'node:path';
 import { homedir } from 'node:os';
@@ -27,6 +27,7 @@ import type {
 } from './types.ts';
 import { canonicalRepoUrl, groupCanonicalProjects, nameOfUrl, repoRefOf } from './repos.ts';
 import { wholeMtimeMs } from './mtime.ts';
+import { readZstdLines } from './zstd-stream.ts';
 import { extractHeredocWrites, shellCommandsFromRecord } from './commit-witness.ts';
 
 /**
@@ -651,23 +652,11 @@ function zstdPath(): string {
 function forEachLineInFile(filePath: string, onLine: (line: string, index: number) => void): void {
   if (filePath.endsWith('.zst') || filePath.endsWith('.zstd')) {
     try {
-      const out = execFileSync(zstdPath(), ['-dc', filePath], {
-        encoding: 'utf8',
-        maxBuffer: 128 * 1024 * 1024,
-        stdio: ['ignore', 'pipe', 'ignore'],
-      });
-      let start = 0;
       let idx = 0;
-      for (;;) {
-        const nl = out.indexOf('\n', start);
-        if (nl < 0) {
-          if (start < out.length) onLine(out.slice(start), idx);
-          break;
-        }
-        onLine(out.slice(start, nl), idx);
+      readZstdLines(filePath, (line) => {
+        onLine(line, idx);
         idx += 1;
-        start = nl + 1;
-      }
+      });
     } catch {
       /* ignore unreadable zst */
     }

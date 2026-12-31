@@ -15,7 +15,6 @@ import {
   readSync,
   statSync,
 } from 'node:fs';
-import { execFileSync } from 'node:child_process';
 import { homedir } from 'node:os';
 import { basename, dirname, join } from 'node:path';
 import { Database } from 'bun:sqlite';
@@ -52,6 +51,7 @@ import { materializeRequirements } from './requirements.ts';
 import { extractZcodeSessionStreaming } from './zcode-index.ts';
 import { refineRequirements } from './requirement-llm.ts';
 import { forEachJsonlLine } from './jsonl-stream.ts';
+import { readZstdLines, zstdPrefix } from './zstd-stream.ts';
 import { loadConfig } from './config.ts';
 import { materializePlanFiles, materializeProgressNotes, materializeTodoSnapshots } from './plans.ts';
 import type { AgentMemoryCite, SessionCommit, SessionIndexState, SessionList, SessionRecord, SessionRepo } from './types.ts';
@@ -113,7 +113,6 @@ export interface SessionCollectOptions {
 
 const DAY_MS = 86_400_000;
 const HEAD_BYTES = 256 * 1024;
-const ZSTD_MAX_BYTES = 8 * 1024 * 1024;
 const SHORT_ACK_MAX = 12;
 const TITLE_MAX = 80;
 const UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
@@ -238,17 +237,7 @@ function readHeadText(path: string): string {
 }
 
 function readZstdHead(path: string): string {
-  try {
-    const zstd = process.env.ZSTD_PATH?.trim()
-      || (existsSync('/opt/homebrew/bin/zstd') ? '/opt/homebrew/bin/zstd' : 'zstd');
-    const output = execFileSync(zstd, ['-dc', path], {
-      encoding: 'utf8',
-      maxBuffer: ZSTD_MAX_BYTES,
-    });
-    return output.slice(0, HEAD_BYTES);
-  } catch {
-    return '';
-  }
+  return zstdPrefix(path, HEAD_BYTES);
 }
 
 function parseJsonlHead(path: string): Record<string, unknown>[] {
@@ -1055,23 +1044,17 @@ function streamJsonlFrom(
   onBatch: (lines: StreamedLine[]) => void,
 ): { parsedBytes: number; lines: number } {
   if (isCompressedLog(path)) {
-    const raw = (() => {
-      try {
-        const zstd = process.env.ZSTD_PATH?.trim()
-          || (existsSync('/opt/homebrew/bin/zstd') ? '/opt/homebrew/bin/zstd' : 'zstd');
-        return execFileSync(zstd, ['-dc', path], { encoding: 'utf8', maxBuffer: ZSTD_MAX_BYTES });
-      } catch {
-        return '';
-      }
-    })();
     let lines = 0;
-    // 累计字节偏移充当 end:压缩行的 repoRecords 截断与未压缩同语义
-    //(只保留头部 TOUCH_BYTES 内的记录),不再整文件持有全部解析对象
+    // 累计偏移充当 end:压缩行的 repoRecords 截断与未压缩同语义
+    //(只保留头部 TOUCH_BYTES 内的记录),不再整文件持有全部解析对象。
+    // 按字符串长度累计,与改动前逐值一致
     let offset = 0;
     let batch: StreamedLine[] = [];
-    for (const line of raw.split('\n')) {
+    // 解压失败(ZstdError)直接抛出:整个文件的事务回滚、水位不前进,下一轮重试。
+    // 以前 catch 成空串,解压后超过 8MB 的 rollout 被记成"已解析"却零消息(INV-4000)
+    readZstdLines(path, (line) => {
       offset += line.length + 1;
-      if (!line.trim()) continue;
+      if (!line.trim()) return;
       lines += 1;
       try {
         const value = JSON.parse(line) as unknown;
@@ -1085,7 +1068,7 @@ function streamJsonlFrom(
         onBatch(batch);
         batch = [];
       }
-    }
+    });
     if (batch.length > 0) onBatch(batch);
     let size = 0;
     try {
