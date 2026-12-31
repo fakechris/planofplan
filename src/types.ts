@@ -639,6 +639,10 @@ export interface UsageAggregate {
   totalTokens: number;
   billableTokens: number | null;
   estimatedCostUsd: number | null;
+  /** estimatedCostUsd 为 null 的记录数与 token 数。合计只累加有价记录,这一片
+   *  要单独披露,否则合计读起来像完整的数字(INV-3954)。 */
+  costUnknownRecords: number;
+  costUnknownTokens: number;
   source?: UsageSource;
   confidence?: UsageConfidence;
   lastFetchedAt?: number | null;
@@ -672,6 +676,9 @@ export interface PlanUsageSummary {
   plan: string;
   totalTokens: number;
   estimatedCostUsd: number | null;
+  /** 与 UsageAggregate 同义:估算成本为 null 的记录数与 token 数(INV-3954)。 */
+  costUnknownRecords: number;
+  costUnknownTokens: number;
   topModels: Array<{ model: string; totalTokens: number }>;
   topProjects: Array<{ project: string; totalTokens: number; estimatedCostUsd: number | null }>;
   /** 最近活跃会话（dsh 深链跳转用）；url 仅对有跳转目标的 provider 生成。 */

@@ -3157,6 +3157,20 @@ function fmtUsd(value) {
   return `$${rounded.toLocaleString('en-US', { minimumFractionDigits: 2, maximumFractionDigits: 2 })}`;
 }
 
+/** 无价部分的说明(INV-3954):合计只累加有价记录,有记录价格未知时用 + 后缀与括注标出来
+ * (沿用谱系页 costUnknownSessions 的做法)。没有无价记录时返回空串,页面与之前逐字相同。 */
+function unknownCostNote(agg) {
+  const rows = Number(agg?.costUnknownRecords || 0);
+  return rows > 0 ? tr`另有 ${fmtTokens(agg.costUnknownTokens)} tokens(${rows.toLocaleString(UI_LOCALE)} 行)价格未知,未计入` : '';
+}
+
+/** 成本单元格:有价格未知的记录时带 + 后缀与 title 说明,否则与 fmtUsd 相同。 */
+function fmtUsdWithUnknown(agg) {
+  const note = unknownCostNote(agg);
+  if (!note) return fmtUsd(agg.estimatedCostUsd);
+  return `<span title="${escapeHtml(note)}">${fmtUsd(agg.estimatedCostUsd)}${agg.estimatedCostUsd != null ? '+' : ''}</span>`;
+}
+
 function usageSourceLabel(source, confidence) {
   if (source === 'official') return confidence === 'official' ? tr('官方 Analytics') : tr('官方');
   return tr('本地日志');
@@ -3190,6 +3204,8 @@ function renderUsage(report) {
     return;
   }
   const totals = report.totals;
+  const unknownNote = unknownCostNote(totals);
+  const costLabel = unknownNote ? tr`估算成本(另有 ${fmtTokens(totals.costUnknownTokens)} tokens 价格未知)` : tr('估算成本');
   const sourceHtml = report.sources.map((source) => `
     <span class="source-chip source-${escapeHtml(source.source)}">
       ${escapeHtml(usageSourceLabel(source.source, source.confidence))}
@@ -3207,7 +3223,7 @@ function renderUsage(report) {
       <td>${fmtTokens(model.outputTokens)}</td>
       <td>${fmtTokens(model.reasoningOutputTokens)}</td>
       <td>${fmtTokens(model.totalTokens)}</td>
-      <td>${fmtUsd(model.estimatedCostUsd)}</td>
+      <td>${fmtUsdWithUnknown(model)}</td>
       <td><span class="source-label">${escapeHtml(usageSourceLabel(model.source, model.confidence))}</span></td>
     </tr>
   `).join('');
@@ -3224,7 +3240,7 @@ function renderUsage(report) {
       <div class="usage-metric"><span>${tr('总 token')}</span><strong>${fmtTokens(totals.totalTokens)}</strong></div>
       <div class="usage-metric"><span>Input</span><strong>${fmtTokens(totals.inputTokens)}</strong></div>
       <div class="usage-metric"><span>Output</span><strong>${fmtTokens(totals.outputTokens)}</strong></div>
-      <div class="usage-metric"><span>${tr('估算成本')}</span><strong>${fmtUsd(totals.estimatedCostUsd)}</strong></div>
+      <div class="usage-metric"><span>${costLabel}</span><strong${unknownNote ? ` title="${escapeHtml(unknownNote)}"` : ''}>${fmtUsd(totals.estimatedCostUsd)}${unknownNote && totals.estimatedCostUsd != null ? '+' : ''}</strong></div>
       <div class="usage-sources">${sourceHtml}</div>
     </div>
     <div class="usage-grid">

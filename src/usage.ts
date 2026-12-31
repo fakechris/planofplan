@@ -1024,6 +1024,8 @@ function aggregateKey(
     totalTokens: 0,
     billableTokens: null,
     estimatedCostUsd: null,
+    costUnknownRecords: 0,
+    costUnknownTokens: 0,
     source: fields.source,
     confidence: fields.confidence,
     lastFetchedAt: null,
@@ -1037,6 +1039,12 @@ function aggregateKey(
     aggregate.totalTokens += item.totalTokens;
     if (item.billableTokens != null) aggregate.billableTokens = (aggregate.billableTokens ?? 0) + item.billableTokens;
     if (item.estimatedCostUsd != null) aggregate.estimatedCostUsd = (aggregate.estimatedCostUsd ?? 0) + item.estimatedCostUsd;
+    else {
+      // 无价记录(模型不在价格表里)不进美元合计,单独计数:合计是有价部分的下界,
+      // 这一片必须可见,不能让合计读起来像完整的数字(INV-3954)。
+      aggregate.costUnknownRecords += 1;
+      aggregate.costUnknownTokens += item.totalTokens;
+    }
     aggregate.lastFetchedAt = Math.max(aggregate.lastFetchedAt ?? 0, item.fetchedAt ?? 0) || null;
   }
   return aggregate;
@@ -1093,6 +1101,7 @@ function buildPlanUsageSummary(records: UsageRecord[]): PlanUsageSummary[] {
       const rawCost = bucket.reduce((sum, record) => sum + (record.estimatedCostUsd ?? 0), 0);
       // 累计 USD 截到两位小数，避免 0.39999… 之类浮点尾巴漏到 UI
       const cost = hasCost ? Math.round(rawCost * 100) / 100 : null;
+      const unknownCost = bucket.filter((record) => record.estimatedCostUsd == null);
       const projects = new Map<string, { totalTokens: number; cost: number }>();
       for (const record of bucket) {
         if (!record.project) continue;
@@ -1124,6 +1133,8 @@ function buildPlanUsageSummary(records: UsageRecord[]): PlanUsageSummary[] {
         plan,
         totalTokens: bucket.reduce((sum, record) => sum + record.totalTokens, 0),
         estimatedCostUsd: hasCost ? cost : null,
+        costUnknownRecords: unknownCost.length,
+        costUnknownTokens: unknownCost.reduce((sum, record) => sum + record.totalTokens, 0),
         topModels: [...models.entries()]
           .map(([model, totalTokens]) => ({ model, totalTokens }))
           .sort((a, b) => b.totalTokens - a.totalTokens)
@@ -1206,6 +1217,8 @@ export function buildUsageReport(
       totalTokens: totals.totalTokens,
       billableTokens: totals.billableTokens,
       estimatedCostUsd: totals.estimatedCostUsd,
+      costUnknownRecords: totals.costUnknownRecords,
+      costUnknownTokens: totals.costUnknownTokens,
     },
     daily: aggregateEntries(daily, (key) => ({ day: key, provider: 'all', model: 'all' }))
       .sort((a, b) => (b.day ?? '').localeCompare(a.day ?? '')),
