@@ -21,7 +21,7 @@ import { Database } from 'bun:sqlite';
 import type { Store } from './db.ts';
 import { buildWorkGraph } from './graph.ts';
 import { repoRefOf, sessionProjectNames } from './repos.ts';
-import { attachRepos, extractSessionRepos, touchReposFromRefs, TOUCH_BYTES } from './session-repos.ts';
+import { attachRepos, extractSessionRepos, TOUCH_BYTES } from './session-repos.ts';
 import { messagesFromRecord, messagesFromZcodeDb, isClaudeMetaRecord, isClaudeCompactSummary, isCodexMetaUserText, MESSAGE_PARSER_VERSION } from './transcript.ts';
 import { touchesFromRecord } from './file-touches.ts';
 import { indexAgentMemories, memoryCitesFromRecord, mergeMemoryCite } from './agent-memory.ts';
@@ -58,6 +58,7 @@ import type { AgentMemoryCite, SessionCommit, SessionIndexState, SessionList, Se
 import { extractAntigravitySession, antigravityTranscriptPath } from './antigravity-session.ts';
 import { extractOpencodeDb, touchesFromOpencodeDb } from './opencode-session.ts';
 import { extractOpencodeSessionStreaming } from './opencode-index.ts';
+import { touchReposFromRefs } from './session-repos.ts';
 import {
   extractAmpThread,
   messagesFromAmpThread,
