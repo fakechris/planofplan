@@ -264,6 +264,10 @@ security find-identity -v -p codesigning | grep 'Lumen Local Codesign'
 然后只需把首次稳定签名生成的 `/Applications/planofplan.app` 加入 Full Disk Access；
 以后用同一身份重建不会重复要求授权。
 
+以上是本机签名、本机安装的口径（`spctl` 对它的评估是 rejected）。Developer ID 签名、公证与
+分发包的发布清单（M6 首次签名构建时逐项勾验）：
+[`docs/macos-release-checklist.md`](docs/macos-release-checklist.md)。
+
 Chrome、Comet、Dia 等 Chromium 浏览器首次读取可能弹出对应的 macOS Safe Storage
 Keychain 授权；Safari Cookie 由原生 app 读取。首次检测到 Safari cookie 文件被系统保护时，
 app 会自动打开“完全磁盘访问权限”设置页并持续检测授权结果，授权后自动重试 Kimi，
