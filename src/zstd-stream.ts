@@ -29,6 +29,7 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { zstdDecompressSync } from 'node:zlib';
 import { forEachJsonlLine } from './jsonl-stream.ts';
+import { wholeMtimeMs } from './mtime.ts';
 
 const ZSTD_MAGIC = Buffer.from([0x28, 0xb5, 0x2f, 0xfd]);
 /** 帧头大小不超过它就留在进程内解压;更大的解到临时文件。 */
@@ -193,7 +194,7 @@ function removeStaleSpillDirectories(base: string): void {
     if (!name.startsWith(SPILL_PREFIX)) continue;
     const dir = join(base, name);
     try {
-      if (statSync(dir).mtimeMs < cutoff) rmSync(dir, { recursive: true, force: true });
+      if (wholeMtimeMs(statSync(dir)) < cutoff) rmSync(dir, { recursive: true, force: true });
     } catch {
       /* someone else's or already gone */
     }
