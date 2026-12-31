@@ -213,18 +213,41 @@ export function splitCachedInput(usage: NumericUsage): NumericUsage {
   return { ...usage, inputTokens: usage.inputTokens - overlap };
 }
 
+/** 价格来源(INV-3955):与 costFor 同一条回退链——快照 → 家族兜底 → null。 */
+export type PriceSource = 'snapshot' | 'family';
+
+type PriceSourceOf = (model: string) => PriceSource | null;
+
+function priceWithSourceFor(
+  model: string,
+  path?: string,
+): { price: NonNullable<ReturnType<typeof modelPriceFor>>; source: PriceSource } | null {
+  // 回退链:价格快照(可刷新的数据文件,新模型不再等代码更新) → 家族正则 → null。
+  // 两套价格同为 USD/MTok;快照条目来自 LiteLLM(缺 cache 价的字段按 0 计)。
+  const snapshotPrice = modelPriceFor(model, path);
+  if (snapshotPrice) return { price: snapshotPrice, source: 'snapshot' };
+  const family = MODEL_PRICE_FAMILIES.find((f) => f.match.test(model.toLowerCase()));
+  return family
+    ? { price: { input: family.input, cached: family.cached, cacheCreation: family.cacheCreation, output: family.output }, source: 'family' }
+    : null;
+}
+
+/**
+ * 模型价的来源:快照 / 家族兜底 / null(两者都没有)。记录上只存派生出来的美元,
+ * 不存它来自哪一层,所以聚合时按模型名和当前价格表重算(INV-3955)。path 只供测试
+ * 指定快照文件,默认用 home 下的那份。
+ */
+export function priceSourceFor(model: string, path?: string): PriceSource | null {
+  return priceWithSourceFor(model, path)?.source ?? null;
+}
+
 function costFor(
   model: string,
   usage: Pick<NumericUsage, 'inputTokens' | 'cachedInputTokens' | 'cacheCreationInputTokens' | 'outputTokens'>,
 ): number | null {
-  const normalized = model.toLowerCase();
-  // 回退链:价格快照(可刷新的数据文件,新模型不再等代码更新) → 家族正则 → null。
-  // 两套价格同为 USD/MTok;快照条目来自 LiteLLM(缺 cache 价的字段按 0 计)。
-  const price = modelPriceFor(model) ?? (() => {
-    const family = MODEL_PRICE_FAMILIES.find((f) => f.match.test(normalized));
-    return family ? { input: family.input, cached: family.cached, cacheCreation: family.cacheCreation, output: family.output } : null;
-  })();
-  if (!price) return null;
+  const priced = priceWithSourceFor(model);
+  if (!priced) return null;
+  const price = priced.price;
   // 存储口径统一后 inputTokens 已是非缓存输入(OpenAI 语义在入库前
   // splitCachedInput 拆开,Anthropic 语义天然不含),直接计价
   return (
@@ -1005,10 +1028,13 @@ export function scanClaudeLogs(
   return [...byMessage.values()].sort((a, b) => a.timestamp - b.timestamp);
 }
 
+const EMPTY_SET: ReadonlySet<UsageRecord> = new Set();
+
 function aggregateKey(
   records: UsageRecord[],
   key: string,
   fields: { day?: string; provider?: string; model?: string; source?: UsageSource; confidence?: UsageConfidence } = {},
+  familyPriced: ReadonlySet<UsageRecord> = EMPTY_SET,
 ): UsageAggregate {
   const aggregate: UsageAggregate = {
     key,
@@ -1026,6 +1052,9 @@ function aggregateKey(
     estimatedCostUsd: null,
     costUnknownRecords: 0,
     costUnknownTokens: 0,
+    costFamilyRecords: 0,
+    costFamilyTokens: 0,
+    costFamilyUsd: null,
     source: fields.source,
     confidence: fields.confidence,
     lastFetchedAt: null,
@@ -1038,8 +1067,16 @@ function aggregateKey(
     aggregate.reasoningOutputTokens += item.reasoningOutputTokens;
     aggregate.totalTokens += item.totalTokens;
     if (item.billableTokens != null) aggregate.billableTokens = (aggregate.billableTokens ?? 0) + item.billableTokens;
-    if (item.estimatedCostUsd != null) aggregate.estimatedCostUsd = (aggregate.estimatedCostUsd ?? 0) + item.estimatedCostUsd;
-    else {
+    if (item.estimatedCostUsd != null) {
+      aggregate.estimatedCostUsd = (aggregate.estimatedCostUsd ?? 0) + item.estimatedCostUsd;
+      // 有价记录再按来源分一层:家族兜底价是手写估算,与快照价混在一个数里看不出来
+      // (INV-3955)。来源在分桶前按模型名判好(familyPriced),这里只查成员。
+      if (familyPriced.has(item)) {
+        aggregate.costFamilyRecords += 1;
+        aggregate.costFamilyTokens += item.totalTokens;
+        aggregate.costFamilyUsd = (aggregate.costFamilyUsd ?? 0) + item.estimatedCostUsd;
+      }
+    } else {
       // 无价记录(模型不在价格表里)不进美元合计,单独计数:合计是有价部分的下界,
       // 这一片必须可见,不能让合计读起来像完整的数字(INV-3954)。
       aggregate.costUnknownRecords += 1;
@@ -1082,7 +1119,7 @@ export function usagePlanFor(provider: string, model: string): string | null {
   return null;
 }
 
-function buildPlanUsageSummary(records: UsageRecord[]): PlanUsageSummary[] {
+function buildPlanUsageSummary(records: UsageRecord[], familyPriced: ReadonlySet<UsageRecord>): PlanUsageSummary[] {
   const byPlan = new Map<string, UsageRecord[]>();
   for (const record of records) {
     const plan = usagePlanFor(record.provider, record.model);
@@ -1101,7 +1138,22 @@ function buildPlanUsageSummary(records: UsageRecord[]): PlanUsageSummary[] {
       const rawCost = bucket.reduce((sum, record) => sum + (record.estimatedCostUsd ?? 0), 0);
       // 累计 USD 截到两位小数，避免 0.39999… 之类浮点尾巴漏到 UI
       const cost = hasCost ? Math.round(rawCost * 100) / 100 : null;
-      const unknownCost = bucket.filter((record) => record.estimatedCostUsd == null);
+      // 无价部分(INV-3954)与家族兜底价那一层(INV-3955)一趟算完,口径与 aggregateKey 相同
+      let unknownRecords = 0;
+      let unknownTokens = 0;
+      let familyRecords = 0;
+      let familyTokens = 0;
+      let familyUsd = 0;
+      for (const record of bucket) {
+        if (record.estimatedCostUsd == null) {
+          unknownRecords += 1;
+          unknownTokens += record.totalTokens;
+        } else if (familyPriced.has(record)) {
+          familyRecords += 1;
+          familyTokens += record.totalTokens;
+          familyUsd += record.estimatedCostUsd;
+        }
+      }
       const projects = new Map<string, { totalTokens: number; cost: number }>();
       for (const record of bucket) {
         if (!record.project) continue;
@@ -1133,8 +1185,11 @@ function buildPlanUsageSummary(records: UsageRecord[]): PlanUsageSummary[] {
         plan,
         totalTokens: bucket.reduce((sum, record) => sum + record.totalTokens, 0),
         estimatedCostUsd: hasCost ? cost : null,
-        costUnknownRecords: unknownCost.length,
-        costUnknownTokens: unknownCost.reduce((sum, record) => sum + record.totalTokens, 0),
+        costUnknownRecords: unknownRecords,
+        costUnknownTokens: unknownTokens,
+        costFamilyRecords: familyRecords,
+        costFamilyTokens: familyTokens,
+        costFamilyUsd: familyRecords > 0 ? familyUsd : null,
         topModels: [...models.entries()]
           .map(([model, totalTokens]) => ({ model, totalTokens }))
           .sort((a, b) => b.totalTokens - a.totalTokens)
@@ -1165,10 +1220,10 @@ function buildPlanUsageSummary(records: UsageRecord[]): PlanUsageSummary[] {
 
 export function buildUsageReport(
   input: UsageRecord[],
-  options: { since: number; until: number; generatedAt?: number },
+  /** priceSourceOf 只供测试替换价格来源判定;默认按模型名和 home 下的价格表重算(INV-3955)。 */
+  options: { since: number; until: number; generatedAt?: number; priceSourceOf?: PriceSourceOf },
 ): UsageReport {
   const records = input.filter((record) => inRange(record.timestamp, options.since, options.until));
-  const totals = aggregateKey(records, 'totals');
   const daily = new Map<string, UsageRecord[]>();
   const models = new Map<string, UsageRecord[]>();
   const providers = new Map<string, UsageRecord[]>();
@@ -1178,7 +1233,21 @@ export function buildUsageReport(
     if (bucket) bucket.push(record);
     else map.set(key, [record]);
   };
+  // 价格来源(INV-3955):每个模型名只判一次;判出来自家族兜底价的有价记录记进 Set,
+  // 聚合循环里只查成员、不调函数。两者都没有却带显式美元的记录(官方来源自带的金额)
+  // 不进任何一层。顺路做在分桶循环里,不再单独遍一遍。
+  const priceSourceOf = options.priceSourceOf ?? priceSourceFor;
+  const sourceByModel = new Map<string, PriceSource | null>();
+  const familyPriced = new Set<UsageRecord>();
   for (const record of records) {
+    if (record.estimatedCostUsd != null) {
+      let source = sourceByModel.get(record.model);
+      if (source === undefined) {
+        source = priceSourceOf(record.model);
+        sourceByModel.set(record.model, source);
+      }
+      if (source === 'family') familyPriced.add(record);
+    }
     const dailyKey = record.day;
     append(daily, dailyKey, record);
     const modelKey = `${record.provider}:${record.model}:${record.source}:${record.confidence}`;
@@ -1188,6 +1257,7 @@ export function buildUsageReport(
     const sourceKey = `${record.source}:${record.confidence}`;
     append(sources, sourceKey, record);
   }
+  const totals = aggregateKey(records, 'totals', {}, familyPriced);
   const aggregateEntries = (
     map: Map<string, UsageRecord[]>,
     makeFields: (key: string) => {
@@ -1198,13 +1268,13 @@ export function buildUsageReport(
       confidence?: UsageConfidence;
     },
   ): UsageAggregate[] => [...map.entries()]
-    .map(([key, value]) => aggregateKey(value, key, makeFields(key)))
+    .map(([key, value]) => aggregateKey(value, key, makeFields(key), familyPriced))
     .sort(sortAggregates);
 
   return {
     generatedAt: options.generatedAt ?? Date.now(),
     since: options.since,
-    byPlan: buildPlanUsageSummary(records),
+    byPlan: buildPlanUsageSummary(records, familyPriced),
     until: options.until,
     recordCount: records.length,
     totals: {
@@ -1219,6 +1289,9 @@ export function buildUsageReport(
       estimatedCostUsd: totals.estimatedCostUsd,
       costUnknownRecords: totals.costUnknownRecords,
       costUnknownTokens: totals.costUnknownTokens,
+      costFamilyRecords: totals.costFamilyRecords,
+      costFamilyTokens: totals.costFamilyTokens,
+      costFamilyUsd: totals.costFamilyUsd,
     },
     daily: aggregateEntries(daily, (key) => ({ day: key, provider: 'all', model: 'all' }))
       .sort((a, b) => (b.day ?? '').localeCompare(a.day ?? '')),
@@ -1242,7 +1315,7 @@ export function buildUsageReport(
     sources: [...sources.entries()]
       .map(([key, value]) => {
         const [source, confidence] = key.split(':') as [UsageSource, UsageConfidence];
-        const aggregate = aggregateKey(value, key);
+        const aggregate = aggregateKey(value, key, {}, familyPriced);
         return {
           source,
           confidence,

@@ -643,6 +643,11 @@ export interface UsageAggregate {
    *  要单独披露,否则合计读起来像完整的数字(INV-3954)。 */
   costUnknownRecords: number;
   costUnknownTokens: number;
+  /** 有价美元里来自家族兜底价(MODEL_PRICE_FAMILIES)的那一层:记录数、token 数与美元;
+   *  其余美元来自 LiteLLM 快照。来源按模型名和当前价格表重算,记录上不存(INV-3955)。 */
+  costFamilyRecords: number;
+  costFamilyTokens: number;
+  costFamilyUsd: number | null;
   source?: UsageSource;
   confidence?: UsageConfidence;
   lastFetchedAt?: number | null;
@@ -679,6 +684,10 @@ export interface PlanUsageSummary {
   /** 与 UsageAggregate 同义:估算成本为 null 的记录数与 token 数(INV-3954)。 */
   costUnknownRecords: number;
   costUnknownTokens: number;
+  /** 与 UsageAggregate 同义:美元里来自家族兜底价的那一层(INV-3955)。 */
+  costFamilyRecords: number;
+  costFamilyTokens: number;
+  costFamilyUsd: number | null;
   topModels: Array<{ model: string; totalTokens: number }>;
   topProjects: Array<{ project: string; totalTokens: number; estimatedCostUsd: number | null }>;
   /** 最近活跃会话（dsh 深链跳转用）；url 仅对有跳转目标的 provider 生成。 */

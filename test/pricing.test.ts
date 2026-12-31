@@ -9,6 +9,7 @@ import {
   snapshotFromLiteLLM,
   type PricingSnapshot,
 } from '../src/pricing.ts';
+import { priceSourceFor } from '../src/usage.ts';
 
 function tempFile(name: string): string {
   return join(mkdtempSync(join(tmpdir(), 'pop-pricing-')), name);
@@ -86,5 +87,30 @@ describe('refresh 落盘', () => {
     expect(fail.error).toBe('HTTP 503');
     expect(loadPricingSnapshot(failPath)).toBeNull();
     rmSync(dirname(path), { recursive: true, force: true });
+  });
+});
+
+describe('价格来源与 costFor 共用回退链 (INV-3955)', () => {
+  test('快照命中 → snapshot;快照缺、家族正则命中 → family;两者都没有 → null', async () => {
+    const dir = mkdtempSync(join(tmpdir(), 'pop-pricing-origin-'));
+    try {
+      const path = join(dir, 'pricing-snapshot.json');
+      const result = await refreshPricingSnapshot('https://example.test/prices', async () => ({
+        ok: true, status: 200,
+        json: async () => ({
+          'zz-snapshot-only-model': { input_cost_per_token: 0.000001, output_cost_per_token: 0.000002 },
+          'kimi-snap-model': { input_cost_per_token: 0.000001, output_cost_per_token: 0.000002 },
+        }),
+      }), path);
+      expect(result.ok).toBe(true);
+      expect(priceSourceFor('zz-snapshot-only-model', path)).toBe('snapshot');
+      expect(priceSourceFor('provider/ZZ-Snapshot-Only-Model', path)).toBe('snapshot'); // 与快照匹配同一套归一化
+      expect(priceSourceFor('kimi-snap-model', path)).toBe('snapshot'); // 快照里有、家族正则也命中:快照优先
+      expect(priceSourceFor('kimi-k2-fallback', path)).toBe('family');
+      expect(priceSourceFor('gpt-6.1-sol', path)).toBe('family');
+      expect(priceSourceFor('mystery-model', path)).toBeNull();
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
   });
 });

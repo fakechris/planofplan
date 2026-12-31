@@ -272,7 +272,7 @@ describe('配额历史折线（INV-3564）', () => {
   });
 });
 
-describe('Token 页披露无价部分（INV-3954）', () => {
+describe('Token 页披露无价部分与价格来源（INV-3954 / INV-3955）', () => {
   const slice = (from: string, to: string) => appJs.slice(appJs.indexOf(from), appJs.indexOf(to));
   const enJs = readFileSync(new URL('../web/i18n-en.js', import.meta.url), 'utf8');
   const i18nJs = readFileSync(new URL('../web/i18n.js', import.meta.url), 'utf8');
@@ -329,5 +329,25 @@ describe('Token 页披露无价部分（INV-3954）', () => {
     expect(priced).toContain('<td>$12.00</td>');
     expect(priced).not.toContain('title="另有');
     expect(priced).not.toContain('+</strong>');
+  });
+
+  test('美元里有家族兜底价时:合计与模型行带 ~ 后缀与说明,与无价标记并存 (INV-3955)', () => {
+    const totals = {
+      estimatedCostUsd: 405.22, costFamilyRecords: 1_200, costFamilyTokens: 9_000_000, costFamilyUsd: 75.8,
+      costUnknownRecords: 57_828, costUnknownTokens: 8_330_000_000,
+    };
+    const fallbackRow = { ...row('c', 'kimi-k2-fallback', 500, 0.5, 0, 0), costFamilyRecords: 1, costFamilyTokens: 500, costFamilyUsd: 0.5 };
+    const zh = render({ ...report(totals), models: [row('b', 'gpt-6.1-sol', 2000, 1.5, 0, 0), fallbackRow] }, 'zh');
+    expect(zh).toContain('<span>估算成本(其中 $75.80 按家族兜底价)(另有 8.33B tokens 价格未知)</span><strong title="其中 $75.80 按家族兜底价估算,模型不在 LiteLLM 快照里; 另有 8.33B tokens(57,828 行)价格未知,未计入">$405.22~+</strong>');
+    // 快照价的行不加任何标记;兜底价的行带 ~ 与说明
+    expect(zh).toContain('<td>$1.50</td>');
+    expect(zh).toContain('<td><span title="其中 $0.50 按家族兜底价估算,模型不在 LiteLLM 快照里">$0.50~</span></td>');
+    const en = render({ ...report(totals), models: [fallbackRow] }, 'en');
+    expect(en).toContain('<span>Estimated cost ($75.80 from family fallback prices) (8.33B tokens with unknown price)</span><strong title="$75.80 of this is estimated from family fallback prices; the model is not in the LiteLLM snapshot; 8.33B tokens (57,828 rows) have no known price and are not included">$405.22~+</strong>');
+  });
+
+  test('只有家族兜底价、没有无价记录:只出现 ~ 与兜底说明', () => {
+    const html = render(report({ estimatedCostUsd: 2, costFamilyRecords: 1, costFamilyTokens: 500, costFamilyUsd: 1, costUnknownRecords: 0, costUnknownTokens: 0 }), 'zh');
+    expect(html).toContain('<span>估算成本(其中 $1.00 按家族兜底价)</span><strong title="其中 $1.00 按家族兜底价估算,模型不在 LiteLLM 快照里">$2.00~</strong>');
   });
 });

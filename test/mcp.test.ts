@@ -2,6 +2,7 @@ import { describe, expect, test } from 'bun:test';
 import { createServer } from '../src/server.ts';
 import { openMemoryDb } from '../src/db.ts';
 import { DEFAULT_PLANS } from '../src/config.ts';
+import { refreshPricingSnapshot } from '../src/pricing.ts';
 import type { RequirementRecord, SessionMessageRow, UsageRecord } from '../src/types.ts';
 
 const scheduler = {
@@ -95,6 +96,15 @@ async function callTool(server: ReturnType<typeof app>, name: string, args: Reco
   return (result?.content ?? []).map((block) => block.text).join('\n');
 }
 
+/** 往测试 home 写一份只含一个模型的快照(名字别的用例不用),让"快照价 / 家族兜底价 / 无价"三条分支在测试里都走得通。 */
+async function writeSnapshot() {
+  const result = await refreshPricingSnapshot('https://example.test/prices', async () => ({
+    ok: true, status: 200,
+    json: async () => ({ 'snap-model-a': { input_cost_per_token: 0.000001, output_cost_per_token: 0.000002 } }),
+  }));
+  expect(result.ok).toBe(true);
+}
+
 describe('mcp handshake', () => {
   test('initialize 回显协议版本并声明 tools 能力', async () => {
     const body = await rpc(app(), 'initialize', { protocolVersion: '2025-06-18', capabilities: {}, clientInfo: { name: 't', version: '0' } });
@@ -185,20 +195,22 @@ describe('mcp tools', () => {
       store.upsertUsageRecords(records);
       return callTool(createServer(store, scheduler as never, { port: 9291, plans: DEFAULT_PLANS }), 'usage_summary', { days: 7 });
     };
+    // 有价记录用快照价模型(写进测试 home 的快照):价格来源那一行(INV-3955)不会出现,这里只测无价说明行
+    await writeSnapshot();
     const today = new Date(NOW).toISOString().slice(5, 10);
     // 没有无价记录:与加说明行之前逐字相同
-    expect(await summary([usage('p1', 'codex', 'gpt-6.1-sol', 1000, 1.5)]))
+    expect(await summary([usage('p1', 'codex', 'snap-model-a', 1000, 1.5)]))
       .toBe([
         'Token usage, last 7 days (本地日志估算,非账单):',
         'total 1.0K tokens (input 1.0K · cache read 0 · cache write 0 · output 0 · reasoning 0)',
         'estimated cost: $1.50',
         'by provider: codex 1.0K',
         `by day: ${today} 1.0K`,
-        'top models: gpt-6.1-sol 1.0K',
+        'top models: snap-model-a 1.0K',
       ].join('\n'));
     // 混合:成本行之后多一行,写明未计价的 token 数与记录数
     const mixed = await summary([
-      usage('p1', 'codex', 'gpt-6.1-sol', 1000, 1.5),
+      usage('p1', 'codex', 'snap-model-a', 1000, 1.5),
       usage('u1', 'codex', 'gpt-6.3-astra', 8_000_000_000, null),
       usage('u2', 'codex', 'codex-auto-review', 500, null),
     ]);
@@ -207,6 +219,35 @@ describe('mcp tools', () => {
     const unknown = await summary([usage('u1', 'codex', 'gpt-6.3-astra', 8_000_000_000, null)]);
     expect(unknown.split('\n').some((line) => line.startsWith('estimated cost:'))).toBeFalse();
     expect(unknown).toContain('\nunpriced: 8.00B tokens (1 row) have no known price and are not included in the estimated cost\n');
+  });
+
+  test('usage_summary 有家族兜底价时多一行价格来源,全部来自快照时输出逐字不变 (INV-3955)', async () => {
+    const usage = (id: string, provider: string, model: string, totalTokens: number, estimatedCostUsd: number): UsageRecord => ({
+      id, day: new Date(NOW).toISOString().slice(0, 10), timestamp: NOW - 60_000, provider, model,
+      inputTokens: totalTokens, cachedInputTokens: 0, cacheCreationInputTokens: 0, outputTokens: 0,
+      reasoningOutputTokens: 0, totalTokens, billableTokens: null, estimatedCostUsd,
+      source: 'local', confidence: 'measured', fetchedAt: undefined,
+    });
+    const summary = (records: UsageRecord[]) => {
+      const store = openMemoryDb();
+      store.upsertUsageRecords(records);
+      return callTool(createServer(store, scheduler as never, { port: 9291, plans: DEFAULT_PLANS }), 'usage_summary', { days: 7 });
+    };
+    await writeSnapshot();
+    // 全部来自快照:没有价格来源这一行
+    const snapshotOnly = await summary([usage('p1', 'codex', 'snap-model-a', 1000, 1.5)]);
+    expect(snapshotOnly).not.toContain('price origin');
+    expect(snapshotOnly).toContain('estimated cost: $1.50\nby provider: codex 1.0K');
+    // 合计里有家族兜底价:成本行之后多一行,写明美元与占比
+    const mixed = await summary([
+      usage('p1', 'codex', 'snap-model-a', 1000, 1.5),
+      usage('f1', 'codex', 'kimi-k2-fallback', 500, 0.5),
+    ]);
+    expect(mixed).toContain('estimated cost: $2.00\nprice origin: $0.50 (25.0%) of the estimated cost comes from family fallback prices, not the LiteLLM snapshot\n');
+    // 两者都没有的模型带着显式美元:不算兜底,不加这一行
+    const explicit = await summary([usage('p1', 'codex', 'snap-model-a', 1000, 1.5), usage('o1', 'factory', 'all', 100, 7)]);
+    expect(explicit).not.toContain('price origin');
+    expect(explicit).toContain('estimated cost: $8.50\n');
   });
 
   test('session_search 命中消息正文 FTS', async () => {
