@@ -173,6 +173,42 @@ describe('mcp tools', () => {
     expect(text).toContain('claude');
   });
 
+  test('usage_summary 有无价记录时多一行说明,全部有价时输出逐字不变 (INV-3954)', async () => {
+    const usage = (id: string, provider: string, model: string, totalTokens: number, estimatedCostUsd: number | null): UsageRecord => ({
+      id, day: new Date(NOW).toISOString().slice(0, 10), timestamp: NOW - 60_000, provider, model,
+      inputTokens: totalTokens, cachedInputTokens: 0, cacheCreationInputTokens: 0, outputTokens: 0,
+      reasoningOutputTokens: 0, totalTokens, billableTokens: null, estimatedCostUsd,
+      source: 'local', confidence: 'measured', fetchedAt: undefined,
+    });
+    const summary = (records: UsageRecord[]) => {
+      const store = openMemoryDb();
+      store.upsertUsageRecords(records);
+      return callTool(createServer(store, scheduler as never, { port: 9291, plans: DEFAULT_PLANS }), 'usage_summary', { days: 7 });
+    };
+    const today = new Date(NOW).toISOString().slice(5, 10);
+    // 没有无价记录:与加说明行之前逐字相同
+    expect(await summary([usage('p1', 'codex', 'gpt-6.1-sol', 1000, 1.5)]))
+      .toBe([
+        'Token usage, last 7 days (本地日志估算,非账单):',
+        'total 1.0K tokens (input 1.0K · cache read 0 · cache write 0 · output 0 · reasoning 0)',
+        'estimated cost: $1.50',
+        'by provider: codex 1.0K',
+        `by day: ${today} 1.0K`,
+        'top models: gpt-6.1-sol 1.0K',
+      ].join('\n'));
+    // 混合:成本行之后多一行,写明未计价的 token 数与记录数
+    const mixed = await summary([
+      usage('p1', 'codex', 'gpt-6.1-sol', 1000, 1.5),
+      usage('u1', 'codex', 'gpt-6.3-astra', 8_000_000_000, null),
+      usage('u2', 'codex', 'codex-auto-review', 500, null),
+    ]);
+    expect(mixed).toContain('estimated cost: $1.50\nunpriced: 8.00B tokens (2 rows) have no known price and are not included in the estimated cost\n');
+    // 全部无价:没有成本行,说明行仍在
+    const unknown = await summary([usage('u1', 'codex', 'gpt-6.3-astra', 8_000_000_000, null)]);
+    expect(unknown.split('\n').some((line) => line.startsWith('estimated cost:'))).toBeFalse();
+    expect(unknown).toContain('\nunpriced: 8.00B tokens (1 row) have no known price and are not included in the estimated cost\n');
+  });
+
   test('session_search 命中消息正文 FTS', async () => {
     const text = await callTool(app(), 'session_search', { q: '幂等化改造' });
     expect(text).toContain('claude:s1');

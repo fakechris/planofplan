@@ -645,6 +645,8 @@ const EN_TEXT = {
     '{0} Choose Scan local logs to read Codex, Claude, ZCode, Kimi CLI, Grok CLI and DSH. Official analytics need the matching admin or API key.',
   '总 token': 'Total tokens',
   '估算成本': 'Estimated cost',
+  '估算成本(另有 {0} tokens 价格未知)': 'Estimated cost ({0} tokens with unknown price)',
+  '另有 {0} tokens({1} 行)价格未知,未计入': '{0} tokens ({1} {1|row|rows}) have no known price and are not included',
   '{0} · 按本地日期': '{0} · by local date',
   '暂无日数据': 'No daily data yet',
   '{0} 个模型 · 全部显示': '{0} {0|model|models} · all shown',

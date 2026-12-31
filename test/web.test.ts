@@ -271,3 +271,63 @@ describe('配额历史折线（INV-3564）', () => {
     expect(appJs).toContain('均值 ${fmtQuotaPercent(point[1])} · ${fmtQuotaPercent(point[2])}–${fmtQuotaPercent(point[3])}');
   });
 });
+
+describe('Token 页披露无价部分（INV-3954）', () => {
+  const slice = (from: string, to: string) => appJs.slice(appJs.indexOf(from), appJs.indexOf(to));
+  const enJs = readFileSync(new URL('../web/i18n-en.js', import.meta.url), 'utf8');
+  const i18nJs = readFileSync(new URL('../web/i18n.js', import.meta.url), 'utf8');
+
+  /** 用页面自己的 tr 与渲染函数渲染一份报表:只替换 document 与算时间差的 fmtAgo。 */
+  const render = (report: Record<string, unknown>, lang: 'en' | 'zh'): string => new Function('localStorage', `
+    const el = { innerHTML: '' };
+    const document = { getElementById: (id) => (id === 'usageReport' ? el : null), documentElement: { lang: '', dataset: {} } };
+    ${enJs.replace("'use strict';", '')}
+    ${i18nJs.replace("'use strict';", '')}
+    ${slice('function groupedNumber(', '// /plans 拖拽排序')}
+    ${slice('function escapeHtml(', '/** 限流冷却')}
+    const fmtAgo = () => '';
+    ${slice('function fmtTokens(', 'function renderSummary(')}
+    renderUsage(${JSON.stringify(report)});
+    return el.innerHTML;
+  `)({ getItem: () => lang, setItem: () => {} });
+
+  const row = (key: string, model: string, totalTokens: number, estimatedCostUsd: number | null, costUnknownRecords: number, costUnknownTokens: number) => ({
+    key, provider: 'codex', model, recordCount: 1, inputTokens: 0, cachedInputTokens: 0, cacheCreationInputTokens: 0,
+    outputTokens: 0, reasoningOutputTokens: 0, totalTokens, billableTokens: null, estimatedCostUsd,
+    costUnknownRecords, costUnknownTokens, source: 'local', confidence: 'measured',
+  });
+  const report = (totals: Record<string, unknown>): Record<string, unknown> => ({
+    generatedAt: 1, since: 1, until: 2, recordCount: 3, sources: [], daily: [], providers: [], byPlan: [],
+    totals: {
+      recordCount: 3, inputTokens: 10, cachedInputTokens: 0, cacheCreationInputTokens: 0, outputTokens: 5,
+      reasoningOutputTokens: 0, totalTokens: 15, billableTokens: null, ...totals,
+    },
+    models: [
+      row('a', 'gpt-6.3-astra', 1000, null, 1, 1000),
+      row('b', 'gpt-6.1-sol', 2000, 0.5, 1, 500),
+    ],
+  });
+
+  test('有无价记录:合计带 + 后缀与括注,模型行带 title 说明;没有时页面与之前逐字相同', () => {
+    const zh = render(report({ estimatedCostUsd: 405.22, costUnknownRecords: 57_828, costUnknownTokens: 8_330_000_000 }), 'zh');
+    expect(zh).toContain('<span>估算成本(另有 8.33B tokens 价格未知)</span><strong title="另有 8.33B tokens(57,828 行)价格未知,未计入">$405.22+</strong>');
+    expect(zh).toContain('<span title="另有 1.0K tokens(1 行)价格未知,未计入">--</span>');
+    expect(zh).toContain('<span title="另有 500 tokens(1 行)价格未知,未计入">$0.50+</span>');
+    const en = render(report({ estimatedCostUsd: 405.22, costUnknownRecords: 57_828, costUnknownTokens: 8_330_000_000 }), 'en');
+    expect(en).toContain('<span>Estimated cost (8.33B tokens with unknown price)</span><strong title="8.33B tokens (57,828 rows) have no known price and are not included">$405.22+</strong>');
+    expect(en).toContain('<span title="1.0K tokens (1 row) have no known price and are not included">--</span>');
+  });
+
+  test('全部无价:合计显示 -- 并带说明;全部有价:不加任何标记', () => {
+    const allUnknown = render(report({ estimatedCostUsd: null, costUnknownRecords: 2, costUnknownTokens: 3000 }), 'zh');
+    expect(allUnknown).toContain('<span>估算成本(另有 3.0K tokens 价格未知)</span><strong title="另有 3.0K tokens(2 行)价格未知,未计入">--</strong>');
+    const priced = render({
+      ...report({ estimatedCostUsd: 12, costUnknownRecords: 0, costUnknownTokens: 0 }),
+      models: [row('b', 'gpt-6.1-sol', 2000, 12, 0, 0)],
+    }, 'zh');
+    expect(priced).toContain('<span>估算成本</span><strong>$12.00</strong>');
+    expect(priced).toContain('<td>$12.00</td>');
+    expect(priced).not.toContain('title="另有');
+    expect(priced).not.toContain('+</strong>');
+  });
+});

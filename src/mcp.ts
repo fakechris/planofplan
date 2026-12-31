@@ -135,6 +135,12 @@ function toolUsageSummary(store: Store, args: { days?: unknown; provider?: unkno
     `total ${fmtCount(t.totalTokens)} tokens (input ${fmtCount(t.inputTokens)} · cache read ${fmtCount(t.cachedInputTokens)} · cache write ${fmtCount(t.cacheCreationInputTokens)} · output ${fmtCount(t.outputTokens)} · reasoning ${fmtCount(t.reasoningOutputTokens)})`,
   ];
   if (t.estimatedCostUsd != null) lines.push(`estimated cost: $${t.estimatedCostUsd.toFixed(2)}`);
+  // 合计只累加有价记录:有模型不在价格表里时,未计价的那一片要写出来(INV-3954);
+  // 没有无价记录时不加这一行,输出与之前逐字相同。
+  if (t.costUnknownRecords > 0) {
+    const rows = t.costUnknownRecords === 1 ? 'row' : 'rows';
+    lines.push(`unpriced: ${fmtCount(t.costUnknownTokens)} tokens (${t.costUnknownRecords.toLocaleString('en-US')} ${rows}) have no known price and are not included in the estimated cost`);
+  }
   const byProvider = new Map<string, number>();
   for (const record of records) {
     byProvider.set(record.provider, (byProvider.get(record.provider) ?? 0) + record.totalTokens);

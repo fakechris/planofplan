@@ -1041,3 +1041,70 @@ describe('byPlan recentSessions 与 dsh 深链', () => {
     expect(raw.byPlan[0]!.recentSessions[0]!.url).toBeNull(); // 缺 session- 前缀不生成深链
   });
 });
+
+describe('用量聚合披露无价部分 (INV-3954)', () => {
+  const DAY_FIXED = '2026-12-15';
+  const at = Date.parse(`${DAY_FIXED}T10:00:00.000Z`);
+  const base = {
+    day: DAY_FIXED, timestamp: at, source: 'local' as const, confidence: 'measured' as const,
+    inputTokens: 0, cachedInputTokens: 0, cacheCreationInputTokens: 0, outputTokens: 0,
+    reasoningOutputTokens: 0, billableTokens: null, sourceFile: null,
+  };
+  const priced = (id: string, provider: string, model: string, totalTokens: number, estimatedCostUsd: number): UsageRecord =>
+    ({ ...base, id, provider, model, totalTokens, estimatedCostUsd });
+  const unpriced = (id: string, provider: string, model: string, totalTokens: number): UsageRecord =>
+    ({ ...base, id, provider, model, totalTokens, estimatedCostUsd: null });
+  const reportFor = (records: UsageRecord[]) => buildUsageReport(records, { since: at - 1000, until: at + 1000, generatedAt: at + 1000 });
+  const rowFor = (rows: Array<{ provider: string; model: string }>, provider: string, model?: string) =>
+    rows.find((row) => row.provider === provider && (!model || row.model === model))!;
+
+  test('混合有价 / 无价:totals、providers、models、byPlan 与 daily 带无价记录数与 token 数,既有字段不变', () => {
+    const report = reportFor([
+      priced('p1', 'codex', 'gpt-6.1-sol', 1_000, 1.5),
+      unpriced('u1', 'codex', 'gpt-6.3-astra', 8_000),
+      unpriced('u2', 'codex', 'codex-auto-review', 500),
+      priced('p2', 'claude', 'claude-sonnet-4', 2_000, 0.2),
+      unpriced('u3', 'factory', 'all', 300), // 不归属任何 plan,只进 totals
+    ]);
+    expect(report.totals).toMatchObject({
+      recordCount: 5, totalTokens: 11_800, costUnknownRecords: 3, costUnknownTokens: 8_800,
+    });
+    expect(report.totals.estimatedCostUsd).toBeCloseTo(1.7, 12);
+    expect(rowFor(report.providers, 'codex')).toMatchObject({ totalTokens: 9_500, estimatedCostUsd: 1.5, costUnknownRecords: 2, costUnknownTokens: 8_500 });
+    expect(rowFor(report.providers, 'claude')).toMatchObject({ estimatedCostUsd: 0.2, costUnknownRecords: 0, costUnknownTokens: 0 });
+    expect(rowFor(report.models, 'codex', 'gpt-6.3-astra')).toMatchObject({ estimatedCostUsd: null, costUnknownRecords: 1, costUnknownTokens: 8_000 });
+    expect(rowFor(report.models, 'codex', 'gpt-6.1-sol')).toMatchObject({ estimatedCostUsd: 1.5, costUnknownRecords: 0, costUnknownTokens: 0 });
+    const plans = Object.fromEntries(report.byPlan.map((row) => [row.plan, row]));
+    expect(plans.codex).toMatchObject({ totalTokens: 9_500, estimatedCostUsd: 1.5, costUnknownRecords: 2, costUnknownTokens: 8_500 });
+    expect(plans.claude).toMatchObject({ estimatedCostUsd: 0.2, costUnknownRecords: 0, costUnknownTokens: 0 });
+    expect(report.daily).toHaveLength(1);
+    expect(report.daily[0]).toMatchObject({ day: DAY_FIXED, totalTokens: 11_800, costUnknownRecords: 3, costUnknownTokens: 8_800 });
+    // 既有排序(美元降序,无价的按 token 数)与归属不变
+    expect(report.models.map((model) => `${model.provider}:${model.model}`)).toEqual([
+      'codex:gpt-6.1-sol', 'claude:claude-sonnet-4', 'codex:gpt-6.3-astra', 'codex:codex-auto-review', 'factory:all',
+    ]);
+    expect(report.byPlan.map((row) => row.plan)).toEqual(['codex', 'claude']);
+  });
+
+  test('全部有价:两个字段为 0,其余字段与之前一致', () => {
+    const report = reportFor([priced('p1', 'codex', 'gpt-6.1-sol', 1_000, 1.5), priced('p2', 'claude', 'claude-sonnet-4', 2_000, 0.2)]);
+    const { costUnknownRecords, costUnknownTokens, ...rest } = report.totals;
+    expect([costUnknownRecords, costUnknownTokens]).toEqual([0, 0]);
+    expect(rest).toEqual({
+      recordCount: 2, inputTokens: 0, cachedInputTokens: 0, cacheCreationInputTokens: 0, outputTokens: 0,
+      reasoningOutputTokens: 0, totalTokens: 3_000, billableTokens: null, estimatedCostUsd: 1.7,
+    });
+    expect(report.providers.every((row) => row.costUnknownRecords === 0 && row.costUnknownTokens === 0)).toBeTrue();
+    expect(report.models.every((row) => row.costUnknownRecords === 0 && row.costUnknownTokens === 0)).toBeTrue();
+    expect(report.daily.every((row) => row.costUnknownRecords === 0 && row.costUnknownTokens === 0)).toBeTrue();
+    expect(report.byPlan.every((row) => row.costUnknownRecords === 0 && row.costUnknownTokens === 0)).toBeTrue();
+  });
+
+  test('全部无价:estimatedCostUsd 仍为 null,无价计数覆盖全部记录', () => {
+    const report = reportFor([unpriced('u1', 'codex', 'gpt-6.3-astra', 8_000), unpriced('u2', 'factory', 'all', 300)]);
+    expect(report.totals).toMatchObject({ estimatedCostUsd: null, costUnknownRecords: 2, costUnknownTokens: 8_300 });
+    expect(report.providers.every((row) => row.estimatedCostUsd === null && row.costUnknownRecords === 1)).toBeTrue();
+    expect(report.byPlan).toHaveLength(1);
+    expect(report.byPlan[0]).toMatchObject({ plan: 'codex', estimatedCostUsd: null, costUnknownRecords: 1, costUnknownTokens: 8_000 });
+  });
+});
