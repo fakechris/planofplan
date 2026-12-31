@@ -423,20 +423,32 @@ function extractCodex(path: string, mtimeMs: number): SessionRecord | null {
   let title: string | null = null;
   let origin: SessionRecord['origin'];
   let parentId: string | null = null;
+  let sawMeta = false;
   for (const record of records) {
     const payload = record.payload && typeof record.payload === 'object'
       ? record.payload as Record<string, unknown>
       : null;
     if (record.type === 'session_meta' && payload) {
-      const id = payload.id ?? payload.session_id;
-      if (typeof id === 'string') nativeId = id;
-      if (typeof payload.cwd === 'string') cwd = payload.cwd;
-      startedAt = parseTimestamp(payload.timestamp ?? record.timestamp, mtimeMs);
-      // originator/source 判定 session 来源;plain user 返回 null 不动既有值
-      const tag = classifyCodexMeta(payload);
-      if (tag) {
-        origin = tag.origin;
-        parentId = tag.parentId ?? null;
+      // 只认首条 session_meta(INV-3968):subagent 的 rollout 第 2 行回放父线程的 meta
+      // (本机 503 个文件、67 个父线程)。以前每条都覆盖、最后一条说了算,subagent 线程
+      // 就被记到父会话名下,父会话的 source_file 还会指向 subagent 的文件。
+      if (!sawMeta) {
+        sawMeta = true;
+        // 身份以文件名里的线程 id 为准(Codex 自己的目录也是 threads.id = 文件名后缀,
+        // 本机 2,356 个文件首条 meta 的 id 无一例外等于它);文件名解析不出 id 时才退回
+        // meta 里的。同一线程的多个 rollout 文件名 id 相同,天然归并为一个会话。
+        if (fromName === null) {
+          const id = payload.id ?? payload.session_id;
+          if (typeof id === 'string') nativeId = id;
+        }
+        if (typeof payload.cwd === 'string') cwd = payload.cwd;
+        startedAt = parseTimestamp(payload.timestamp ?? record.timestamp, mtimeMs);
+        // originator/source 判定 session 来源;plain user 返回 null 不动既有值
+        const tag = classifyCodexMeta(payload);
+        if (tag) {
+          origin = tag.origin;
+          parentId = tag.parentId ?? null;
+        }
       }
     }
     if (!title && record.type === 'response_item' && payload) {
@@ -467,6 +479,72 @@ function extractCodex(path: string, mtimeMs: number): SessionRecord | null {
     parentId,
     seenAt: Date.now(),
   };
+}
+
+/** INV-3968 存量修复的哨兵(session_index_state 里的一行):每个索引库只跑一次。 */
+const CODEX_SUBAGENT_REPAIR_STATE = '__codex_subagent_repair__';
+
+/** 修复前 extractCodex 给这个文件定的线程 id:头部最后一条 session_meta 的 id。 */
+function legacyCodexThreadId(path: string): string | null {
+  let legacyId: string | null = null;
+  for (const record of parseJsonlHead(path)) {
+    if (record.type !== 'session_meta' || !record.payload || typeof record.payload !== 'object') continue;
+    const payload = record.payload as Record<string, unknown>;
+    const id = payload.id ?? payload.session_id;
+    if (typeof id === 'string') legacyId = id;
+  }
+  return legacyId;
+}
+
+/**
+ * 修复 INV-3968 之前入库的行。那以前 extractCodex 让头部的每条 session_meta 覆盖身份、
+ * 最后一条说了算;subagent 的 rollout 第 2 行回放父线程的 meta,于是 subagent 文件被记到
+ * 父线程 id 下(本机 503 个文件、67 个父线程)。消息 id 是 codex:<id>:<行号>,几个文件落在
+ * 同一个 id 下时同行号的行互相覆盖,父会话的消息索引是几个文件的混合——所以只改抽取器
+ * 不够:存量行要整个删掉重建,而没变的文件会走"新鲜"捷径复用旧行,只能在这里处理。
+ *
+ * 对索引里记过的每个 codex rollout 读文件头:按旧规则会落到别的线程 id 下的文件,就是被
+ * 并入的 subagent 文件。每个受影响的父 id:删掉它名下的全部派生行(deleteSession 不碰
+ * session_user_meta,星标 / 隐藏 / 墓碑保留),重置它自己的 rollout 与这些 subagent 文件的
+ * 水位,再把这些文件交回本轮扫描——它们多半在 mtime 窗口之外,不加进来就没人重扫。
+ * 父线程自己的 rollout 不在磁盘上时,父会话行是 subagent 文件拼出来的幻影,删掉即可。
+ */
+function repairFoldedCodexSubagents(store: Store): SessionScanFile[] {
+  if (store.getSessionIndexState(CODEX_SUBAGENT_REPAIR_STATE)) return [];
+  const candidates = new Set<string>();
+  for (const path of store.listSessionIndexStatePaths()) {
+    if (CODEX_ROLLOUT_RE.test(basename(path))) candidates.add(path);
+  }
+  for (const row of store.listSessionRows()) {
+    if (row.provider === 'codex' && row.sourceFile && CODEX_ROLLOUT_RE.test(basename(row.sourceFile))) candidates.add(row.sourceFile);
+  }
+  const byThread = new Map<string, string[]>();
+  const folded = new Map<string, string[]>();
+  for (const path of candidates) {
+    const threadId = CODEX_ROLLOUT_RE.exec(basename(path))?.[1];
+    if (!threadId) continue;
+    (byThread.get(threadId.toLowerCase()) ?? byThread.set(threadId.toLowerCase(), []).get(threadId.toLowerCase())!).push(path);
+    const legacyId = legacyCodexThreadId(path);
+    if (legacyId && legacyId.toLowerCase() !== threadId.toLowerCase()) {
+      (folded.get(legacyId) ?? folded.set(legacyId, []).get(legacyId)!).push(path);
+    }
+  }
+  const files: SessionScanFile[] = [];
+  for (const [legacyId, subagentPaths] of folded) {
+    store.deleteSession(sessionKey('codex', legacyId));
+    const paths = [...new Set([...subagentPaths, ...(byThread.get(legacyId.toLowerCase()) ?? [])])];
+    store.deleteSessionIndexStates(paths);
+    for (const path of paths) {
+      try {
+        files.push({ provider: 'codex', path, mtimeMs: wholeMtimeMs(statSync(path)) });
+      } catch { /* 文件已不在:没有可重扫的 */ }
+    }
+  }
+  store.upsertSessionIndexState({
+    path: CODEX_SUBAGENT_REPAIR_STATE, mtimeMs: Date.now(), size: 0, parsedBytes: 0, lines: 0, parserVersion: 0,
+  });
+  scanTrace(`codex-subagent-repair parents=${folded.size} rescan=${files.length}`);
+  return files;
 }
 
 function extractDsh(path: string, mtimeMs: number): SessionRecord | null {
@@ -1226,8 +1304,16 @@ export async function collectSessionCatalog(store: Store, options: SessionCollec
   // 三道闸:发现层拦 file_path、行层拦 session id、stub 层拦 usage 回填;
   // 收尾再把墓碑期间漏进库的存量行清掉。
   const tombstones = store.tombstonedSessionInfo();
-  const discovered = discoverSessionFiles(options, since)
-    .filter((file) => !tombstones.paths.has(file.path));
+  const discoveredPaths = new Set<string>();
+  const discovered = [
+    ...discoverSessionFiles(options, since),
+    // INV-3968 之前入库的行要整个重建:相关文件加进本轮扫描(它们多半在 mtime 窗口之外)
+    ...repairFoldedCodexSubagents(store),
+  ].filter((file) => {
+    if (tombstones.paths.has(file.path) || discoveredPaths.has(file.path)) return false;
+    discoveredPaths.add(file.path);
+    return true;
+  });
 
   // 增量两道闸:目录行按 seenAt 复用(跳过 head 解析);消息级按
   // session_index_state 水位,mtime 未变整体跳过,文件尾部增长则从字节偏移
@@ -1667,7 +1753,7 @@ export async function collectSessionCatalog(store: Store, options: SessionCollec
   // 359/1920 行)按存在性清理;消息按保留期裁剪,目录行永久保留。
   try {
     const statePaths = store.listSessionIndexStatePaths();
-    const migrationMarkers = new Set<string>([...ORIGIN_BACKFILL_STATE_PATHS, REDACT_BACKFILL_STATE_PATH]);
+    const migrationMarkers = new Set<string>([...ORIGIN_BACKFILL_STATE_PATHS, REDACT_BACKFILL_STATE_PATH, CODEX_SUBAGENT_REPAIR_STATE]);
     const deadStates = statePaths.filter((path) => !migrationMarkers.has(path) && pathPresence(path) === 'missing');
     if (deadStates.length > 0) store.deleteSessionIndexStates(deadStates);
     const scanPaths = store.listUsageScanFilePaths();
