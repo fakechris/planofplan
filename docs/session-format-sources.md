@@ -57,6 +57,14 @@
 - **多 rollout 同 session**：同一 session 续写会产生多个 rollout 文件（本机实测
   86 个文件共享一个 session id）；catalog 的 source_file 只指一个，其余靠
   「文件级水位新鲜但目录行未命中」分支复用。
+- **2026-12-31 复核（INV-1252，`docs/codex-state-db.md` §4.2）**：按**文件名**里的线程 id 计，
+  磁盘上 2,317 个 rollout 没有一个 id 出现两次；上面的"共享"只在按**修复前 `extractCodex` 取的 id**
+  （头部最后一条 `session_meta`）计时出现，来源是 subagent 的 rollout 第 2 行回放父线程的 meta
+  （2026-08 起 400 个 subagent 文件落到 66 个父 id 下）。续写会话目前是追加到同一个文件（INV-1815 的
+  "跨天常驻文件"）。修复前 `extractCodex` 让头部每条 meta 覆盖文件名 id、最后一条说了算，因此把
+  subagent 线程记到父会话名下（修复见 INV-3968）。
+  Codex 自己的目录在 `~/.codex/state_*.sqlite`（`threads.id ↔ rollout_path`，每个线程恰好一个
+  rollout；旧文件就地压成 `.jsonl.zst`，归档的挪到 `archived_sessions/`）。
 - 证据：本机 `~/.codex/sessions/2026/*/*/rollout-*.jsonl`（信封普查全量扫描）、
   `~/.codex/session_index.jsonl`。
 
