@@ -135,6 +135,13 @@ function toolUsageSummary(store: Store, args: { days?: unknown; provider?: unkno
     `total ${fmtCount(t.totalTokens)} tokens (input ${fmtCount(t.inputTokens)} · cache read ${fmtCount(t.cachedInputTokens)} · cache write ${fmtCount(t.cacheCreationInputTokens)} · output ${fmtCount(t.outputTokens)} · reasoning ${fmtCount(t.reasoningOutputTokens)})`,
   ];
   if (t.estimatedCostUsd != null) lines.push(`estimated cost: $${t.estimatedCostUsd.toFixed(2)}`);
+  // 家族兜底价是手写估算,与快照价混在一个数里看不出来:合计里有它就写明美元与占比
+  // (INV-3955);全部来自快照时不加这一行,输出与之前逐字相同。
+  if (t.estimatedCostUsd != null && t.costFamilyRecords > 0) {
+    const familyUsd = t.costFamilyUsd ?? 0;
+    const share = t.estimatedCostUsd > 0 ? ` (${((familyUsd / t.estimatedCostUsd) * 100).toFixed(1)}%)` : '';
+    lines.push(`price origin: $${familyUsd.toFixed(2)}${share} of the estimated cost comes from family fallback prices, not the LiteLLM snapshot`);
+  }
   // 合计只累加有价记录:有模型不在价格表里时,未计价的那一片要写出来(INV-3954);
   // 没有无价记录时不加这一行,输出与之前逐字相同。
   if (t.costUnknownRecords > 0) {

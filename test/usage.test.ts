@@ -14,8 +14,11 @@ import {
   scanGrokLogs,
   scanKimiCliLogs,
   scanZcodeLogs,
+  priceSourceFor,
+  type PriceSource,
 } from '../src/usage.ts';
-import type { UsageRecord } from '../src/types.ts';
+import { refreshPricingSnapshot } from '../src/pricing.ts';
+import type { UsageAggregate, UsageRecord } from '../src/types.ts';
 
 function tempRoot(): string {
   return mkdtempSync(join(tmpdir(), 'planofplan-usage-'));
@@ -1090,7 +1093,9 @@ describe('用量聚合披露无价部分 (INV-3954)', () => {
     const report = reportFor([priced('p1', 'codex', 'gpt-6.1-sol', 1_000, 1.5), priced('p2', 'claude', 'claude-sonnet-4', 2_000, 0.2)]);
     const { costUnknownRecords, costUnknownTokens, ...rest } = report.totals;
     expect([costUnknownRecords, costUnknownTokens]).toEqual([0, 0]);
-    expect(rest).toEqual({
+    // 价格来源的三个字段(INV-3955)另有一组用例;这里只看既有字段
+    const { costFamilyRecords, costFamilyTokens, costFamilyUsd, ...existing } = rest;
+    expect(existing).toEqual({
       recordCount: 2, inputTokens: 0, cachedInputTokens: 0, cacheCreationInputTokens: 0, outputTokens: 0,
       reasoningOutputTokens: 0, totalTokens: 3_000, billableTokens: null, estimatedCostUsd: 1.7,
     });
@@ -1106,5 +1111,106 @@ describe('用量聚合披露无价部分 (INV-3954)', () => {
     expect(report.providers.every((row) => row.estimatedCostUsd === null && row.costUnknownRecords === 1)).toBeTrue();
     expect(report.byPlan).toHaveLength(1);
     expect(report.byPlan[0]).toMatchObject({ plan: 'codex', estimatedCostUsd: null, costUnknownRecords: 1, costUnknownTokens: 8_000 });
+  });
+});
+
+describe('估算成本标出价格来源 (INV-3955)', () => {
+  const DAY_FIXED = '2026-12-15';
+  const at = Date.parse(`${DAY_FIXED}T10:00:00.000Z`);
+  const base = {
+    day: DAY_FIXED, timestamp: at, source: 'local' as const, confidence: 'measured' as const,
+    inputTokens: 0, cachedInputTokens: 0, cacheCreationInputTokens: 0, outputTokens: 0,
+    reasoningOutputTokens: 0, billableTokens: null, sourceFile: null,
+  };
+  const priced = (id: string, provider: string, model: string, totalTokens: number, estimatedCostUsd: number | null): UsageRecord =>
+    ({ ...base, id, provider, model, totalTokens, estimatedCostUsd });
+  const window = { since: at - 1000, until: at + 1000, generatedAt: at + 1000 };
+  /** 显式分层器:按模型名前缀指定来源,不依赖价格表。 */
+  const classify = (model: string): PriceSource | null =>
+    (model.startsWith('snap-') ? 'snapshot' : model.startsWith('fam-') ? 'family' : null);
+  const rowFor = (rows: UsageAggregate[], provider: string, model: string): UsageAggregate =>
+    rows.find((row) => row.provider === provider && row.model === model)!;
+  const none = { costFamilyRecords: 0, costFamilyTokens: 0, costFamilyUsd: null };
+  /** 往测试 home 写一份只含一个模型的快照,让默认回退链三条分支都走得通。 */
+  const writeSnapshot = () => refreshPricingSnapshot('https://example.test/prices', async () => ({
+    ok: true, status: 200,
+    json: async () => ({ 'zz-snapshot-only-model': { input_cost_per_token: 0.000001, output_cost_per_token: 0.000002 } }),
+  }));
+
+  test('同一 provider 下快照价与兜底价并存:分层落在 totals、providers、models、byPlan 与 daily,既有字段不变', () => {
+    const report = buildUsageReport([
+      priced('s1', 'codex', 'snap-a', 1_000, 1.5),
+      priced('f1', 'codex', 'fam-b', 500, 0.5),
+      priced('f2', 'codex', 'fam-b', 300, 0.3),
+      priced('u1', 'codex', 'mystery', 200, null),
+    ], { ...window, priceSourceOf: classify });
+    expect(report.totals).toMatchObject({
+      recordCount: 4, totalTokens: 2_000, costFamilyRecords: 2, costFamilyTokens: 800,
+      costUnknownRecords: 1, costUnknownTokens: 200,
+    });
+    expect(report.totals.estimatedCostUsd).toBeCloseTo(2.3, 12);
+    expect(report.totals.costFamilyUsd).toBeCloseTo(0.8, 12);
+    expect(rowFor(report.providers, 'codex', 'all')).toMatchObject({ totalTokens: 2_000, costFamilyRecords: 2, costFamilyTokens: 800 });
+    expect(rowFor(report.models, 'codex', 'snap-a')).toMatchObject({ estimatedCostUsd: 1.5, ...none });
+    expect(rowFor(report.models, 'codex', 'fam-b')).toMatchObject({ costFamilyRecords: 2, costFamilyTokens: 800 });
+    expect(rowFor(report.models, 'codex', 'fam-b')!.costFamilyUsd).toBeCloseTo(0.8, 12);
+    expect(rowFor(report.models, 'codex', 'mystery')).toMatchObject({ estimatedCostUsd: null, ...none, costUnknownRecords: 1 });
+    expect(report.byPlan).toHaveLength(1);
+    expect(report.byPlan[0]).toMatchObject({ plan: 'codex', costFamilyRecords: 2, costFamilyTokens: 800 });
+    expect(report.byPlan[0]!.costFamilyUsd).toBeCloseTo(0.8, 12);
+    expect(report.daily[0]).toMatchObject({ costFamilyRecords: 2, costFamilyTokens: 800 });
+    // 既有排序不变:美元降序,无价的排最后
+    expect(report.models.map((model) => model.model)).toEqual(['snap-a', 'fam-b', 'mystery']);
+  });
+
+  test('全部来自快照:三个字段为 0 / null,其余字段与之前一致', () => {
+    const report = buildUsageReport([priced('s1', 'codex', 'snap-a', 1_000, 1.5), priced('s2', 'claude', 'snap-c', 2_000, 0.2)], { ...window, priceSourceOf: classify });
+    const { costFamilyRecords, costFamilyTokens, costFamilyUsd, costUnknownRecords, costUnknownTokens, ...rest } = report.totals;
+    expect([costFamilyRecords, costFamilyTokens, costFamilyUsd]).toEqual([0, 0, null]);
+    expect(rest).toEqual({
+      recordCount: 2, inputTokens: 0, cachedInputTokens: 0, cacheCreationInputTokens: 0, outputTokens: 0,
+      reasoningOutputTokens: 0, totalTokens: 3_000, billableTokens: null, estimatedCostUsd: 1.7,
+    });
+    for (const row of [...report.providers, ...report.models, ...report.daily]) expect(row).toMatchObject(none);
+    expect(report.byPlan.every((row) => row.costFamilyRecords === 0 && row.costFamilyUsd === null)).toBeTrue();
+  });
+
+  test('两者都没有的模型带着显式美元:不进任何一层,美元照常进合计', () => {
+    const report = buildUsageReport([priced('s1', 'codex', 'snap-a', 1_000, 1.5), priced('o1', 'factory', 'all', 100, 7)], { ...window, priceSourceOf: classify });
+    expect(report.totals).toMatchObject({ estimatedCostUsd: 8.5, costFamilyRecords: 0, costFamilyTokens: 0, costFamilyUsd: null, costUnknownRecords: 0 });
+  });
+
+  test('默认按模型名与当前价格表重算:与 costFor 同一条回退链(快照 → 家族 → null)', async () => {
+    expect((await writeSnapshot()).ok).toBe(true);
+    expect(priceSourceFor('zz-snapshot-only-model')).toBe('snapshot');
+    expect(priceSourceFor('kimi-k2-fallback')).toBe('family');
+    expect(priceSourceFor('mystery-model')).toBeNull();
+    const report = buildUsageReport([
+      priced('s1', 'codex', 'zz-snapshot-only-model', 1_000, 1.5),
+      priced('f1', 'codex', 'kimi-k2-fallback', 500, 0.5),
+    ], window);
+    expect(report.totals).toMatchObject({ estimatedCostUsd: 2, costFamilyRecords: 1, costFamilyTokens: 500, costFamilyUsd: 0.5 });
+  });
+
+  test('与 costFor 一致:scan 出来的记录有成本 ⟺ 价格来源非 null', async () => {
+    expect((await writeSnapshot()).ok).toBe(true);
+    const root = tempRoot();
+    try {
+      const usage = { input_tokens: 1000, cached_input_tokens: 0, output_tokens: 1000 };
+      writeFileSync(join(root, 'session.jsonl'), jsonl([
+        { type: 'assistant', timestamp: `${DAY_FIXED}T10:00:00.000Z`, message: { id: 'm1', model: 'zz-snapshot-only-model', usage } },
+        { type: 'assistant', timestamp: `${DAY_FIXED}T10:00:01.000Z`, message: { id: 'm2', model: 'kimi-k2-fallback', usage } },
+        { type: 'assistant', timestamp: `${DAY_FIXED}T10:00:02.000Z`, message: { id: 'm3', model: 'mystery-model', usage } },
+      ]), 'utf8');
+      // 三条消息的时间戳相隔 1–2 s,窗口开到 +10 s
+      const byModel = Object.fromEntries(scanClaudeLogs(root, at - 1000, at + 10_000).map((row) => [row.model, row]));
+      // 快照价 $1 / $2 → (1000 × 1 + 1000 × 2) / 1e6
+      expect(byModel['zz-snapshot-only-model']!.estimatedCostUsd).toBeCloseTo(0.003, 12);
+      // 家族兜底价 kimi $0.6 / $2.2 → (1000 × 0.6 + 1000 × 2.2) / 1e6
+      expect(byModel['kimi-k2-fallback']!.estimatedCostUsd).toBeCloseTo(0.0028, 12);
+      expect(byModel['mystery-model']!.estimatedCostUsd).toBeNull(); // 无价:入库但成本为 null
+    } finally {
+      rmSync(root, { recursive: true, force: true });
+    }
   });
 });

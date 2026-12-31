@@ -3164,11 +3164,24 @@ function unknownCostNote(agg) {
   return rows > 0 ? tr`另有 ${fmtTokens(agg.costUnknownTokens)} tokens(${rows.toLocaleString(UI_LOCALE)} 行)价格未知,未计入` : '';
 }
 
-/** 成本单元格:有价格未知的记录时带 + 后缀与 title 说明,否则与 fmtUsd 相同。 */
-function fmtUsdWithUnknown(agg) {
-  const note = unknownCostNote(agg);
-  if (!note) return fmtUsd(agg.estimatedCostUsd);
-  return `<span title="${escapeHtml(note)}">${fmtUsd(agg.estimatedCostUsd)}${agg.estimatedCostUsd != null ? '+' : ''}</span>`;
+/** 家族兜底价的说明(INV-3955):模型不在 LiteLLM 快照里、按 MODEL_PRICE_FAMILIES 的手写价
+ *  估算出来的那部分美元。没有兜底价时返回空串。 */
+function fallbackCostNote(agg) {
+  if (!(agg?.costFamilyRecords > 0)) return '';
+  return tr`其中 ${fmtUsd(agg.costFamilyUsd)} 按家族兜底价估算,模型不在 LiteLLM 快照里`;
+}
+
+/** 金额后面的来源标记:~ 美元里有家族兜底价,+ 有价格未知的记录;金额本身是 -- 时不加。 */
+function costMarks(agg) {
+  if (agg?.estimatedCostUsd == null) return '';
+  return `${agg.costFamilyRecords > 0 ? '~' : ''}${agg.costUnknownRecords > 0 ? '+' : ''}`;
+}
+
+/** 成本单元格:有来源说明时把说明合并进 title,否则与 fmtUsd 相同。 */
+function fmtCostMarked(agg) {
+  const notes = [fallbackCostNote(agg), unknownCostNote(agg)].filter(Boolean);
+  const cell = `${fmtUsd(agg?.estimatedCostUsd)}${costMarks(agg)}`;
+  return notes.length === 0 ? cell : `<span title="${escapeHtml(notes.join('; '))}">${cell}</span>`;
 }
 
 function usageSourceLabel(source, confidence) {
@@ -3204,8 +3217,13 @@ function renderUsage(report) {
     return;
   }
   const totals = report.totals;
+  // 成本标签与 title 逐段拼接:家族兜底价(INV-3955)在前,无价部分(INV-3954)在后,没有的段不出现
+  const fallbackNote = fallbackCostNote(totals);
   const unknownNote = unknownCostNote(totals);
-  const costLabel = unknownNote ? tr`估算成本(另有 ${fmtTokens(totals.costUnknownTokens)} tokens 价格未知)` : tr('估算成本');
+  const costLabel = tr('估算成本')
+    + (fallbackNote ? tr`(其中 ${fmtUsd(totals.costFamilyUsd)} 按家族兜底价)` : '')
+    + (unknownNote ? tr`(另有 ${fmtTokens(totals.costUnknownTokens)} tokens 价格未知)` : '');
+  const costTitle = [fallbackNote, unknownNote].filter(Boolean).join('; ');
   const sourceHtml = report.sources.map((source) => `
     <span class="source-chip source-${escapeHtml(source.source)}">
       ${escapeHtml(usageSourceLabel(source.source, source.confidence))}
@@ -3223,7 +3241,7 @@ function renderUsage(report) {
       <td>${fmtTokens(model.outputTokens)}</td>
       <td>${fmtTokens(model.reasoningOutputTokens)}</td>
       <td>${fmtTokens(model.totalTokens)}</td>
-      <td>${fmtUsdWithUnknown(model)}</td>
+      <td>${fmtCostMarked(model)}</td>
       <td><span class="source-label">${escapeHtml(usageSourceLabel(model.source, model.confidence))}</span></td>
     </tr>
   `).join('');
@@ -3240,7 +3258,7 @@ function renderUsage(report) {
       <div class="usage-metric"><span>${tr('总 token')}</span><strong>${fmtTokens(totals.totalTokens)}</strong></div>
       <div class="usage-metric"><span>Input</span><strong>${fmtTokens(totals.inputTokens)}</strong></div>
       <div class="usage-metric"><span>Output</span><strong>${fmtTokens(totals.outputTokens)}</strong></div>
-      <div class="usage-metric"><span>${costLabel}</span><strong${unknownNote ? ` title="${escapeHtml(unknownNote)}"` : ''}>${fmtUsd(totals.estimatedCostUsd)}${unknownNote && totals.estimatedCostUsd != null ? '+' : ''}</strong></div>
+      <div class="usage-metric"><span>${costLabel}</span><strong${costTitle ? ` title="${escapeHtml(costTitle)}"` : ''}>${fmtUsd(totals.estimatedCostUsd)}${costMarks(totals)}</strong></div>
       <div class="usage-sources">${sourceHtml}</div>
     </div>
     <div class="usage-grid">
