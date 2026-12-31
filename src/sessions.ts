@@ -51,7 +51,7 @@ import { materializeRequirements } from './requirements.ts';
 import { extractZcodeSessionStreaming } from './zcode-index.ts';
 import { refineRequirements } from './requirement-llm.ts';
 import { forEachJsonlLine } from './jsonl-stream.ts';
-import { readZstdLines, zstdPrefix } from './zstd-stream.ts';
+import { readZstdLines, zstdDecompressedSize, zstdPrefix } from './zstd-stream.ts';
 import { loadConfig } from './config.ts';
 import { materializePlanFiles, materializeProgressNotes, materializeTodoSnapshots } from './plans.ts';
 import type { AgentMemoryCite, SessionCommit, SessionIndexState, SessionList, SessionRecord, SessionRepo } from './types.ts';
@@ -1050,10 +1050,20 @@ function streamJsonlFrom(
     // 按字符串长度累计,与改动前逐值一致
     let offset = 0;
     let batch: StreamedLine[] = [];
+    let batchChars = 0;
     // 解压失败(ZstdError)直接抛出:整个文件的事务回滚、水位不前进,下一轮重试。
     // 以前 catch 成空串,解压后超过 8MB 的 rollout 被记成"已解析"却零消息(INV-4000)
     readZstdLines(path, (line) => {
+      // 与未压缩路径一样有字节阈值:放开 8MB 上限后一个文件可达几百 MB,
+      // 单行就可到十几 MB(工具输出),只按条数分批会把一整批原文同时握在手里。
+      // 入批前判断,一批最多是阈值加一行
+      if (batch.length >= MSG_BATCH || batchChars >= 2 * 1024 * 1024) {
+        onBatch(batch);
+        batch = [];
+        batchChars = 0;
+      }
       offset += line.length + 1;
+      batchChars += line.length + 1;
       if (!line.trim()) return;
       lines += 1;
       try {
@@ -1063,10 +1073,6 @@ function streamJsonlFrom(
         }
       } catch {
         /* truncated or malformed line */
-      }
-      if (batch.length >= MSG_BATCH) {
-        onBatch(batch);
-        batch = [];
       }
     });
     if (batch.length > 0) onBatch(batch);
@@ -1176,7 +1182,9 @@ function indexSessionFileMessages(
   // (messages/touches/witnesses)每轮迭代后即不可达,但 JSC 在事务内的
   // 紧循环里不触发自动回收,198MB 文件实测累积 300–500MB 瞬态;
   // 显式 GC 每 8 批一次,不影响 fsync 语义(事务仍是一个)。
-  const isLargeFile = readSize > 20 * 1024 * 1024;
+  // 压缩文件的解压后大小才是它真正的体量
+  const isLargeFile = readSize > 20 * 1024 * 1024
+    || (isCompressedLog(readPath) && (zstdDecompressedSize(readPath) ?? 0) > 20 * 1024 * 1024);
   let batchesSinceGc = 0;
   // Codex 回答里的 <oai-mem-citation> → 记忆引用边(INV-3747):与消息同趟解析。
   // 续扫时先装上该会话已有的边,同一记忆文件多次引用取行区间并集
