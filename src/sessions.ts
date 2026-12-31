@@ -21,7 +21,7 @@ import { Database } from 'bun:sqlite';
 import type { Store } from './db.ts';
 import { buildWorkGraph } from './graph.ts';
 import { repoRefOf, sessionProjectNames } from './repos.ts';
-import { attachRepos, extractSessionRepos, TOUCH_BYTES } from './session-repos.ts';
+import { attachRepos, extractSessionRepos, touchReposFromRefs, TOUCH_BYTES } from './session-repos.ts';
 import { messagesFromRecord, messagesFromZcodeDb, isClaudeMetaRecord, isClaudeCompactSummary, isCodexMetaUserText, MESSAGE_PARSER_VERSION } from './transcript.ts';
 import { touchesFromRecord } from './file-touches.ts';
 import { indexAgentMemories, memoryCitesFromRecord, mergeMemoryCite } from './agent-memory.ts';
@@ -56,13 +56,8 @@ import { loadConfig } from './config.ts';
 import { materializePlanFiles, materializeProgressNotes, materializeTodoSnapshots } from './plans.ts';
 import type { AgentMemoryCite, SessionCommit, SessionIndexState, SessionList, SessionRecord, SessionRepo } from './types.ts';
 import { extractAntigravitySession, antigravityTranscriptPath } from './antigravity-session.ts';
-import {
-  extractOpencodeDb,
-  messagesFromOpencodeDb,
-  touchesFromOpencodeDb,
-  commitWitnessesFromOpencodeDb,
-  recordsFromOpencodeDb,
-} from './opencode-session.ts';
+import { extractOpencodeDb, touchesFromOpencodeDb } from './opencode-session.ts';
+import { extractOpencodeSessionStreaming } from './opencode-index.ts';
 import {
   extractAmpThread,
   messagesFromAmpThread,
@@ -1457,7 +1452,7 @@ export async function collectSessionCatalog(store: Store, options: SessionCollec
       scanned += 1;
       const dbRows = extractSessionRecords(file.provider, file.path, file.mtimeMs);
       const opencodeRows: SessionRecord[] = [];
-      // 四个抽取器共用一个只读连接(INV-1329):此前每个 session 各自开库,
+      // 整个文件一个只读连接(INV-1329):此前每个 session 各自开库,
       // 数百个 session 一轮要开关上千次同一文件。
       const conn = openReadonlySqlite(file.path);
       try {
@@ -1466,16 +1461,22 @@ export async function collectSessionCatalog(store: Store, options: SessionCollec
           for (const row of dbRows) {
             if (tombstones.ids.has(row.id)) continue;
             const withWork = attachGit(row);
-            store.upsertSessionMessages(messagesFromOpencodeDb(file.path, row.nativeId, row.id, conn ?? undefined));
-            store.upsertSessionTouches(touchesFromOpencodeDb(file.path, row.nativeId, row.id, row.cwd, conn ?? undefined));
-            const opencodeWitnesses = commitWitnessesFromOpencodeDb(file.path, row.nativeId, row.id, conn ?? undefined);
-            store.upsertSessionCommitWitnesses(opencodeWitnesses.sha);
-            store.upsertSessionCommitMessageWitnesses(opencodeWitnesses.message);
-            const repos = extractSessionRepos(withWork, { records: recordsFromOpencodeDb(file.path, row.nativeId, conn ?? undefined) });
+            // 单趟流式抽取(INV-1334):消息按批回调落库,touch / commit 目击 / 仓库引用
+            // 同趟产出,不再四个抽取器各自 .all() 整份物化。库打不开时什么都抽不到
+            //(旧路径各自开库同样开不了),只落目录行
+            const extracted = conn
+              ? extractOpencodeSessionStreaming(conn, row.nativeId, row.id, row.cwd, (messages) => store.upsertSessionMessages(messages))
+              : { touches: [], witnesses: { sha: [], message: [] }, repoRefs: [] };
+            store.upsertSessionTouches(extracted.touches);
+            store.upsertSessionCommitWitnesses(extracted.witnesses.sha);
+            store.upsertSessionCommitMessageWitnesses(extracted.witnesses.message);
+            const repos = [
+              ...extractSessionRepos(withWork, { records: [] }),
+              ...touchReposFromRefs(row.id, extracted.repoRefs),
+            ];
             opencodeRows.push(attachRepos(withWork, repos));
             opencodeDone += 1;
-            // 四个抽取器各自 .all() + JSON.parse 的瞬态在数百 session 的
-            // 紧循环里同样堆高水位;每 8 个 session 强制回收(INV-1329)
+            // 数百 session 的紧循环里 JSC 不一定自动回收;每 8 个 session 强制回收(INV-1329)
             if (opencodeDone % 8 === 0) Bun.gc(true);
           }
           store.upsertSessionIndexState({
