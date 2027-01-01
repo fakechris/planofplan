@@ -1987,6 +1987,38 @@ export class Store {
     }
   }
 
+  /**
+   * codex 幻影行清理(INV-3952):上下文压缩之后 codex 发的那条 token_count 不是用量——四段全 0,
+   * 只有 total_tokens(压缩后的上下文长度),旧扫描器把它记成了一行。删掉 provider='codex' 的这类
+   * 本地行;official 来源的 codex 行本来就只有总量,不在此列。
+   *
+   * 读在事务外,删除时再比一次四个分量(INV-3665 的做法):deferred 事务里先读后写,读到之后若有
+   * 别的连接提交,升级写锁会立刻得到 SQLITE_BUSY_SNAPSHOT;现在事务的第一条语句就是写,写锁按
+   * busy_timeout 排队,读到之后被并发重扫改成正常行的记录不会被误删。没有候选行时不开写事务。
+   * 返回删除的行数。
+   */
+  deleteCodexPhantomUsageRows(): number {
+    const rows = this.db.query(
+      `SELECT id FROM usage_records
+       WHERE source = 'local' AND provider = 'codex'
+         AND input_tokens = 0 AND cached_input_tokens = 0
+         AND cache_creation_input_tokens = 0 AND output_tokens = 0
+         AND total_tokens > 0`,
+    ).all() as Array<{ id: string }>;
+    if (rows.length === 0) return 0;
+    const del = this.db.query(
+      `DELETE FROM usage_records
+       WHERE id = ? AND input_tokens = 0 AND cached_input_tokens = 0
+         AND cache_creation_input_tokens = 0 AND output_tokens = 0
+         AND total_tokens > 0`,
+    );
+    return this.withTransaction(() => {
+      let deleted = 0;
+      for (const row of rows) deleted += Number(del.run(row.id).changes);
+      return deleted;
+    });
+  }
+
   hasUnattributedLocalUsageRecords(): boolean {
     const row = this.db.query(
       `SELECT 1 AS present FROM usage_records WHERE source = 'local' AND source_file IS NULL LIMIT 1`,
