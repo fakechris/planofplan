@@ -15,6 +15,7 @@ import { basename, dirname, join } from 'node:path';
 import type { Store } from './db.ts';
 import type { PlanSection } from './types.ts';
 import { wholeMtimeMs } from './mtime.ts';
+import { scanTrace } from './scan-trace.ts';
 
 const DIRECT_NAMES = new Set([
   'task_plan.md', 'progress.md', 'findings.md', 'plan.md', 'PLAN.md',
@@ -303,6 +304,9 @@ function headOfFactory(): (dir: string) => string | null {
   };
 }
 
+/** 捕获循环每捕获这么多文件强制回收一次(INV-4005);测试可用 options.gcEvery 调小。 */
+export const PLAN_CAPTURE_GC_EVERY = 1_000;
+
 /**
  * 扫盘物化(mtime 门控):内容变化才捕获新快照(确定性 id 幂等);
  * 文件消失置 missing_since,重现则清掉。git 调用每轮按 root 缓存。
@@ -313,9 +317,20 @@ function headOfFactory(): (dir: string) => string | null {
  *     都只能从这抓到);项目归属用「写它的会话」的 work repo
  *  B. cwd/project-root 目录树递归(新文件尚未进遥测时的兜底)
  *  C. Spotlight mdfind(人手写的、无会话遥测的机器级兜底)
+ *
+ * 内存(INV-4005):每个文件读入的正文、按行数组、解析结果与快照 JSON 都是
+ * 用完即弃,但捕获循环是同步的紧循环,JSC 在里面不主动回收——90 天窗口冷扫
+ * 6,000 多个文件,垃圾一路叠到相位结束时 phys_footprint 487 MB(强制回收后
+ * 驻留只有 136 MB)。每捕获 PLAN_CAPTURE_GC_EVERY 个文件回收一次,与扫描
+ * 循环 yield 点的做法相同。options.gc 只给用例替换,生产走 Bun.gc。
  */
-export async function materializePlanFiles(store: Store, options: { now?: number; spotlight?: boolean } = {}): Promise<number> {
+export async function materializePlanFiles(
+  store: Store,
+  options: { now?: number; spotlight?: boolean; gcEvery?: number; gc?: () => void } = {},
+): Promise<number> {
   const now = options.now ?? Date.now();
+  const gcEvery = options.gcEvery ?? PLAN_CAPTURE_GC_EVERY;
+  const gc = options.gc ?? (() => Bun.gc(true));
   const roots = planRootsOf(store.sessionCwds(), store.projectRoots());
   const rootSet = new Set(roots);
   const repoOf = repoOfFactory();
@@ -339,6 +354,8 @@ export async function materializePlanFiles(store: Store, options: { now?: number
   const spotlit = new Set(options.spotlight === false ? [] : await spotlightPlanFiles());
 
   const candidates = new Set<string>([...touchedRepo.keys(), ...walked, ...spotlit]);
+  scanTrace(`plan-candidates roots=${roots.length} touched=${touchedRepo.size} walked=${walked.size} total=${candidates.size}`);
+  let visited = 0;
   for (const path of candidates) {
     seen.add(path);
     let stat;
@@ -396,11 +413,18 @@ export async function materializePlanFiles(store: Store, options: { now?: number
     };
     store.upsertPlanFileWithSnapshot(row);
     captured += 1;
+    visited += 1;
+    if (gcEvery > 0 && captured % gcEvery === 0) {
+      gc();
+      scanTrace(`plan-capture ${visited}/${candidates.size} captured=${captured}`);
+    }
   }
+  scanTrace(`plan-capture done=${visited}/${candidates.size} captured=${captured}`);
   // 消失的文件:置 missing_since(行保留,历史快照可查)
   for (const row of existing.values()) {
     if (seen.has(row.path) || row.missingSince != null) continue;
     if (!existsSync(row.path)) store.markPlanFileMissing(row.id, now);
   }
+  scanTrace('plan-missing-sweep');
   return captured;
 }

@@ -52,9 +52,9 @@ import { extractZcodeSessionStreaming } from './zcode-index.ts';
 import { refineRequirements } from './requirement-llm.ts';
 import { forEachJsonlLine } from './jsonl-stream.ts';
 import { readZstdLines, zstdDecompressedSize, zstdPrefix, ZSTD_INLINE_MAX_BYTES } from './zstd-stream.ts';
-import { execFileSync } from 'node:child_process';
 import { loadConfig } from './config.ts';
 import { materializePlanFiles, materializeProgressNotes, materializeTodoSnapshots } from './plans.ts';
+import { scanTrace } from './scan-trace.ts';
 import type { AgentMemoryCite, SessionCommit, SessionIndexState, SessionList, SessionRecord, SessionRepo } from './types.ts';
 import { extractAntigravitySession, antigravityTranscriptPath } from './antigravity-session.ts';
 import { extractOpencodeDb, touchesFromOpencodeDb } from './opencode-session.ts';
@@ -1321,39 +1321,6 @@ function openReadonlySqlite(path: string): Database | null {
   }
 }
 
-/** 扫描相位追踪(运维排障用):PLANOFPLAN_SCAN_TRACE=1 时向 stderr 打相位
- * 耗时与 RSS 水位,平时零成本。定位重扫内存/耗时回归(INV-1329)用。 */
-const SCAN_TRACE = process.env.PLANOFPLAN_SCAN_TRACE === '1';
-let scanTraceStartedAt = Date.now();
-let scanTraceFootprint: { at: number; mb: number } | null = null;
-/** macOS 的 phys_footprint:RSS 里大半是已释放、尚未归还内核的可回收页,驻留要看这个数。 */
-function readFootprintMb(): number | null {
-  try {
-    const out = execFileSync('/usr/bin/footprint', ['-p', String(process.pid)], { encoding: 'utf8' });
-    const match = out.match(/Footprint:\s*([\d.]+)\s*(KB|MB|GB)/);
-    if (!match) return null;
-    return Math.round(Number(match[1]) * (match[2] === 'GB' ? 1024 : match[2] === 'KB' ? 1 / 1024 : 1));
-  } catch {
-    return null; // 没有 footprint 工具(非 macOS)
-  }
-}
-function scanTrace(phase: string): void {
-  if (!SCAN_TRACE) return;
-  const elapsedS = ((Date.now() - scanTraceStartedAt) / 1000).toFixed(1);
-  const mb = (bytes: number): number => Math.round(bytes / 1_048_576);
-  // heap(已用/总量)与 external(字符串存储、ArrayBuffer 等)一起打:单看 RSS 分不清驻留与碎片。
-  // footprint 要起子进程,最多 5 秒采一次,其余时候沿用上一次的值(带 ≈)
-  const memory = process.memoryUsage();
-  const now = Date.now();
-  if (!scanTraceFootprint || now - scanTraceFootprint.at >= 5_000) {
-    const value = readFootprintMb();
-    if (value !== null) scanTraceFootprint = { at: now, mb: value };
-  }
-  const footprint = scanTraceFootprint ? ` footprint${now - scanTraceFootprint.at >= 1_000 ? '≈' : '='}${scanTraceFootprint.mb}MB` : '';
-  console.error(`[scan-trace] +${elapsedS}s ${phase} rss=${mb(memory.rss)}MB heap=${mb(memory.heapUsed)}/${mb(memory.heapTotal)}MB ext=${mb(memory.external ?? 0)}MB${footprint}`);
-  scanTraceStartedAt = Date.now();
-}
-
 export async function collectSessionCatalog(store: Store, options: SessionCollectOptions = {}): Promise<number> {
   const since = options.since ?? Date.now() - 30 * DAY_MS;
   const until = options.until ?? Date.now();
@@ -1886,6 +1853,8 @@ export async function collectSessionCatalog(store: Store, options: SessionCollec
   } catch {
     /* agent memory indexing is best-effort */
   }
+  // 记忆索引是两分多钟的同步阶段,垃圾不带到后面的物化阶段(见下方 INV-4005 注释)
+  Bun.gc(true);
   // Launch 边物化(IA 第二步):claude parent 补链 + parent_id → 边 +
   // plugin:claude 回链,幂等
   try {
@@ -1911,14 +1880,23 @@ export async function collectSessionCatalog(store: Store, options: SessionCollec
   // 计划态物化(计划研究 §5.3):TodoWrite 消息快照(纯库内)+ plan 文件
   // 扫盘(mtime 门控,增量快照)
   scanTrace('launch-links');
+  // 扫描后的物化阶段是一串同步循环,JSC 在紧循环里不主动回收,上一阶段的垃圾
+  // 会叠加到下一阶段的峰值上(INV-4005:冷扫实测 plan-files 相位结束时
+  // phys_footprint 487 MB,逐阶段回收后 136 MB)。每个阶段每轮只跑一次,
+  // 几次 full GC 的代价可以忽略;需求物化之后先回收一次再进计划态物化。
+  Bun.gc(true);
   try {
     materializeTodoSnapshots(store);
+    Bun.gc(true);
+    scanTrace('todo-snapshots');
     materializeProgressNotes(store);
+    Bun.gc(true);
+    scanTrace('progress-notes');
   } catch {
     /* todo snapshot materialization is best-effort */
   }
   try {
-    materializePlanFiles(store, { spotlight: false });
+    await materializePlanFiles(store, { spotlight: false });
   } catch {
     /* plan file materialization is best-effort */
   }
