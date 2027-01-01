@@ -167,6 +167,13 @@ interface ShellSegment {
   pipedFrom: boolean;
 }
 
+/** k 处是否是 heredoc 开头:`<<`(不是 `<<<`)后面紧跟 splitHeredocs 认得的定界符。 */
+function heredocOpenerAt(skeleton: string, k: number): RegExpExecArray | null {
+  if (!skeleton.startsWith('<<', k) || skeleton[k + 2] === '<') return null;
+  HEREDOC_OPENER_STICKY_RE.lastIndex = k;
+  return HEREDOC_OPENER_STICKY_RE.exec(skeleton);
+}
+
 /**
  * 引号感知的命令分段:分隔符在引号外才算(`git commit -m "a; b" && git push`),
  * 引号里的换行留在词内(`-m "第一行\n\n正文"`)。入参是 splitHeredocs().skeleton。
@@ -203,8 +210,7 @@ function shellSegments(skeleton: string): ShellSegment[] {
       i += skeleton[i + 1] === ch ? 2 : 1;
       continue;
     }
-    HEREDOC_OPENER_STICKY_RE.lastIndex = i;
-    const opener = skeleton.startsWith('<<', i) && skeleton[i + 2] !== '<' ? HEREDOC_OPENER_STICKY_RE.exec(skeleton) : null;
+    const opener = heredocOpenerAt(skeleton, i);
     if (opener) {
       current.words.push(opener[0]);
       current.heredocs.push(heredocCount);
@@ -230,10 +236,13 @@ function shellSegments(skeleton: string): ShellSegment[] {
         j += 1;
         continue;
       }
-      // 词尾:空白 / 分隔符 / 紧贴的 heredoc 定界符(cat<<EOF)
-      if (" \t\r\n;&|".includes(c) || (c === '<' && skeleton[j + 1] === '<' && skeleton[j + 2] !== '<')) break;
+      // 词尾:空白 / 分隔符 / 紧贴的 heredoc 开头(cat<<EOF)。只有真的 heredoc 开头才断词:
+      // `<<<`、`<<$VAR`、`<<''`、行尾的 `<<` 都不是,断在词首会切出空词、i 不前进(INV-4001)
+      if (" \t\r\n;&|".includes(c) || heredocOpenerAt(skeleton, j)) break;
       j += 1;
     }
+    // 不变量:每一轮至少前进一个字符
+    j = Math.max(j, i + 1);
     const raw = skeleton.slice(i, j);
     current.words.push(raw);
     // 引号里的 heredoc 开头(`-m "$(cat <<'EOF'`):splitHeredocs 已把正文取走,
