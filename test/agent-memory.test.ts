@@ -463,6 +463,25 @@ describe('agent 记忆:发现与索引', () => {
     }
   });
 
+  test('deleteAgentMemories 按真正删掉的行计数:不把 FTS 触发器的影子表写入算进去', () => {
+    // Bun 1.4.2 的 changes() 把 AFTER DELETE 触发器在 agent_memories_fts 影子表里的删除也计入
+    // (删 1 行报 7),1.4.4 不计;这个数不能依赖 Bun 版本。
+    const fx = makeFixture();
+    const store = openMemoryDb();
+    try {
+      indexAgentMemories(store, { ...rootsOf(fx), now: 1_000 });
+      expect(store.countAgentMemories()).toBe(4);
+      expect(store.deleteAgentMemories([fx.claudePlain, fx.codexNew])).toBe(2);
+      expect(store.countAgentMemories()).toBe(2);
+      expect(store.deleteAgentMemories([fx.claudePlain])).toBe(0); // 已经不在了
+      expect(store.deleteAgentMemories([])).toBe(0);
+    } finally {
+      store.close();
+      rmSync(fx.root, { recursive: true, force: true });
+      _clearRepoCache();
+    }
+  });
+
   test('存储目录是符号链接或普通文件:跳过并在 stats.skipped 里报告', () => {
     const fx = makeFixture();
     rmSync(fx.codexNew);

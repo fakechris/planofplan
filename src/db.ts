@@ -4437,10 +4437,12 @@ export class Store {
 
   deleteAgentMemories(paths: string[]): number {
     if (paths.length === 0) return 0;
-    const stmt = this.db.query('DELETE FROM agent_memories WHERE path = ?');
+    // AFTER DELETE 触发器会同步 agent_memories_fts。StatementResult.changes 在 Bun 1.4.2 里
+    // 把触发器的影子表写入也计入(删 1 行报 7),1.4.4 不计;按 RETURNING 的行数计数,不依赖这个差异。
+    const stmt = this.db.query('DELETE FROM agent_memories WHERE path = ? RETURNING 1');
     let removed = 0;
     this.withTransaction(() => {
-      for (const path of paths) removed += stmt.run(path).changes;
+      for (const path of paths) removed += stmt.all(path).length;
     });
     return removed;
   }
