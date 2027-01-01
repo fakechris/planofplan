@@ -20,6 +20,7 @@ import { pickRequirement } from './motivation.ts';
 import { groupCanonicalProjects, nameOfUrl, sessionProjectNames, type CanonicalProjectGroup } from './repos.ts';
 import { buildHandoffPackage, deliverHandoff, handoffProviders } from './handoff.ts';
 import { knowledgeSourceClassOf } from './knowledge-import.ts';
+import { AGENT_MEMORY_NOTICE, isAgentMemoryVisible, memoryProvenance, searchAgentMemories } from './agent-memory.ts';
 import { LLM_PROVIDERS, llmKeyFor, llmProviderStatus, synthesizeHandoffSummary, withSummary } from './llm.ts';
 import { loadConfig, saveAlertsConfig, saveLlmConfig, savePlansConfig } from './config.ts';
 import type { PlanConfig, Project, ProjectAgentStat, ProjectListItem, RequirementRecord } from './types.ts';
@@ -1585,6 +1586,32 @@ export function createServer(store: Store, scheduler: Scheduler, cfg: AppConfig,
       startExperienceSynthesis('page', maxNodes, raw?.confirm === true);
       return c.json({ ok: true, queued: true, maxNodes: maxNodes ?? 15, confirm: raw?.confirm === true });
     });
+  });
+
+  // ── Agent 记忆(INV-3747):只读检索出口。记忆恒为 agent 自报,响应里固定带标注;
+  // 隐藏/墓碑会话关联的条目不返回。全文读取用 /api/agent-memories/:id。
+
+  app.get('/api/agent-memories', (c) => {
+    const q = c.req.query('q')?.trim() ?? '';
+    const provider = c.req.query('provider')?.trim() || undefined;
+    if (provider && provider !== 'claude' && provider !== 'codex') {
+      return c.json({ ok: false, error: 'provider 必须是:claude/codex' }, 400);
+    }
+    const limit = Math.max(1, Math.min(100, Number(c.req.query('limit') ?? 30) || 30));
+    const hits = q ? searchAgentMemories(store, q, { provider: provider as 'claude' | 'codex' | undefined, limit }) : [];
+    return c.json({
+      ok: true,
+      notice: AGENT_MEMORY_NOTICE,
+      hits: hits.map((hit) => ({ ...hit, provenance: memoryProvenance(store, hit) })),
+    });
+  });
+
+  app.get('/api/agent-memories/:id', (c) => {
+    const memory = store.agentMemoryByIdOrPath(c.req.param('id'));
+    if (!memory || !isAgentMemoryVisible(store, memory)) {
+      return c.json({ ok: false, error: '找不到记忆条目(不存在,或其关联会话已隐藏/删除)' }, 404);
+    }
+    return c.json({ ok: true, notice: AGENT_MEMORY_NOTICE, memory: { ...memory, provenance: memoryProvenance(store, memory) } });
   });
 
   app.post('/api/knowledge/cards', async (c) => {

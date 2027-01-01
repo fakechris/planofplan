@@ -25,6 +25,7 @@ import { repoRefOf, sessionProjectNames } from './repos.ts';
 import { attachRepos, extractSessionRepos, TOUCH_BYTES } from './session-repos.ts';
 import { messagesFromRecord, messagesFromZcodeDb, isClaudeMetaRecord, isClaudeCompactSummary, isCodexMetaUserText, MESSAGE_PARSER_VERSION } from './transcript.ts';
 import { touchesFromRecord } from './file-touches.ts';
+import { indexAgentMemories, memoryCitesFromRecord, mergeMemoryCite } from './agent-memory.ts';
 import {
   commitMessageWitnessesFromRecord,
   commitWitnessesFromRecord,
@@ -53,7 +54,7 @@ import { refineRequirements } from './requirement-llm.ts';
 import { forEachJsonlLine } from './jsonl-stream.ts';
 import { loadConfig } from './config.ts';
 import { materializePlanFiles, materializeProgressNotes, materializeTodoSnapshots } from './plans.ts';
-import type { SessionCommit, SessionIndexState, SessionList, SessionRecord, SessionRepo } from './types.ts';
+import type { AgentMemoryCite, SessionCommit, SessionIndexState, SessionList, SessionRecord, SessionRepo } from './types.ts';
 import { extractAntigravitySession, antigravityTranscriptPath } from './antigravity-session.ts';
 import {
   extractOpencodeDb,
@@ -94,6 +95,12 @@ export interface SessionCollectOptions {
   minimaxCodeRoot?: string;
   /** Devin Desktop 应用数据根（默认 ~/Library/Application Support/Devin）。 */
   devinRoot?: string;
+  /**
+   * Agent 记忆根(INV-3747):默认 CLAUDE_CONFIG_DIR 或 ~/.claude(其下 projects/)、
+   * CODEX_HOME 或 ~/.codex(其下 memories{,_v2}/);null = 不扫。测试与隔离环境显式传。
+   */
+  claudeMemoryRoot?: string | null;
+  codexMemoryRoot?: string | null;
   /** 消息/touch/水位保留天数(目录行永久保留);0 = 关闭清理。默认取 PLANOFPLAN_MESSAGE_RETENTION_DAYS 或 60。 */
   messageRetentionDays?: number;
   /**
@@ -1110,6 +1117,12 @@ function indexSessionFileMessages(
   // 显式 GC 每 8 批一次,不影响 fsync 语义(事务仍是一个)。
   const isLargeFile = readSize > 20 * 1024 * 1024;
   let batchesSinceGc = 0;
+  // Codex 回答里的 <oai-mem-citation> → 记忆引用边(INV-3747):与消息同趟解析。
+  // 续扫时先装上该会话已有的边,同一记忆文件多次引用取行区间并集
+  const memoryCites = new Map<string, AgentMemoryCite>();
+  if (session.provider === 'codex' && canAppend) {
+    for (const cite of store.listSessionMemoryCites(session.id, 'oai-mem-citation')) memoryCites.set(cite.memoryPath, cite);
+  }
   store.withTransaction(() => {
     if (!canAppend) {
       store.deleteSessionMessages(session.id);
@@ -1133,6 +1146,13 @@ function indexSessionFileMessages(
         witnesses.push(...commitWitnessesFromRecord(session.provider, session.id, record, witnessPairing, commands));
         if (commands.length > 0) {
           messageWitnesses.push(...commitMessageWitnessesFromRecord(session.provider, session.id, record, commands));
+        }
+      }
+      if (session.provider === 'codex') {
+        for (const { record, line } of lines) {
+          for (const cite of memoryCitesFromRecord(session.id, record, line)) {
+            memoryCites.set(cite.memoryPath, mergeMemoryCite(memoryCites.get(cite.memoryPath), cite));
+          }
         }
       }
       // 写入失败直接抛出:整个文件的事务回滚,水位不前进,下一轮重试(INV-903)
@@ -1161,6 +1181,9 @@ function indexSessionFileMessages(
         }
       }
     });
+    if (session.provider === 'codex') {
+      store.replaceSessionMemoryCites(session.id, 'oai-mem-citation', [...memoryCites.values()]);
+    }
     store.upsertSessionIndexState({
       path: readPath,
       mtimeMs: readMtimeMs,
@@ -1722,6 +1745,14 @@ export async function collectSessionCatalog(store: Store, options: SessionCollec
     store.materializeProjects();
   } catch {
     /* project materialization is best-effort */
+  }
+  // Agent 记忆只读索引(INV-3747):Claude auto-memory 与 Codex learned memory。
+  // 来源会话靠 sessions 行反查,所以放在会话扫描之后;失败不拖垮目录扫描
+  scanTrace('agent-memory');
+  try {
+    indexAgentMemories(store, { claudeRoot: options.claudeMemoryRoot, codexRoot: options.codexMemoryRoot });
+  } catch {
+    /* agent memory indexing is best-effort */
   }
   // Launch 边物化(IA 第二步):claude parent 补链 + parent_id → 边 +
   // plugin:claude 回链,幂等

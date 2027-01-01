@@ -739,6 +739,72 @@ export type KnowledgeCardStatus = 'candidate' | 'reviewed' | 'rejected';
 export const KNOWLEDGE_SOURCE_CLASSES = ['user_direct', 'local_verified', 'agent_inferred', 'external_untrusted', 'unknown'] as const;
 export type KnowledgeCardSourceClass = (typeof KNOWLEDGE_SOURCE_CLASSES)[number];
 
+// ── Agent 记忆(INV-3747):Claude auto-memory 与 Codex learned memory 的只读索引 ──
+
+/** 记忆文件来自哪个 agent 的目录。 */
+export type AgentMemoryProvider = 'claude' | 'codex';
+
+/** 记忆正文的一个分节(按 markdown 标题切分);标题之前的引言 heading 为空串。 */
+export interface AgentMemorySection {
+  /** 标题级别(1–6);引言为 0。 */
+  level: number;
+  heading: string;
+  body: string;
+}
+
+/**
+ * 一条 agent 记忆(L1,可随索引重建)。内容恒为 agent 自报:能检索、带出处,
+ * 但不是人核对过的事实,不自动成为 reviewed 知识。
+ */
+export interface AgentMemoryRecord {
+  /** `${provider}:${sha256(path) 前 16 位}`,确定性 id。 */
+  id: string;
+  provider: AgentMemoryProvider;
+  /** 记忆文件的绝对路径(L0,只读)。 */
+  path: string;
+  /** 文件内容 sha256;增量水位按它判定,不按 mtime。 */
+  contentHash: string;
+  /** Claude originSessionId / Codex thread_id 原值;没写为 null。 */
+  originNativeId: string | null;
+  /** 索引里连得上的来源会话 id(provider:native_id);连不上为 null。 */
+  originSession: string | null;
+  /** cwd 落在已识别仓库内时的仓库 URL(归一化);否则 null。 */
+  repo: string | null;
+  title: string | null;
+  /** 一行描述:Claude 的 description 字段 / Codex 标题后的首段。 */
+  description: string | null;
+  sections: AgentMemorySection[];
+  cwd: string | null;
+  /** Codex 头部的 git_branch;Claude 为 null。 */
+  gitBranch: string | null;
+  /** Codex 头部的 rollout_path;Claude 为 null。 */
+  rolloutPath: string | null;
+  /** Claude frontmatter 的 name;Codex 为 null。 */
+  name: string | null;
+  nodeType: string | null;
+  type: string | null;
+  /** Claude modified / Codex updated_at,毫秒;没写为 null。 */
+  updatedAt: number | null;
+  /** 文件 mtime(毫秒),只作记录,不参与水位判定。 */
+  mtime: number;
+  size: number;
+  firstSeenAt: number;
+}
+
+/** 会话 → 记忆的引用边:Codex 回答里的 <oai-mem-citation>,或 Claude 的 originSessionId 反查。 */
+export interface AgentMemoryCite {
+  sessionId: string;
+  /** Codex 引用:引用里原样的相对路径(rollout_summaries/<名>.md);origin 边:记忆文件绝对路径。 */
+  memoryPath: string;
+  /** 引用的行区间,如 "19-31,40-41";origin 边为 null。 */
+  lines: string | null;
+  source: 'oai-mem-citation' | 'origin';
+  /** 引用所在的消息 id(供 pop: 消息级引用);origin 边为 null。 */
+  messageId: string | null;
+  /** 引用块 <rollout_ids> 里合法的 UUID(所描述的线程);非法的已忽略。 */
+  rolloutIds: string[];
+}
+
 export interface KnowledgeCardSourceRef {
   /** @session:{id} / requirement id / commit sha / 自由 url */
   ref: string;

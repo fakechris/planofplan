@@ -325,7 +325,9 @@ export const TOOL_INPUT_MAX = 2_000;
 //      存量会话就不会重新解析,修复对新解析的字节才生效——全量重扫一次补齐
 // v16: commit message 目击(INV-3296):git commit 命令里写明的消息全文。同是消息
 //      解析的副产品,存量会话要重新解析一次才会补出(首趟 90 天扫描约 8 分钟)
-export const MESSAGE_PARSER_VERSION = 16;
+// v17: Codex 回答里的 <oai-mem-citation> 记忆引用边(INV-3747):同是消息解析的
+//      副产品,存量会话要重新解析一次才会补出
+export const MESSAGE_PARSER_VERSION = 17;
 
 function clipField(text: string, max = MESSAGE_TEXT_MAX): string {
   return text.length > max ? `${text.slice(0, max)}…` : text;

@@ -51,6 +51,7 @@ planofplan usage [--json] [--provider sl] 全 plan 配额输出
 planofplan tokens [--json] [--days N] [--provider sl] token usage & spend 报表
 planofplan sessions [--json] [--days N] [--provider sl] [--search q] [--refresh] 本地 session 目录
 planofplan knowledge import <交接包.md> [--repo r] [--all] [--dry-run] [--json]  交接包「经验候选」段里勾选的条目导入为 candidate 经验卡（INV-3647）
+planofplan knowledge import --from-memory <path|id> --kind constraint|decision|failed-attempt [--problem s] [--action s] [--repo r] [--dry-run] [--json]  把一条 agent 记忆导入为 candidate 经验卡（INV-3747）
 planofplan skills [--json] [--search q] [--refresh] 本机 coding agent skills 目录
 planofplan pricing refresh|status        拉取 / 查看 LiteLLM 模型价格快照
 planofplan hook install [--repo 路径]    装 commit trailer 钩子（见下文 declared 归因）
@@ -153,6 +154,15 @@ daemon 在 `POST http://localhost:<port>/mcp` 提供只读 MCP（streamable HTTP
   的五元组契约（path/summary/interface/invariants/side_effects），断言每条带可解析
   证据引用与等级（无证据不入库）；合成走 `planofplan experience --refresh`
   （单飞子进程，超 15 节点安全门需 `--yes`）
+- `agent_memory_search` / `agent_memory_read` 检索与读取 agent 自己写下的记忆笔记
+  （Claude auto-memory 与 Codex learned memory，INV-3747；只读 L0 源，随会话扫描建
+  L1 索引）：中文 ≥ 3 字符按子串命中，结果带来源会话 `@session:{…}` 与 `pop:` 引用、
+  引用它的 Codex 回答（消息级 `pop:` 与行区间）、文件路径、`content_hash`、`updated_at`，
+  并固定标注“agent 自报 · 未审核 · 不作依据”——它是 agent 自述，不是人核对过的事实，
+  不进默认建议；隐藏或已删除会话关联的条目不返回。HTTP 同源：
+  `GET /api/agent-memories?q=…&provider=claude|codex`、`GET /api/agent-memories/:id`。
+  交接包 References 的「关联记忆」小节列出与源会话关联的条目（有界、不内联全文）；
+  人工选中的条目可用 `planofplan knowledge import --from-memory` 落为 candidate 经验卡
 
 交接包（handoff）与 agent 产出文本中的会话指针统一为 `@session:{<sessionId>}`
 引用格式：后继 agent 拿到引用可直接调 `read_session` 深读（两跳：先取 `SourceRef`

@@ -3,6 +3,10 @@ import { isFtsQueryError, likeAllTerms, likeClauses, likeSnippet, planMessageQue
 import { redactNullable } from './redact.ts';
 import { createHash } from 'node:crypto';
 import type {
+  AgentMemoryCite,
+  AgentMemoryProvider,
+  AgentMemoryRecord,
+  AgentMemorySection,
   FileTouchSession,
   PlanConfig,
   PlanStateRow,
@@ -123,6 +127,33 @@ END`,
   SELECT new.rowid, new.text WHERE ${searchableRowSql('new')};
 END`,
   ];
+}
+
+type AgentMemoryRow = {
+  id: string; provider: string; path: string; content_hash: string; origin_native_id: string | null;
+  origin_session: string | null; repo: string | null; title: string | null; description: string | null;
+  sections: string; cwd: string | null; git_branch: string | null; rollout_path: string | null; name: string | null;
+  node_type: string | null; type: string | null; updated_at: number | null; mtime: number; size: number;
+  first_seen_at: number; search_text: string;
+};
+
+function parseJsonArray<T>(text: string | null | undefined): T[] {
+  if (!text) return [];
+  try {
+    const parsed = JSON.parse(text) as unknown;
+    return Array.isArray(parsed) ? parsed as T[] : [];
+  } catch {
+    return [];
+  }
+}
+
+/** 进 FTS 的可检索正文:标题、描述、各分节标题与正文(全部是记忆文件的原话)。 */
+function agentMemorySearchText(memory: Pick<AgentMemoryRecord, 'title' | 'description' | 'sections'>): string {
+  return [
+    memory.title ?? '',
+    memory.description ?? '',
+    ...memory.sections.flatMap((section) => [section.heading, section.body]),
+  ].filter(Boolean).join('\n');
 }
 
 const SCHEMA = `
@@ -466,6 +497,62 @@ CREATE TABLE IF NOT EXISTS knowledge_cards (
   updated_at INTEGER NOT NULL
 );
 CREATE INDEX IF NOT EXISTS idx_knowledge_cards_repo ON knowledge_cards(repo, status, updated_at);
+-- Agent 记忆(INV-3747):Claude auto-memory 与 Codex learned memory 的只读索引。
+-- L1 可重建(删库后由扫描器从 L0 记忆文件重建);内容恒为 agent 自报,不进
+-- 默认建议。水位按 content_hash(agent-memory.ts),mtime 只作记录。
+CREATE TABLE IF NOT EXISTS agent_memories (
+  id TEXT PRIMARY KEY,
+  provider TEXT NOT NULL,
+  path TEXT NOT NULL UNIQUE,
+  content_hash TEXT NOT NULL,
+  origin_native_id TEXT,
+  origin_session TEXT,
+  repo TEXT,
+  title TEXT,
+  description TEXT,
+  sections TEXT NOT NULL DEFAULT '[]',
+  cwd TEXT,
+  git_branch TEXT,
+  rollout_path TEXT,
+  name TEXT,
+  node_type TEXT,
+  type TEXT,
+  updated_at INTEGER,
+  mtime INTEGER NOT NULL DEFAULT 0,
+  size INTEGER NOT NULL DEFAULT 0,
+  first_seen_at INTEGER NOT NULL,
+  search_text TEXT NOT NULL DEFAULT ''
+);
+CREATE INDEX IF NOT EXISTS idx_agent_memories_origin ON agent_memories(origin_session);
+-- 与 session_messages_fts 同一 trigram 口径的独立 FTS 表(记忆正文可按中文子串检索)。
+CREATE VIRTUAL TABLE IF NOT EXISTS agent_memories_fts USING fts5(
+  search_text, content=agent_memories, content_rowid=rowid, tokenize='trigram');
+CREATE TRIGGER IF NOT EXISTS agent_memories_fts_ai AFTER INSERT ON agent_memories BEGIN
+  INSERT INTO agent_memories_fts(rowid, search_text) VALUES (new.rowid, new.search_text);
+END;
+CREATE TRIGGER IF NOT EXISTS agent_memories_fts_ad AFTER DELETE ON agent_memories BEGIN
+  INSERT INTO agent_memories_fts(agent_memories_fts, rowid, search_text)
+  VALUES ('delete', old.rowid, old.search_text);
+END;
+CREATE TRIGGER IF NOT EXISTS agent_memories_fts_au AFTER UPDATE ON agent_memories BEGIN
+  INSERT INTO agent_memories_fts(agent_memories_fts, rowid, search_text)
+  VALUES ('delete', old.rowid, old.search_text);
+  INSERT INTO agent_memories_fts(rowid, search_text) VALUES (new.rowid, new.search_text);
+END;
+-- 会话 → 记忆的引用边:Codex 回答里的 <oai-mem-citation>(source=oai-mem-citation,
+-- memory_path 是引用里原样的相对路径),或 Claude originSessionId / Codex thread_id
+-- 反查命中的来源会话(source=origin,memory_path 是记忆文件绝对路径)。同一边的
+-- 多次引用按 memory_path 合并(行区间并集)。
+CREATE TABLE IF NOT EXISTS session_memory_cites (
+  session_id TEXT NOT NULL,
+  memory_path TEXT NOT NULL,
+  source TEXT NOT NULL,
+  lines TEXT,
+  message_id TEXT,
+  rollout_ids TEXT NOT NULL DEFAULT '[]',
+  PRIMARY KEY (session_id, memory_path, source)
+);
+CREATE INDEX IF NOT EXISTS idx_session_memory_cites_memory ON session_memory_cites(memory_path);
 -- 经验图谱节点(INV-2169,M8):path/summary/interface/invariants/side_effects
 -- 五元组。L1 可重建数据(与 session_user_meta 状态层隔离);同自然键
 -- (node_kind,path)至多一行 active(部分唯一索引),内容变更走 superseded
@@ -2909,6 +2996,7 @@ export class Store {
       this.db.query('DELETE FROM todo_snapshots WHERE session_id = ?').run(id);
       this.db.query('DELETE FROM progress_notes WHERE session_id = ?').run(id);
       this.db.query('DELETE FROM session_repos WHERE session_id = ?').run(id);
+      this.db.query('DELETE FROM session_memory_cites WHERE session_id = ?').run(id);
       this.db.query('DELETE FROM sessions WHERE id = ?').run(id);
     });
   }
@@ -4278,6 +4366,199 @@ export class Store {
        LIMIT ?`,
     ).all(...patterns, limit) as Array<{ sessionId: string; text: string | null }>;
     return aggregateMessageHits(rows.map((row) => ({ sessionId: row.sessionId, snippet: likeSnippet(row.text ?? '', terms) })));
+  }
+
+  // ── Agent 记忆(INV-3747) ──────────────────────────────────────────
+  // 发现、解析与水位在 agent-memory.ts;这里只管存取。记忆恒为 agent 自报:
+  // 隐藏/墓碑会话关联的条目由读取面(同文件)过滤,不在这里删行。
+
+  private agentMemoryRowToRecord(row: AgentMemoryRow): AgentMemoryRecord {
+    return {
+      id: row.id,
+      provider: row.provider as AgentMemoryProvider,
+      path: row.path,
+      contentHash: row.content_hash,
+      originNativeId: row.origin_native_id,
+      originSession: row.origin_session,
+      repo: row.repo,
+      title: row.title,
+      description: row.description,
+      sections: parseJsonArray<AgentMemorySection>(row.sections),
+      cwd: row.cwd,
+      gitBranch: row.git_branch,
+      rolloutPath: row.rollout_path,
+      name: row.name,
+      nodeType: row.node_type,
+      type: row.type,
+      updatedAt: row.updated_at,
+      mtime: row.mtime,
+      size: row.size,
+      firstSeenAt: row.first_seen_at,
+    };
+  }
+
+  /** 按 path 幂等落库;first_seen_at 不被重写刷新(水位与去重由调用方按 content_hash 判定)。 */
+  upsertAgentMemories(rows: AgentMemoryRecord[]): void {
+    if (rows.length === 0) return;
+    const stmt = this.db.query(
+      `INSERT INTO agent_memories (
+        id, provider, path, content_hash, origin_native_id, origin_session, repo, title, description,
+        sections, cwd, git_branch, rollout_path, name, node_type, type, updated_at, mtime, size,
+        first_seen_at, search_text
+      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+      ON CONFLICT(path) DO UPDATE SET
+        content_hash = excluded.content_hash,
+        origin_native_id = excluded.origin_native_id,
+        origin_session = excluded.origin_session,
+        repo = excluded.repo,
+        title = excluded.title,
+        description = excluded.description,
+        sections = excluded.sections,
+        cwd = excluded.cwd,
+        git_branch = excluded.git_branch,
+        rollout_path = excluded.rollout_path,
+        name = excluded.name,
+        node_type = excluded.node_type,
+        type = excluded.type,
+        updated_at = excluded.updated_at,
+        mtime = excluded.mtime,
+        size = excluded.size`,
+    );
+    this.withTransaction(() => {
+      for (const r of rows) {
+        stmt.run(
+          r.id, r.provider, r.path, r.contentHash, r.originNativeId, r.originSession, r.repo, r.title, r.description,
+          JSON.stringify(r.sections), r.cwd, r.gitBranch, r.rolloutPath, r.name, r.nodeType, r.type, r.updatedAt,
+          r.mtime, r.size, r.firstSeenAt, agentMemorySearchText(r),
+        );
+      }
+    });
+  }
+
+  deleteAgentMemories(paths: string[]): number {
+    if (paths.length === 0) return 0;
+    // AFTER DELETE 触发器会同步 agent_memories_fts。StatementResult.changes 在 Bun 1.4.2 里
+    // 把触发器的影子表写入也计入(删 1 行报 7),1.4.4 不计;按 RETURNING 的行数计数,不依赖这个差异。
+    const stmt = this.db.query('DELETE FROM agent_memories WHERE path = ? RETURNING 1');
+    let removed = 0;
+    this.withTransaction(() => {
+      for (const path of paths) removed += stmt.all(path).length;
+    });
+    return removed;
+  }
+
+  agentMemoryByPath(path: string): AgentMemoryRecord | null {
+    const row = this.db.query('SELECT * FROM agent_memories WHERE path = ?').get(path) as AgentMemoryRow | null;
+    return row ? this.agentMemoryRowToRecord(row) : null;
+  }
+
+  agentMemoryById(id: string): AgentMemoryRecord | null {
+    const row = this.db.query('SELECT * FROM agent_memories WHERE id = ?').get(id) as AgentMemoryRow | null;
+    return row ? this.agentMemoryRowToRecord(row) : null;
+  }
+
+  /** id 或文件路径都行(CLI / MCP 的入参约定)。 */
+  agentMemoryByIdOrPath(idOrPath: string): AgentMemoryRecord | null {
+    return this.agentMemoryById(idOrPath) ?? this.agentMemoryByPath(idOrPath);
+  }
+
+  listAgentMemories(): AgentMemoryRecord[] {
+    return (this.db.query('SELECT * FROM agent_memories ORDER BY updated_at DESC, path').all() as AgentMemoryRow[])
+      .map((row) => this.agentMemoryRowToRecord(row));
+  }
+
+  countAgentMemories(): number {
+    return (this.db.query('SELECT count(*) AS n FROM agent_memories').get() as { n: number }).n;
+  }
+
+  /**
+   * 记忆正文检索:与 searchSessionMessages 同一套查询规划(≥3 字符走 FTS trigram,
+   * 更短的词 LIKE,同一语句里全部必含;全是短词时纯 LIKE)。隐藏/墓碑过滤在
+   * agent-memory.ts(要联 session_user_meta),这里只按相关度返回,调用方多取再滤。
+   */
+  searchAgentMemories(query: string, limit = 30): Array<AgentMemoryRecord & { snippet: string }> {
+    const plan = planMessageQuery(query);
+    if (plan.terms.length === 0) return [];
+    if (plan.match == null) return this.searchAgentMemoriesLike(plan.likes, plan.terms, limit);
+    const shortTerms = plan.likes.length > 0 ? ` AND ${likeClauses('m.search_text', plan.likes.length)}` : '';
+    try {
+      const rows = this.db.query(
+        `SELECT m.*,
+                snippet(agent_memories_fts, 0, char(1), char(2), '…', 24) AS snippet,
+                bm25(agent_memories_fts) AS rank
+         FROM agent_memories_fts
+         JOIN agent_memories m ON m.rowid = agent_memories_fts.rowid
+         WHERE agent_memories_fts MATCH ?${shortTerms}
+         ORDER BY rank
+         LIMIT ?`,
+      ).all(plan.match, ...plan.likes, limit) as Array<AgentMemoryRow & { snippet: string; rank: number }>;
+      return rows.map((row) => ({ ...this.agentMemoryRowToRecord(row), snippet: row.snippet }));
+    } catch (error) {
+      // 只有 FTS 拒绝查询本身才兜底到 LIKE;库锁/损坏等错误照常抛出(INV-904)
+      if (!isFtsQueryError(error)) throw error;
+      return this.searchAgentMemoriesLike(likeAllTerms(plan), plan.terms, limit);
+    }
+  }
+
+  private searchAgentMemoriesLike(patterns: string[], terms: string[], limit: number): Array<AgentMemoryRecord & { snippet: string }> {
+    const rows = this.db.query(
+      `SELECT m.*, m.search_text AS text
+       FROM agent_memories m
+       WHERE ${likeClauses('m.search_text', patterns.length)}
+       ORDER BY updated_at DESC, path
+       LIMIT ?`,
+    ).all(...patterns, limit) as Array<AgentMemoryRow & { text: string }>;
+    return rows.map((row) => ({ ...this.agentMemoryRowToRecord(row), snippet: likeSnippet(row.text ?? '', terms) }));
+  }
+
+  /** 某会话某一来源的引用边整体替换(消息索引全量/续扫后调用;合并逻辑在 agent-memory.ts)。 */
+  replaceSessionMemoryCites(sessionId: string, source: AgentMemoryCite['source'], rows: Omit<AgentMemoryCite, 'sessionId' | 'source'>[]): void {
+    this.withTransaction(() => {
+      this.db.query('DELETE FROM session_memory_cites WHERE session_id = ? AND source = ?').run(sessionId, source);
+      const stmt = this.db.query(
+        `INSERT OR REPLACE INTO session_memory_cites (session_id, memory_path, source, lines, message_id, rollout_ids)
+         VALUES (?, ?, ?, ?, ?, ?)`,
+      );
+      for (const row of rows) stmt.run(sessionId, row.memoryPath, source, row.lines, row.messageId, JSON.stringify(row.rolloutIds));
+    });
+  }
+
+/** 某一来源的引用边整体替换(origin 边每轮索引后按 agent_memories 重建)。 */
+  replaceMemoryCitesBySource(source: AgentMemoryCite['source'], rows: AgentMemoryCite[]): void {
+    this.withTransaction(() => {
+      this.db.query('DELETE FROM session_memory_cites WHERE source = ?').run(source);
+      const stmt = this.db.query(
+        `INSERT OR REPLACE INTO session_memory_cites (session_id, memory_path, source, lines, message_id, rollout_ids)
+         VALUES (?, ?, ?, ?, ?, ?)`,
+      );
+      for (const row of rows) stmt.run(row.sessionId, row.memoryPath, source, row.lines, row.messageId, JSON.stringify(row.rolloutIds));
+    });
+  }
+
+  listSessionMemoryCites(sessionId?: string, source?: AgentMemoryCite['source']): AgentMemoryCite[] {
+    const clauses: string[] = [];
+    const params: string[] = [];
+    if (sessionId != null) { clauses.push('session_id = ?'); params.push(sessionId); }
+    if (source != null) { clauses.push('source = ?'); params.push(source); }
+    const rows = this.db.query(
+      `SELECT session_id, memory_path, source, lines, message_id, rollout_ids FROM session_memory_cites
+       ${clauses.length > 0 ? `WHERE ${clauses.join(' AND ')}` : ''}
+       ORDER BY session_id, memory_path`,
+    ).all(...params) as Array<{ session_id: string; memory_path: string; source: string; lines: string | null; message_id: string | null; rollout_ids: string }>;
+    return rows.map((row) => ({
+      sessionId: row.session_id,
+      memoryPath: row.memory_path,
+      source: row.source as AgentMemoryCite['source'],
+      lines: row.lines,
+      messageId: row.message_id,
+      rolloutIds: parseJsonArray<string>(row.rollout_ids),
+    }));
+  }
+
+  /** provider + native_id → 会话 id(记忆的来源会话反查);不在索引里为 null。 */
+  sessionIdByNativeId(provider: string, nativeId: string): string | null {
+    const row = this.db.query('SELECT id FROM sessions WHERE provider = ? AND native_id = ?').get(provider, nativeId) as { id: string } | null;
+    return row?.id ?? null;
   }
 
   // ── 仓库 Commit 级多 Agent 与模型归因缓存(INV-2195) ────────────────

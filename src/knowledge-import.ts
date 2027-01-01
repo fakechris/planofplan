@@ -17,11 +17,13 @@
  */
 import { readFileSync } from 'node:fs';
 import { createHash } from 'node:crypto';
-import { join } from 'node:path';
+import { basename, join } from 'node:path';
+import { isAgentMemoryVisible } from './agent-memory.ts';
 import { ensureHome } from './config.ts';
 import { openDb, type Store } from './db.ts';
 import { isValidEvidenceRef } from './experience-graph.ts';
 import { CANDIDATES_HEADER, CANDIDATES_MARKER, extractSessionRefs } from './handoff.ts';
+import { canonicalRepoUrl } from './repos.ts';
 import { KNOWLEDGE_SOURCE_CLASSES, type KnowledgeCardKind, type KnowledgeCardSourceClass, type KnowledgeCardSourceRef } from './types.ts';
 
 const KINDS: readonly KnowledgeCardKind[] = ['constraint', 'decision', 'failed-attempt'];
@@ -282,9 +284,109 @@ export function importExperienceCandidates(
   return result;
 }
 
+// ── 记忆条目 → candidate 卡(INV-3747) ─────────────────────────────
+
+export interface MemoryImportResult {
+  /** 建卡(或将建卡)或已存在为 true;任何原因没建为 false,原因在 reason。 */
+  ok: boolean;
+  source: 'memory';
+  dryRun: boolean;
+  memory: { id: string; provider: string; path: string; contentHash: string; title: string | null } | null;
+  reason: string | null;
+  /** 内容相同的卡已在库里(幂等跳过,不动它的状态)。 */
+  exists: boolean;
+  card: KnowledgeImportResult['created'][number] | null;
+}
+
+/**
+ * 人工选中的一条 agent 记忆 → candidate + agent_inferred 经验卡。
+ * - 条目按 id 或文件路径指定;关联隐藏/墓碑会话的条目不建卡。
+ * - 连不上来源会话的条目不建卡(沿用"无来源不建卡")。
+ * - 卡的问题/结论默认取记忆的原话(标题 → description → 首段),人工可用
+ *   problem / action 改写;kind 必须由人指定——不从内容猜分类。
+ * - sourceRefs = 来源会话 @session:{…} + 记忆文件路径 + content_hash;
+ *   卡 id 与交接包导入同一算法,重复导入幂等,已审核的卡不改回 candidate。
+ */
+export function importMemoryAsCandidate(
+  store: Store,
+  idOrPath: string,
+  options: { kind?: string; problem?: string; action?: string; repo?: string | null; dryRun?: boolean } = {},
+): MemoryImportResult {
+  const result: MemoryImportResult = {
+    ok: false, source: 'memory', dryRun: options.dryRun === true, memory: null, reason: null, exists: false, card: null,
+  };
+  const memory = store.agentMemoryByIdOrPath(idOrPath.trim());
+  if (!memory) {
+    result.reason = `找不到记忆条目:${idOrPath}(先跑一轮扫描,再用 agent_memory_search 查它的 id)`;
+    return result;
+  }
+  result.memory = { id: memory.id, provider: memory.provider, path: memory.path, contentHash: memory.contentHash, title: memory.title };
+  const kind = KINDS.find((value) => value === options.kind);
+  if (!kind) {
+    result.reason = `kind 非法:${options.kind ?? '(未写)'}(kind 取 ${KINDS.join(' / ')};记忆是 agent 自报的原话,分类由人选,不从内容猜)`
+      + ` — 用法: planofplan knowledge import --from-memory <path|id> --kind <${KINDS.join('|')}> [--problem …] [--action …] [--repo …] [--dry-run] [--json]`;
+    return result;
+  }
+  if (!isAgentMemoryVisible(store, memory)) {
+    result.reason = '该记忆条目关联的会话已隐藏或删除,不建卡';
+    return result;
+  }
+  const sessionId = memory.originSession;
+  if (!sessionId || store.getSession(sessionId) == null) {
+    result.reason = '连不上来源会话:无来源不建卡(记忆没写来源,或来源会话不在索引里)';
+    return result;
+  }
+  const problem = collapse(options.problem ?? memory.title ?? memory.name ?? memory.description ?? basename(memory.path));
+  const action = collapse(options.action ?? memory.description ?? memory.sections[0]?.body ?? '');
+  if (!problem || !action) {
+    result.reason = `卡的问题或结论为空:${!problem ? '问题' : '结论'}取不到原话,请用 --problem / --action 给出`;
+    return result;
+  }
+  const sourceSessionRef = `@session:{${sessionId}}`;
+  const id = candidateCardId(sourceSessionRef, kind, problem, action);
+  if (store.knowledgeCardById(id)) {
+    result.exists = true;
+    result.ok = true;
+    return result;
+  }
+  const workRepo = store.listSessionRepos(sessionId).find((repo) => repo.role === 'work')?.url ?? null;
+  const repo = options.repo?.trim() || (workRepo ? canonicalRepoUrl(workRepo) : null) || memory.repo;
+  const sourceRefs: KnowledgeCardSourceRef[] = [
+    { ref: sourceSessionRef, note: `来源会话(agent 记忆 ${memory.provider === 'codex' ? 'thread_id' : 'originSessionId'})` },
+    { ref: memory.path, note: '记忆文件' },
+    { ref: memory.contentHash, note: 'content_hash' },
+  ];
+  if (!options.dryRun) {
+    store.upsertKnowledgeCard({
+      id,
+      kind,
+      problem,
+      action,
+      preconditions: null,
+      repo,
+      scopePaths: [],
+      repoRevision: null,
+      versionRange: null,
+      sourceRefs,
+      counterexamples: [],
+      status: 'candidate', // 导入即候选;状态只经人工署名晋级
+      sourceClass: 'agent_inferred',
+      reviewer: null,
+      reviewedAt: null,
+      expiresAt: null,
+      createdAt: 0,
+      updatedAt: 0,
+    });
+  }
+  result.card = { id, kind, problem, action, repo, sourceRefs };
+  result.ok = true;
+  return result;
+}
+
 // ── CLI:planofplan knowledge import ──────────────────────────────
 
-const USAGE = '用法: planofplan knowledge import <交接包.md> [--repo <url|名>] [--all] [--dry-run] [--json] [--db 路径]';
+const USAGE = '用法: planofplan knowledge import <交接包.md> [--repo <url|名>] [--all] [--dry-run] [--json] [--db 路径]'
+  + '\n      planofplan knowledge import --from-memory <path|id> --kind <constraint|decision|failed-attempt> [--problem …] [--action …] [--repo …] [--dry-run] [--json] [--db 路径]';
 
 /**
  * `planofplan knowledge import`。返回退出码:0 = 有条目被导入(或将导入)或全部已存在;
@@ -300,14 +402,19 @@ export async function runKnowledgeImport(
     const at = args.indexOf(flag);
     return at >= 0 ? args[at + 1] : undefined;
   };
-  const valueFlags = new Set(['--repo', '--db']);
-  const file = args.find((arg, index) => !arg.startsWith('-') && !valueFlags.has(args[index - 1] ?? ''));
+  const valueFlags = new Set(['--repo', '--db', '--kind', '--problem', '--action']);
+  const fromMemoryAt = args.indexOf('--from-memory');
+  const memoryTarget = fromMemoryAt >= 0 ? args[fromMemoryAt + 1] : undefined;
+  const file = fromMemoryAt >= 0
+    ? memoryTarget && !memoryTarget.startsWith('-') ? memoryTarget : undefined
+    : args.find((arg, index) => !arg.startsWith('-') && !valueFlags.has(args[index - 1] ?? ''));
   if (!file) {
     log(USAGE);
     return 1;
   }
   const store = openDb(options.dbPath ?? valueOf('--db') ?? join(ensureHome(), 'planofplan.db'));
   try {
+    if (fromMemoryAt >= 0) return runMemoryImport(store, file, args, { log, valueOf, dryRun: args.includes('--dry-run') });
     let markdown: string;
     try {
       markdown = readFileSync(file, 'utf8');
@@ -337,6 +444,41 @@ export async function runKnowledgeImport(
   } finally {
     store.close();
   }
+}
+
+/** `--from-memory`:一条 agent 记忆 → candidate 卡(见 importMemoryAsCandidate)。 */
+function runMemoryImport(
+  store: Store,
+  target: string,
+  args: string[],
+  context: { log: (line: string) => void; valueOf: (flag: string) => string | undefined; dryRun: boolean },
+): number {
+  const { log } = context;
+  const result = importMemoryAsCandidate(store, target, {
+    kind: context.valueOf('--kind'),
+    problem: context.valueOf('--problem'),
+    action: context.valueOf('--action'),
+    repo: context.valueOf('--repo'),
+    dryRun: context.dryRun,
+  });
+  if (args.includes('--json')) {
+    log(JSON.stringify({ ...result, target }, null, 2));
+    return result.ok ? 0 : 1;
+  }
+  if (result.memory) log(`记忆条目 · [${result.memory.provider}] ${result.memory.title ?? '--'} · ${result.memory.path}`);
+  if (!result.ok) {
+    log(`没有建卡:${result.reason}`);
+    return 1;
+  }
+  if (result.exists) {
+    log('已存在内容相同的卡(未改动;已审核或已拒绝的卡不会改回 candidate)');
+    return 0;
+  }
+  const verb = result.dryRun ? '将导入' : '导入';
+  log(`${verb} 1 张 candidate 卡(agent 自报 · 未审核,不作依据):${result.card!.id} [${result.card!.kind}]`);
+  log(`  ${clip(result.card!.problem, 60)} → ${clip(result.card!.action, 60)}`);
+  log(`  来源会话连得上;sourceRefs = @session:{…} + 记忆文件路径 + content_hash · repo ${result.card!.repo ?? '--'}`);
+  return 0;
 }
 
 /** `planofplan knowledge` 的入口:目前只有 import 子命令。 */
