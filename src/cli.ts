@@ -4,7 +4,8 @@ import { join } from 'node:path';
 import { ensureHome, loadConfig, removeEmptyLegacyIndex, saveAlertsConfig } from './config.ts';
 import { Store, openDb, openMemoryDb } from './db.ts';
 import { Scheduler, buildOverview, formatResetCountdown, type OverviewPlan } from './core.ts';
-import { createServer } from './server.ts';
+import { createServer, DAEMON_BUSY_TIMEOUT_MS } from './server.ts';
+import { runHousekeeping } from './maintenance.ts';
 import { readCredential, writeCredential, deleteCredential } from './auth.ts';
 import { refreshKimiBrowserSession } from './adapters/kimi.ts';
 import { KIMI_BROWSERS, type KimiBrowser } from './browser-cookies.ts';
@@ -61,6 +62,7 @@ function help(): void {
   planofplan alerts [--usage N|off] [--balance N|off]  查看/设置额度告警阈值(通知由菜单栏 app 发出)
   planofplan status                         各 plan 调度/凭据/最近抓取状态
   planofplan refresh [slug]                 手动刷新一个/全部 plan
+  planofplan db maintain [--json] [--db 路径]  housekeeping 子进程:清理过期配额快照 + FTS 合并(daemon 自动派生)
   planofplan browser-auth                  读取 Safari kimi-auth 并刷新 Kimi
   planofplan factory-auth                  从 droid CLI 登录态导入 Factory 会话（会消耗 CLI 的 refresh token）
   planofplan auth set <slug> --key <v>     存手动 API Key（~/.planofplan/credentials.json, 0600）
@@ -276,6 +278,10 @@ async function serve(): Promise<void> {
 
   syncStore(store, cfg);
   if (f.demo) seedDemo(store);
+  // 开始服务后主连接的等锁时长收到 1s:此后的写都走 writeLane 异步等锁(INV-2076),这个值只
+  // 兜住漏网的同步写与读。上面的开库迁移与 syncStore 仍按缺省 15s 等——上一个 daemon 派生的
+  // 子进程可能还在写,启动阶段的同步写不该因为它直接失败。
+  if (!f.demo) store.setBusyTimeoutMs(DAEMON_BUSY_TIMEOUT_MS);
 
   const scheduler = new Scheduler(store, cfg);
 
@@ -646,6 +652,28 @@ async function repoHistoryCmd(): Promise<void> {
   console.log(`  接力提交: ${totalRelays} (跨Agent ${rc.crossAgentCode} / 跨模型 ${rc.crossModelCode} / 多子会话 ${rc.multiSessionCode} / 写→合 ${rc.writeThenMerge})`);
 }
 
+// ── db ─────────────────────────────────────────────────────────────
+// housekeeping 子进程(daemon 经 Scheduler 的维护 runner 派生,INV-2076):过期配额快照
+// 清理 + FTS 死段合并是秒级写,放在主线程上会按住事件循环,写锁被扫描子进程占着时还要
+// 先同步等锁。也可以手动跑。按子进程的缺省时长(15s)等锁。
+async function dbCmd(): Promise<void> {
+  const f = flags();
+  const sub = argv[1];
+  if (sub !== 'maintain') {
+    console.error('用法: planofplan db maintain [--db 路径] [--json]');
+    process.exitCode = 1;
+    return;
+  }
+  const store = openDb(f.db ?? join(ensureHome(), 'planofplan.db'));
+  try {
+    const result = runHousekeeping(store);
+    if (f.json) console.log(JSON.stringify({ ok: true, ...result }));
+    else console.log(`housekeeping 完成:清理 ${result.pruned} 条过期快照(保留 ${result.retentionDays} 天),FTS 合并${result.optimized ? '已执行' : '跳过(库忙或索引未建)'}`);
+  } finally {
+    store.close();
+  }
+}
+
 // ── main ────────────────────────────────────────────────────────────
 const cmd = argv[0] ?? 'help';
 
@@ -699,6 +727,9 @@ switch (cmd) {
     break;
   case 'auth':
     auth();
+    break;
+  case 'db':
+    await dbCmd();
     break;
   case 'demo':
     argv[0] = 'serve';

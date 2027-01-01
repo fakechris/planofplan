@@ -584,13 +584,15 @@ export const terminalLauncher: HandoffLauncher = (provider, bin, targetDir, pkgP
 
 /**
  * 交付并记录。mode:'file' 导出 .md 到目标目录(默认 ~/Downloads);
- * 'agent' 落包后注入启动新会话。每次交付写 handoffs 一行。
+ * 'agent' 落包后注入启动新会话。每次交付写 handoffs 一行——这一行经 Store.writeLane
+ * 落库(INV-2076):写锁被扫描子进程占着时异步等,不占事件循环;到期抛 DbBusyError,
+ * 此时文件已导出 / agent 已拉起,调用方如实回 503 即可。
  */
-export function deliverHandoff(
+export async function deliverHandoff(
   store: Store,
   pkg: HandoffPackage,
   options: { mode: 'file' | 'agent'; provider?: string; targetDir?: string; launcher?: HandoffLauncher },
-): { ok: boolean; path?: string; command?: string; error?: string } {
+): Promise<{ ok: boolean; path?: string; command?: string; error?: string }> {
   const pkgPath = writePackageFile(pkg);
   const targetDir = options.targetDir?.trim() || (options.mode === 'agent' ? pkg.defaultDir : '') || join(homedir(), 'Downloads');
   let result: { ok: boolean; path?: string; command?: string; error?: string };
@@ -613,7 +615,7 @@ export function deliverHandoff(
       result = { ok: false, path: pkgPath, error: `导出失败:${(error as Error).message}` };
     }
   }
-  store.insertHandoff({
+  await store.writeLane(() => store.insertHandoff({
     sourceType: pkg.sourceType,
     sourceId: pkg.sourceId,
     mode: options.mode,
@@ -621,7 +623,7 @@ export function deliverHandoff(
     targetDir,
     packagePath: result.path ?? pkgPath,
     ok: result.ok,
-  });
+  }));
   return result;
 }
 

@@ -381,13 +381,13 @@ describe('deliverHandoff', () => {
       const pkg = buildHandoffPackage(store, 'session', 'claude:h1', LINK)!;
 
       const outDir = mkdtempSync(join(tmpdir(), 'planofplan-handoff-out-'));
-      const fileResult = deliverHandoff(store, pkg, { mode: 'file', targetDir: outDir });
+      const fileResult = await deliverHandoff(store, pkg, { mode: 'file', targetDir: outDir });
       expect(fileResult.ok).toBe(true);
       expect(readFileSync(fileResult.path!, 'utf8')).toContain('# Handoff:');
       expect(store.handoffsFor('session', 'claude:h1')).toHaveLength(1);
 
       const launches: Array<{ provider: string; targetDir: string; pkgPath: string }> = [];
-      const agentResult = deliverHandoff(store, pkg, {
+      const agentResult = await deliverHandoff(store, pkg, {
         mode: 'agent',
         provider: 'codex',
         targetDir: root,

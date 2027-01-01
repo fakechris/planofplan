@@ -1,7 +1,8 @@
 import type { AppConfig } from './config.ts';
 import { loadConfig } from './config.ts';
 import type { Store } from './db.ts';
-import { snapshotRetentionDays } from './db.ts';
+import { DbBusyError, SCHEDULER_WRITE_LANE_DEADLINE_MS } from './db.ts';
+import { runHousekeeping } from './maintenance.ts';
 import { getAdapter } from './adapters/index.ts';
 import { withQuotaProxy } from './adapters/http.ts';
 import type { AdapterContext, PlanConfig, QuotaWindow } from './types.ts';
@@ -289,16 +290,44 @@ function buildPlanOverview(store: Store, plan: PlanConfig, now: number, includeF
   };
 }
 
+/** housekeeping 首轮延迟:启动后 3s 错开 daemon 的监听与首批子进程的派生。 */
+export const HOUSEKEEPING_INITIAL_DELAY_MS = 3_000;
+/** housekeeping 轮次间隔:日增 ~2 万行快照,6h 一裁压小单次删除量(INV-1329)。 */
+export const HOUSEKEEPING_INTERVAL_MS = 6 * 3_600_000;
+
+/** 抓取成功但等不到写锁(INV-2076):读数没落库,如实报失败而不是让页面拿旧窗口充新。 */
+export const DB_BUSY_MESSAGE = '数据库写锁被扫描子进程占用,本轮读数未落库';
+
+export interface SchedulerOptions {
+  /** housekeeping 首轮延迟(测试注入);缺省 HOUSEKEEPING_INITIAL_DELAY_MS。 */
+  housekeepingDelayMs?: number;
+  /** 落库等锁期限(测试注入);缺省 SCHEDULER_WRITE_LANE_DEADLINE_MS。 */
+  writeLaneDeadlineMs?: number;
+}
+
 export class Scheduler {
   private timers = new Map<string, ReturnType<typeof setInterval>>();
   private resetTimers = new Map<string, ReturnType<typeof setTimeout>>();
   /** 首轮抓取的一次性定时器(启动错峰 / 运行时启用);停用时要能撤掉。 */
   private initialTimers = new Map<string, ReturnType<typeof setTimeout>>();
+  /**
+   * housekeeping 的执行体(INV-2076)。daemon 注入「派生 `planofplan db maintain` 子进程」:
+   * 批量 DELETE 与 FTS 合并是秒级写,不能落在主线程的事件循环上。没注入时(测试 / 非
+   * daemon 调用方)退回在本进程的写通道里跑。
+   */
+  private maintenanceRunner: (() => Promise<void>) | null = null;
+  private maintenanceRunning = false;
 
   constructor(
     private store: Store,
     private cfg: AppConfig,
+    private options: SchedulerOptions = {},
   ) {}
+
+  /** 注入 housekeeping 的执行体(daemon 用:子进程);传 null 恢复在本进程执行。 */
+  setMaintenanceRunner(runner: (() => Promise<void>) | null): void {
+    this.maintenanceRunner = runner;
+  }
 
   start(): void {
     const plans = this.store.listPlans();
@@ -348,20 +377,48 @@ export class Scheduler {
 
   /** 每日家务:过期配额快照清理 + FTS 死段合并。启动即跑一次(错峰 3s),
    *  之后 6h 一轮(日增 ~2 万行,6h 一裁压小单次删除量、缩短写锁窗口,
-   *  INV-1329);任何失败只记日志,绝不拖垮调度器。 */
+   *  INV-1329);任何失败只记日志,绝不拖垮调度器。
+   *  daemon 下由注入的 runner 派生子进程执行——这两步是秒级写,放在主线程上
+   *  会把事件循环按住,写锁被扫描子进程占着时还要先同步等锁(INV-2076)。 */
   private startHousekeeping(): void {
-    const run = (): void => {
+    const run = async (): Promise<void> => {
+      if (this.maintenanceRunning) return;
+      this.maintenanceRunning = true;
       try {
-        const retention = snapshotRetentionDays();
-        const pruned = this.store.pruneSnapshotsBefore(Date.now() - retention * 86_400_000);
-        if (pruned > 0) console.log(`[housekeeping] pruned ${pruned} snapshots older than ${retention}d`);
-        this.store.optimizeSearchIndex();
+        if (this.maintenanceRunner) {
+          await this.maintenanceRunner();
+        } else {
+          await this.store.writeLane(() => {
+            const result = runHousekeeping(this.store);
+            if (result.pruned > 0) console.log(`[housekeeping] pruned ${result.pruned} snapshots older than ${result.retentionDays}d`);
+          }, { deadlineMs: SCHEDULER_WRITE_LANE_DEADLINE_MS });
+        }
       } catch (error) {
-        console.error('[housekeeping] failed:', error);
+        console.error('[housekeeping] failed:', error instanceof Error ? error.message : error);
+      } finally {
+        this.maintenanceRunning = false;
       }
     };
-    setTimeout(run, 3_000);
-    this.timers.set('__housekeeping__', setInterval(run, 6 * 3_600_000));
+    this.initialTimers.set('__housekeeping__', setTimeout(() => {
+      this.initialTimers.delete('__housekeeping__');
+      void run();
+    }, this.options.housekeepingDelayMs ?? HOUSEKEEPING_INITIAL_DELAY_MS));
+    this.timers.set('__housekeeping__', setInterval(() => { void run(); }, HOUSEKEEPING_INTERVAL_MS));
+  }
+
+  /** 调度器的落库一律走这里(INV-2076):写锁被扫描子进程占着时异步等,不占事件循环;
+   *  等到期限仍拿不到返回 false——本轮读数丢弃,下一轮轮询再写,不让 daemon 崩。 */
+  private async persist(work: () => void): Promise<boolean> {
+    try {
+      await this.store.writeLane(work, { deadlineMs: this.options.writeLaneDeadlineMs ?? SCHEDULER_WRITE_LANE_DEADLINE_MS });
+      return true;
+    } catch (error) {
+      if (error instanceof DbBusyError) {
+        console.error(`[scheduler] write lock busy, skipped a persist (${error.waitedMs}ms)`);
+        return false;
+      }
+      throw error;
+    }
   }
 
   /** 调度器入口必须吞错:refreshPlan 的未捕获拒绝(SQLITE_BUSY 等)会把整个 daemon 带崩。 */
@@ -420,9 +477,11 @@ export class Scheduler {
 
     const adapter = getAdapter(plan.adapter);
     if (!adapter) {
-      this.store.setState(slug, {
-        last_attempt_at: now,
-        last_error: `adapter 未接入: ${plan.adapter}`,
+      await this.persist(() => {
+        this.store.setState(slug, {
+          last_attempt_at: now,
+          last_error: `adapter 未接入: ${plan.adapter}`,
+        });
       });
       return { ok: false, slug, error: `adapter 未接入: ${plan.adapter}` };
     }
@@ -434,7 +493,7 @@ export class Scheduler {
       log: (msg) => console.log(`[${plan.slug}] ${redactSecrets(msg)}`),
     };
 
-    this.store.setState(slug, { last_attempt_at: now });
+    await this.persist(() => this.store.setState(slug, { last_attempt_at: now }));
     // 该 plan 的全部出站请求（凭据探测 + 抓取）进入同一代理上下文
     const planProxy = resolvePlanProxy(plan);
     const cred = await withQuotaProxy(planProxy, () => adapter.detectCredentials(ctx));
@@ -443,38 +502,48 @@ export class Scheduler {
       const message =
         adapter.credentialHint ??
         `缺少凭据：请设置对应 API Key，或运行 planofplan auth set ${slug} --key <key>`;
-      this.store.setState(slug, {
-        auth_status: AUTH_STATUS.MISSING,
-        last_error: message,
+      await this.persist(() => {
+        this.store.setState(slug, {
+          auth_status: AUTH_STATUS.MISSING,
+          last_error: message,
+        });
       });
       return { ok: false, slug, error: message };
     }
 
     try {
       const windows = await withQuotaProxy(planProxy, () => adapter.fetchUsage(ctx, cred));
-      this.store.insertWindows(slug, windows, Date.now());
-      this.store.setState(slug, {
-        last_success_at: Date.now(),
-        last_error: null,
-        consecutive_failures: 0,
-        paused_until: null,
-        auth_status: cred.source === 'manual' ? AUTH_STATUS.MANUAL : AUTH_STATUS.AUTO,
+      // 读数与状态一起落库(通道里是一个事务):抓取成功但写不进去时如实报失败,
+      // 否则页面会把库里的旧窗口当成刚刷新的结果。
+      const persisted = await this.persist(() => {
+        const fetchedAt = Date.now();
+        this.store.insertWindows(slug, windows, fetchedAt);
+        this.store.setState(slug, {
+          last_success_at: fetchedAt,
+          last_error: null,
+          consecutive_failures: 0,
+          paused_until: null,
+          auth_status: cred.source === 'manual' ? AUTH_STATUS.MANUAL : AUTH_STATUS.AUTO,
+        });
       });
+      if (!persisted) return { ok: false, slug, error: DB_BUSY_MESSAGE };
       this.scheduleNextResetPoll(slug, windows);
       return { ok: true, slug, windows };
     } catch (e) {
       const err = e instanceof AdapterError ? e : new AdapterError('unknown', String(e instanceof Error ? e.message : e));
       const state = this.store.getState(slug);
       const failures = (state?.consecutive_failures ?? 0) + 1;
-      this.store.setState(slug, {
-        consecutive_failures: failures,
-        last_error: err.message,
-        paused_until: Date.now() + cooldownSec(failures, err.retryAfterSec, err.kind) * 1000,
-        // 仅适配器显式判定的 auth 错误（401/未登录）才作废凭据。unknown 多为
-      // 本地基础设施抖动——如索引大事务期间落库撞上 SQLITE_BUSY——误置
-      // INVALID 会让卡片显示「凭据失效」并清空窗口（INV-1255）。保持原状态，
-      // 由 consecutive_failures → stale 路径呈现旧数据与时间戳。
-      auth_status: err.kind === 'auth' ? AUTH_STATUS.INVALID : state?.auth_status ?? AUTH_STATUS.UNKNOWN,
+      await this.persist(() => {
+        this.store.setState(slug, {
+          consecutive_failures: failures,
+          last_error: err.message,
+          paused_until: Date.now() + cooldownSec(failures, err.retryAfterSec, err.kind) * 1000,
+          // 仅适配器显式判定的 auth 错误（401/未登录）才作废凭据。unknown 多为
+          // 本地基础设施抖动——如索引大事务期间落库撞上 SQLITE_BUSY——误置
+          // INVALID 会让卡片显示「凭据失效」并清空窗口（INV-1255）。保持原状态，
+          // 由 consecutive_failures → stale 路径呈现旧数据与时间戳。
+          auth_status: err.kind === 'auth' ? AUTH_STATUS.INVALID : state?.auth_status ?? AUTH_STATUS.UNKNOWN,
+        });
       });
       return { ok: false, slug, error: err.message, auth: err.kind === 'auth' };
     }

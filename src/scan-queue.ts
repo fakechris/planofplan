@@ -1,9 +1,10 @@
 export interface ScanRequest {
-  kind: 'sessions' | 'usage' | 'experience';
+  kind: 'sessions' | 'usage' | 'experience' | 'maintenance';
   days: number;
   source: string;
   includeOfficial?: boolean;
   /** experience(INV-2169):安全门阈值与越门确认;days 不适用,沿用默认即可。 */
+  /** maintenance(INV-2076):`db maintain` 子进程(housekeeping);与其余子进程串行。 */
   maxNodes?: number;
   confirm?: boolean;
 }

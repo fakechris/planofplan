@@ -1,4 +1,5 @@
 import { Hono } from 'hono';
+import { HTTPException } from 'hono/http-exception';
 import { bearerMatches } from './bind.ts';
 import { streamSSE, type SSEStreamingApi } from 'hono/streaming';
 import { dirname, resolve, isAbsolute } from 'node:path';
@@ -38,7 +39,7 @@ import { ScanQueue } from './scan-queue.ts';
 import { registerMessageEvidenceRoutes } from './message-evidence.ts';
 import { checkQuotaAlerts, DEFAULT_ALERT_SETTINGS } from './quota-alerts.ts';
 import { buildQuotaHistory, DAY_MS, parseQuotaHistoryBucketMs, parseQuotaHistoryDays } from './quota-history.ts';
-import { snapshotRetentionDays } from './db.ts';
+import { DbBusyError, WRITE_LANE_DEADLINE_MS, snapshotRetentionDays } from './db.ts';
 
 // In dev (bun src/cli.ts), import.meta.dir points at src/ and ../web = repo/web.
 // In a bun build --compile binary, import.meta.dir resolves to the executable's
@@ -53,6 +54,11 @@ const WEB_DIR = (() => {
   return candidates.find((dir) => existsSync(dir)) ?? candidates[0];
 })();
 
+
+/** daemon 主连接的等锁时长(INV-2076)。主进程的写都走 Store.writeLane(尝试期间 busy_timeout=0,
+ * 异步重试),这个值只兜住漏网的同步写与读:最多堵事件循环 1s 就报 BUSY,而不是 15s。
+ * 开库时的迁移仍按 DEFAULT_BUSY_TIMEOUT_MS 等锁(openDb 内部先迁移后调小)。 */
+export const DAEMON_BUSY_TIMEOUT_MS = 1_000;
 
 /** usage 周期增量刷新的默认间隔:badge 阈值 24h 量级,30min 的新鲜度绰绰有余,
  *  而增量扫描在水位未变时近零成本(实测 usage 部分 ~2s)。 */
@@ -81,10 +87,33 @@ export interface ServerOptions {
   usageRefreshIntervalMs?: number;
   /** When set, every request must send `Authorization: Bearer <token>` (INV-897, see bind.ts). */
   authToken?: string | null;
+  /** 请求路径等写锁的异步上限(测试注入);缺省 WRITE_LANE_DEADLINE_MS(INV-2076)。 */
+  writeLaneDeadlineMs?: number;
 }
 
 export function createServer(store: Store, scheduler: Scheduler, cfg: AppConfig, options: ServerOptions = {}): Hono {
   const app = new Hono();
+
+  // 等不到写锁(INV-2076)统一 503 + Retry-After:请求路径上的写都经下面的 writeLane 异步等锁,
+  // 到期抛 DbBusyError。其余错误沿用 Hono 缺省处理(HTTPException 取其响应,别的 500)。
+  app.onError((error, c) => {
+    if (error instanceof DbBusyError) {
+      return c.json(
+        { ok: false, error: '数据库写锁正被扫描子进程占用,请稍后重试', waitedMs: error.waitedMs },
+        503,
+        { 'Retry-After': '2' },
+      );
+    }
+    if (error instanceof HTTPException) return error.getResponse();
+    console.trace(error);
+    return c.text('Internal Server Error', 500);
+  });
+
+  // daemon 主进程的写一律走这里(INV-2076):主进程与扫描子进程共用一个库的写锁,子进程的
+  // 大事务 / VACUUM 期间,主线程上的同步写会在 busy handler 里睡到 busy_timeout(15s),
+  // 多个写连起来就是分钟级停摆。通道把等锁挪出事件循环,到期抛 DbBusyError(上面回 503)。
+  const writeLane = <T>(work: () => T): Promise<T> =>
+    store.writeLane(work, { deadlineMs: options.writeLaneDeadlineMs ?? WRITE_LANE_DEADLINE_MS });
 
   // DNS rebinding 防护(参照 agentsview):服务默认只绑 127.0.0.1(cli.ts 经 bind.ts),
   // 但攻击者可把自己的域名解析到 127.0.0.1 让浏览器携带外域 Host 打进来。只信任本机
@@ -142,8 +171,41 @@ export function createServer(store: Store, scheduler: Scheduler, cfg: AppConfig,
   const scanQueue = new ScanQueue(async (request) => {
     if (request.kind === 'usage') await runUsageRefresh(request.days, request.includeOfficial ?? false, request.source);
     else if (request.kind === 'experience') await runExperienceSynthesis(request.source, request.maxNodes, request.confirm ?? false);
+    else if (request.kind === 'maintenance') await runMaintenance();
     else await runSessionIndex(request.days, request.source);
   }, (error) => console.error('[scan] failed:', error instanceof Error ? error.message : String(error)));
+  // housekeeping(INV-2076):过期快照清理 + FTS 合并是秒级写,不能落在主线程上;交给
+  // `db maintain` 子进程,并经同一条单飞队列与扫描子进程串行(彼此不再抢写锁)。
+  // 在途(排队或运行中)期间再来的请求共用同一个 Promise,不重复派生子进程。
+  let maintenanceWaiter: { promise: Promise<void>; resolve: () => void; reject: (error: unknown) => void } | null = null;
+  const runMaintenance = async (): Promise<void> => {
+    const waiter = maintenanceWaiter;
+    try {
+      const child = spawnScan(['db', 'maintain']);
+      const exitCode = await child.exited;
+      if (exitCode !== 0) throw new Error(`db maintain exited ${exitCode}`);
+      waiter?.resolve();
+    } catch (error) {
+      waiter?.reject(error);
+      throw error;
+    } finally {
+      maintenanceWaiter = null;
+    }
+  };
+  // 只在 daemon 模式(live / startupScan)接子进程:测试与非 daemon 调用方没有进程边界,
+  // 定时器一推进就会真的派生 `db maintain`,反过来持住测试库的写锁(INV-2076 自测踩到)。
+  // 没接 runner 时 Scheduler 退回在本进程的写通道里跑 housekeeping。
+  if ((options.live || options.startupScan) && typeof scheduler.setMaintenanceRunner === 'function') {
+    scheduler.setMaintenanceRunner(() => {
+      if (maintenanceWaiter) return maintenanceWaiter.promise;
+      let resolve!: () => void;
+      let reject!: (error: unknown) => void;
+      const promise = new Promise<void>((res, rej) => { resolve = res; reject = rej; });
+      maintenanceWaiter = { promise, resolve, reject };
+      scanQueue.enqueue({ kind: 'maintenance', days: 0, source: 'housekeeping' });
+      return promise;
+    });
+  }
   const startUsageRefresh = (days: number, includeOfficial: boolean, source = 'page'): void => {
     scanQueue.enqueue({ kind: 'usage', days, includeOfficial, source });
   };
@@ -260,7 +322,9 @@ export function createServer(store: Store, scheduler: Scheduler, cfg: AppConfig,
     }
     const now = Date.now();
     const plans = buildOverview(store, cfg.plans, now, { includeForecast: false }).plans;
-    return c.json({ pending: checkQuotaAlerts(store, plans, alertSettings(), now), settings: alertSettings() });
+    // 判定与落库一起进通道:读 key + 纯计算 + 两行写,微秒级,不值得拆开
+    const pending = await writeLane(() => checkQuotaAlerts(store, plans, alertSettings(), now));
+    return c.json({ pending, settings: alertSettings() });
   });
 
   app.post('/api/alerts/ack', async (c) => {
@@ -268,7 +332,7 @@ export function createServer(store: Store, scheduler: Scheduler, cfg: AppConfig,
     if (!Array.isArray(body.keys) || body.keys.some((key) => typeof key !== 'string')) {
       return c.json({ ok: false, error: 'keys must be an array of alert keys' }, 400);
     }
-    store.ackQuotaAlerts(body.keys as string[], Date.now());
+    await writeLane(() => store.ackQuotaAlerts(body.keys as string[], Date.now()));
     return c.json({ ok: true });
   });
 
@@ -791,7 +855,7 @@ export function createServer(store: Store, scheduler: Scheduler, cfg: AppConfig,
     const id = decodeURIComponent(c.req.param('id'));
     const parsed = await readBoolBody(c, 'starred');
     if ('error' in parsed) return c.json({ ok: false, error: parsed.error }, 400);
-    store.setSessionStar(id, parsed.value!);
+    await writeLane(() => store.setSessionStar(id, parsed.value!));
     invalidateSessionsBase();
     broadcastSSE('sessions-changed', { kind: 'star', id, on: parsed.value });
     return c.json({ ok: true, starred: parsed.value });
@@ -801,24 +865,24 @@ export function createServer(store: Store, scheduler: Scheduler, cfg: AppConfig,
     const id = decodeURIComponent(c.req.param('id'));
     const parsed = await readBoolBody(c, 'hidden');
     if ('error' in parsed) return c.json({ ok: false, error: parsed.error }, 400);
-    store.setSessionHidden(id, parsed.value!);
+    await writeLane(() => store.setSessionHidden(id, parsed.value!));
     invalidateSessionsBase();
     broadcastSSE('sessions-changed', { kind: 'hide', id, on: parsed.value });
     return c.json({ ok: true, hidden: parsed.value });
   });
 
-  app.delete('/api/sessions/:id', (c) => {
+  app.delete('/api/sessions/:id', async (c) => {
     const id = decodeURIComponent(c.req.param('id'));
     const session = store.getSession(id);
-    store.tombstoneSession(id, session?.sourceFile ?? null);
+    await writeLane(() => store.tombstoneSession(id, session?.sourceFile ?? null));
     invalidateSessionsBase();
     broadcastSSE('sessions-changed', { kind: 'deleted', id });
     return c.json({ ok: true });
   });
 
-  app.post('/api/sessions/:id/restore', (c) => {
+  app.post('/api/sessions/:id/restore', async (c) => {
     const id = decodeURIComponent(c.req.param('id'));
-    store.restoreSession(id);
+    await writeLane(() => store.restoreSession(id));
     invalidateSessionsBase();
     // 墓碑已清,立刻补一轮扫描把 session 扫回来
     startSessionIndex(30, 'restore');
@@ -1534,7 +1598,7 @@ export function createServer(store: Store, scheduler: Scheduler, cfg: AppConfig,
     if (!raw) return c.json({ ok: false, error: 'unknown source' }, 404);
     const { pkg, summaryError } = await withLlmSummary(raw);
     const mode = body.mode === 'agent' ? 'agent' : 'file';
-    const result = deliverHandoff(store, pkg, {
+    const result = await deliverHandoff(store, pkg, {
       mode,
       provider: body.provider,
       targetDir: body.targetDir,
@@ -1637,7 +1701,7 @@ export function createServer(store: Store, scheduler: Scheduler, cfg: AppConfig,
       return c.json({ ok: false, error: 'sourceRefs 必填:经验卡必须带可回溯来源(session/需求/commit)' }, 400);
     }
     const expiresAt = typeof body?.expiresAt === 'number' && body.expiresAt > Date.now() ? body.expiresAt : null;
-    const card = store.upsertKnowledgeCard({
+    const card = await writeLane(() => store.upsertKnowledgeCard({
       id: '',
       kind,
       problem,
@@ -1656,7 +1720,7 @@ export function createServer(store: Store, scheduler: Scheduler, cfg: AppConfig,
       expiresAt,
       createdAt: 0,
       updatedAt: 0,
-    });
+    }));
     return c.json({ ok: true, card }, 201);
   });
 
@@ -1677,7 +1741,7 @@ export function createServer(store: Store, scheduler: Scheduler, cfg: AppConfig,
         return c.json({ ok: false, error: 'reviewer 必填(人工审核署名)' }, 400);
       }
     }
-    const card = store.updateKnowledgeCardStatus(id, status, body?.reviewer?.trim() || null);
+    const card = await writeLane(() => store.updateKnowledgeCardStatus(id, status, body?.reviewer?.trim() || null));
     if (!card) return c.json({ ok: false, error: 'unknown card' }, 404);
     return c.json({ ok: true, card });
   });
@@ -1687,7 +1751,7 @@ export function createServer(store: Store, scheduler: Scheduler, cfg: AppConfig,
     const body = await c.req.json().catch(() => null) as { text?: string; source?: string } | null;
     const text = body?.text?.trim() ?? '';
     if (!text) return c.json({ ok: false, error: 'text 必填(反例描述)' }, 400);
-    const card = store.addKnowledgeCardCounterexample(id, { text, source: body?.source?.trim() || undefined });
+    const card = await writeLane(() => store.addKnowledgeCardCounterexample(id, { text, source: body?.source?.trim() || undefined }));
     if (!card) return c.json({ ok: false, error: 'unknown card' }, 404);
     return c.json({ ok: true, card });
   });
@@ -1744,22 +1808,24 @@ export function createServer(store: Store, scheduler: Scheduler, cfg: AppConfig,
       ? cfg.plans.map((plan) => (plan.slug === body.slug ? next : plan))
       : [...cfg.plans, next];
     savePlansConfig(cfg.plans, cfg.backfilledAdapters);
-    store.syncPlan(next);
     // enabled 是运行时字段(启动同步以库为准,syncPlan 不写):显式保存必须落库,
     // 否则调度器照旧轮询——设置页「停用」曾只改了 config.json(INV-3292)
-    store.updatePlanRuntime(next.slug, { enabled: next.enabled });
+    await writeLane(() => {
+      store.syncPlan(next);
+      store.updatePlanRuntime(next.slug, { enabled: next.enabled });
+    });
     scheduler.syncPlanEnabled(next.slug);
     return c.json({ ok: true, plans: cfg.plans });
   });
 
-  app.delete('/api/config/plans/:slug', (c) => {
+  app.delete('/api/config/plans/:slug', async (c) => {
     const slug = c.req.param('slug');
     if (!cfg.plans.some((plan) => plan.slug === slug)) {
       return c.json({ ok: false, error: 'unknown plan' }, 404);
     }
     cfg.plans = cfg.plans.filter((plan) => plan.slug !== slug);
     savePlansConfig(cfg.plans, cfg.backfilledAdapters);
-    store.deletePlan(slug);
+    await writeLane(() => store.deletePlan(slug));
     scheduler.syncPlanEnabled(slug);
     return c.json({ ok: true, plans: cfg.plans });
   });
@@ -1800,7 +1866,7 @@ export function createServer(store: Store, scheduler: Scheduler, cfg: AppConfig,
       plan.credRef = null;
     }
     savePlansConfig(cfg.plans, cfg.backfilledAdapters);
-    store.syncPlan(plan);
+    await writeLane(() => store.syncPlan(plan));
     return c.json({ ok: true, credRef: plan.credRef });
   });
 
@@ -1874,7 +1940,7 @@ export function createServer(store: Store, scheduler: Scheduler, cfg: AppConfig,
   // 仅由用户主动点击触发。浏览器 Cookie/Keychain token 不写入磁盘。
   app.post('/api/browser-auth', async (c) => {
     const browser = KIMI_BROWSER;
-    store.updatePlanExtra('kimi', { browser });
+    await writeLane(() => store.updatePlanExtra('kimi', { browser }));
     const browserResult = await refreshKimiBrowserSession(browser, (message) => console.log(`[kimi] ${message}`), 'kimi');
     if (!browserResult.token) {
       return c.json(
@@ -1918,8 +1984,9 @@ export function createServer(store: Store, scheduler: Scheduler, cfg: AppConfig,
     if (slug === 'kimi' && body.browser !== KIMI_BROWSER) {
       return c.json({ ok: false, error: 'Kimi 仅支持 Safari 浏览器会话' }, 400);
     }
-    store.updatePlanExtra(slug, { browser: body.browser });
-    return c.json({ ok: true, slug, browser: body.browser });
+    const browser = body.browser;
+    await writeLane(() => store.updatePlanExtra(slug, { browser }));
+    return c.json({ ok: true, slug, browser });
   });
 
   // plan 级出站代理（INV-2015）：extra.proxy 持久化（DB 为运行时真源，
@@ -1939,7 +2006,7 @@ export function createServer(store: Store, scheduler: Scheduler, cfg: AppConfig,
     if (raw && !/^https?:\/\/\S+$/i.test(raw)) {
       return c.json({ ok: false, error: '代理格式：http(s)://[user:pass@]host:port' }, 400);
     }
-    store.updatePlanExtra(slug, raw ? { proxy: raw } : { proxy: '' });
+    await writeLane(() => store.updatePlanExtra(slug, raw ? { proxy: raw } : { proxy: '' }));
     return c.json({ ok: true, slug, proxy: raw ? 'configured' : 'cleared' });
   });
 
@@ -1966,7 +2033,7 @@ export function createServer(store: Store, scheduler: Scheduler, cfg: AppConfig,
     if (browser !== KIMI_BROWSER) {
       return c.json({ ok: false, slug, error: 'Kimi 仅支持 Safari 浏览器会话' }, 400);
     }
-    store.updatePlanExtra(slug, { browser });
+    await writeLane(() => store.updatePlanExtra(slug, { browser }));
     const browserResult = await refreshKimiBrowserSession(
       browser,
       (message) => console.log(`[${slug}] ${message}`),
@@ -2058,7 +2125,7 @@ export function createServer(store: Store, scheduler: Scheduler, cfg: AppConfig,
       accepted = acceptKimiBrowserCookies(normalizedCookies, source, planSlug);
     }
     if (accepted) {
-      store.updatePlanExtra(planSlug, { browser: body.browser ?? null });
+      await writeLane(() => store.updatePlanExtra(planSlug, { browser: body.browser ?? null }));
       if (planSlug !== 'kimi') {
         kimiResult = await scheduler.refreshPlan(planSlug);
       }
@@ -2093,14 +2160,14 @@ export function createServer(store: Store, scheduler: Scheduler, cfg: AppConfig,
 
     if (body.mode === 'manual' && typeof body.apiKey === 'string' && body.apiKey.trim()) {
       writeCredential(slug, body.apiKey.trim());
-      store.updatePlanRuntime(slug, { cred_ref: slug });
+      await writeLane(() => store.updatePlanRuntime(slug, { cred_ref: slug }));
       const result = await scheduler.refreshPlan(slug);
       return c.json({ ok: true, manual: true, refreshed: result });
     }
 
     if (body.mode === 'auto') {
       deleteCredential(slug);
-      store.updatePlanRuntime(slug, { cred_ref: null });
+      await writeLane(() => store.updatePlanRuntime(slug, { cred_ref: null }));
       const result = await scheduler.refreshPlan(slug);
       return c.json({ ok: true, manual: false, refreshed: result });
     }
@@ -2121,7 +2188,7 @@ export function createServer(store: Store, scheduler: Scheduler, cfg: AppConfig,
     if (typeof body.enabled !== 'boolean') {
       return c.json({ ok: false, error: 'enabled 必须是 boolean' }, 400);
     }
-    store.updatePlanRuntime(slug, { enabled: body.enabled });
+    await writeLane(() => store.updatePlanRuntime(slug, { enabled: body.enabled }));
     scheduler.syncPlanEnabled(slug);
     return c.json({ ok: true, enabled: body.enabled });
   });
