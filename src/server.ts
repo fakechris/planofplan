@@ -19,9 +19,11 @@ import { buildSessionList, searchSessions } from './sessions.ts';
 import { pickRequirement } from './motivation.ts';
 import { groupCanonicalProjects, nameOfUrl, sessionProjectNames, type CanonicalProjectGroup } from './repos.ts';
 import { buildHandoffPackage, deliverHandoff, handoffProviders } from './handoff.ts';
+import { knowledgeSourceClassOf } from './knowledge-import.ts';
 import { LLM_PROVIDERS, llmKeyFor, llmProviderStatus, synthesizeHandoffSummary, withSummary } from './llm.ts';
 import { loadConfig, saveAlertsConfig, saveLlmConfig, savePlansConfig } from './config.ts';
 import type { PlanConfig, Project, ProjectAgentStat, ProjectListItem, RequirementRecord } from './types.ts';
+import { KNOWLEDGE_SOURCE_CLASSES } from './types.ts';
 import { readTranscript } from './transcript.ts';
 import { launchResume } from './resume.ts';
 import { getStartupSettings, setLaunchOnStartup } from './startup.ts';
@@ -1541,6 +1543,8 @@ export function createServer(store: Store, scheduler: Scheduler, cfg: AppConfig,
 
   // ── 经验卡(INV-485):约束/决定/失败尝试的人工证据沉淀 ─────────────
   // 创建永远落 candidate;reviewed 是唯一人工晋级路径,无来源的卡不允许晋级。
+  // 来源类别(INV-3647)只是标注谁写下的:表单不传为 null,agent 自报的候选由
+  // CLI 导入为 agent_inferred;它不改状态机,也不拦晋级。
 
   const KNOWLEDGE_KINDS = ['constraint', 'decision', 'failed-attempt'] as const;
 
@@ -1588,12 +1592,17 @@ export function createServer(store: Store, scheduler: Scheduler, cfg: AppConfig,
       kind?: string; problem?: string; action?: string; preconditions?: string;
       repo?: string; scopePaths?: string[]; repoRevision?: string; versionRange?: string;
       sourceRefs?: Array<{ ref?: string; note?: string }>; expiresAt?: number | null;
+      sourceClass?: string;
     } | null;
     const kind = KNOWLEDGE_KINDS.find((k) => k === body?.kind);
     if (!kind) return c.json({ ok: false, error: `kind 必须是:${KNOWLEDGE_KINDS.join('/')}` }, 400);
     const problem = body?.problem?.trim() ?? '';
     const action = body?.action?.trim() ?? '';
     if (!problem || !action) return c.json({ ok: false, error: 'problem 与 action 必填(什么情况 / 什么结论)' }, 400);
+    const sourceClass = body?.sourceClass == null ? null : knowledgeSourceClassOf(body.sourceClass);
+    if (body?.sourceClass != null && !sourceClass) {
+      return c.json({ ok: false, error: `sourceClass 必须是:${KNOWLEDGE_SOURCE_CLASSES.join('/')}(不传 = 来源未标注)` }, 400);
+    }
     const sourceRefs = (body?.sourceRefs ?? [])
       .filter((ref) => typeof ref?.ref === 'string' && ref.ref.trim())
       .map((ref) => ({ ref: ref.ref!.trim(), note: ref.note?.trim() || undefined }));
@@ -1614,6 +1623,7 @@ export function createServer(store: Store, scheduler: Scheduler, cfg: AppConfig,
       sourceRefs,
       counterexamples: [],
       status: 'candidate', // 创建即候选,状态不接收外部传入
+      sourceClass,
       reviewer: null,
       reviewedAt: null,
       expiresAt,

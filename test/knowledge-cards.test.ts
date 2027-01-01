@@ -165,6 +165,25 @@ describe('经验卡 API', () => {
     })).json() as { card: KnowledgeCardRecord };
     expect(withCx.card.counterexamples).toHaveLength(1);
   });
+
+  test('来源类别(INV-3647):表单不传为 null,旧行也是 null;传了必须是合法值;列表原样返回', async () => {
+    const { store, server } = app();
+    expect(store.upsertKnowledgeCard(card()).sourceClass).toBeNull();
+    const create = (extra: Record<string, unknown>) => server.request('http://localhost/api/knowledge/cards', {
+      method: 'POST', headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({ kind: 'constraint', problem: '配置文件只读', action: '禁止写 config.json', sourceRefs: [{ ref: 'req:claude:s9:1' }], ...extra }),
+    });
+    const plain = await (await create({})).json() as { card: KnowledgeCardRecord };
+    expect(plain.card.sourceClass).toBeNull();
+    const agent = await (await create({ sourceClass: 'agent_inferred' })).json() as { card: KnowledgeCardRecord };
+    expect(agent.card.sourceClass).toBe('agent_inferred');
+    expect(agent.card.status).toBe('candidate'); // 来源类别不改状态机
+    expect((await create({ sourceClass: 'guess' })).status).toBe(400);
+
+    const listed = await (await server.request('http://localhost/api/knowledge/cards?view=candidate')).json() as { cards: KnowledgeCardRecord[] };
+    expect(listed.cards.find((row) => row.id === agent.card.id)!.sourceClass).toBe('agent_inferred');
+    expect(listed.cards.find((row) => row.id === plain.card.id)!.sourceClass).toBeNull();
+  });
 });
 
 describe('knowledge_query MCP 工具', () => {
@@ -189,5 +208,20 @@ describe('knowledge_query MCP 工具', () => {
     expect(filtered).toContain('支付回调');
     const miss = await callTool(server, 'knowledge_query', { q: '毫不相干' });
     expect(miss).toContain('没有匹配的已审核经验卡');
+  });
+
+  test('agent 自报的候选在 include_candidates 清单里标 [agent 自报];表单建的不标;审核后来源行也标注', async () => {
+    const { store, server } = app();
+    const agent = store.upsertKnowledgeCard(card({ problem: 'agent 自报的约束', action: '来自交接包', sourceClass: 'agent_inferred' }));
+    store.upsertKnowledgeCard(card({ problem: '人手填的候选', action: '表单建的' }));
+    // 默认仍然不返回任何候选
+    expect(await callTool(server, 'knowledge_query', {})).not.toContain('agent 自报的约束');
+    const mixed = await callTool(server, 'knowledge_query', { include_candidates: true });
+    expect(mixed).toContain('[candidate][agent 自报][constraint] agent 自报的约束 → 来自交接包');
+    expect(mixed).toContain('[candidate][constraint] 人手填的候选 → 表单建的');
+    store.updateKnowledgeCardStatus(agent.id, 'reviewed', 'chris');
+    const reviewed = await callTool(server, 'knowledge_query', {});
+    expect(reviewed).toContain('agent 自报的约束');
+    expect(reviewed).toContain('审核:chris · agent 自报');
   });
 });

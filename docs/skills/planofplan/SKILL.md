@@ -44,6 +44,26 @@ triggers:
   `knowledge_query`;图谱尚未合成时提示用户跑
   `planofplan experience --refresh`。
 
+## 交接时怎么写经验候选
+
+收尾交接时(调 `session_handoff` 拿到包之后)顺手把这次踩过的坑写进包里的
+「经验候选」段。它是任务列表,格式与规则在段头;条目写在
+`<!-- planofplan:experience-candidates:v1 -->` 这一行之后:
+
+- 只写能指回 References 证据的内容;没有证据不写。
+- kind 取 `constraint`(必须遵守的约束)/ `decision`(做过的决定)/
+  `failed-attempt`(试过不行的路);一行一条,`→` 两侧都要有字。
+- 可选缩进行 `- 前置:` 与 `- 证据:`(可解析的引用:`@session:{…}`、`pop:`、
+  `req:`、`inv:INV-N`、`ovp://…`、commit sha、URL;其余会被丢弃并告警)。
+- 这些是 agent 自报(inferred),未审核,不作依据;planofplan 自己不生成条目,
+  也不替你判断真假。
+
+写好后把包交给下一位或用户。人勾选条目后运行
+`planofplan knowledge import <交接包.md>`(`--all` 导入全部,`--dry-run` 只报告):
+勾选的条目落为 candidate 经验卡(来源类别 `agent_inferred`,不进默认建议),
+经人工署名晋级后 `knowledge_query` 与 `experience_graph` 才把它作为建议返回。
+MCP 工具全部只读:导入是 CLI,不是 MCP 写入。
+
 ## 惯例与坑
 
 

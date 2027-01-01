@@ -458,6 +458,7 @@ CREATE TABLE IF NOT EXISTS knowledge_cards (
   source_refs TEXT NOT NULL DEFAULT '[]',
   counterexamples TEXT NOT NULL DEFAULT '[]',
   status TEXT NOT NULL DEFAULT 'candidate',
+  source_class TEXT,
   reviewer TEXT,
   reviewed_at INTEGER,
   expires_at INTEGER,
@@ -667,6 +668,12 @@ export class Store {
       } catch {
         // Existing databases already have the column, or were created by the current schema.
       }
+    }
+    try {
+      // 经验卡的来源类别(INV-3647):旧行为 NULL,读取面显示「来源未标注」
+      db.exec('ALTER TABLE knowledge_cards ADD COLUMN source_class TEXT');
+    } catch {
+      // Existing databases already have the column, or were created by the current schema.
     }
     db.exec('CREATE INDEX IF NOT EXISTS idx_sessions_git_name ON sessions(git_name)');
     db.exec(`CREATE TABLE IF NOT EXISTS session_repos (
@@ -3372,10 +3379,12 @@ export class Store {
     repo: string | null; scope_paths: string; repo_revision: string | null; version_range: string | null;
     source_refs: string; counterexamples: string; status: string; reviewer: string | null;
     reviewed_at: number | null; expires_at: number | null; created_at: number; updated_at: number;
+    source_class: string | null;
   }): KnowledgeCardRecord {
     return {
       id: row.id,
       kind: row.kind as KnowledgeCardRecord['kind'],
+      sourceClass: (row.source_class as KnowledgeCardRecord['sourceClass']) ?? null,
       problem: row.problem,
       action: row.action,
       preconditions: row.preconditions,
@@ -3394,26 +3403,27 @@ export class Store {
     };
   }
 
-  private static readonly KNOWLEDGE_CARD_COLUMNS = 'id, kind, problem, action, preconditions, repo, scope_paths, repo_revision, version_range, source_refs, counterexamples, status, reviewer, reviewed_at, expires_at, created_at, updated_at';
+  private static readonly KNOWLEDGE_CARD_COLUMNS = 'id, kind, problem, action, preconditions, repo, scope_paths, repo_revision, version_range, source_refs, counterexamples, status, source_class, reviewer, reviewed_at, expires_at, created_at, updated_at';
 
   upsertKnowledgeCard(card: KnowledgeCardRecord): KnowledgeCardRecord {
     const now = Date.now();
     const id = card.id || `kc_${Math.random().toString(36).slice(2, 10)}${now.toString(36)}`;
     this.db.query(
-      `INSERT INTO knowledge_cards (id, kind, problem, action, preconditions, repo, scope_paths, repo_revision, version_range, source_refs, counterexamples, status, reviewer, reviewed_at, expires_at, created_at, updated_at)
-       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+      `INSERT INTO knowledge_cards (id, kind, problem, action, preconditions, repo, scope_paths, repo_revision, version_range, source_refs, counterexamples, status, source_class, reviewer, reviewed_at, expires_at, created_at, updated_at)
+       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
        ON CONFLICT(id) DO UPDATE SET
          kind = excluded.kind, problem = excluded.problem, action = excluded.action,
          preconditions = excluded.preconditions, repo = excluded.repo, scope_paths = excluded.scope_paths,
          repo_revision = excluded.repo_revision, version_range = excluded.version_range,
          source_refs = excluded.source_refs, counterexamples = excluded.counterexamples,
-         status = excluded.status, reviewer = excluded.reviewer, reviewed_at = excluded.reviewed_at,
+         status = excluded.status, source_class = excluded.source_class,
+         reviewer = excluded.reviewer, reviewed_at = excluded.reviewed_at,
          expires_at = excluded.expires_at, updated_at = excluded.updated_at`,
     ).run(
       id, card.kind, card.problem, card.action, card.preconditions, card.repo,
       JSON.stringify(card.scopePaths ?? []), card.repoRevision, card.versionRange,
       JSON.stringify(card.sourceRefs ?? []), JSON.stringify(card.counterexamples ?? []),
-      card.status, card.reviewer, card.reviewedAt, card.expiresAt, card.createdAt || now, now,
+      card.status, card.sourceClass ?? null, card.reviewer, card.reviewedAt, card.expiresAt, card.createdAt || now, now,
     );
     return this.knowledgeCardById(id)!;
   }

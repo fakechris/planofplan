@@ -735,6 +735,9 @@ export interface SkillHit {
  *  candidate 卡绝不进入默认建议,审核(reviewed)是唯一人工晋级的有效态。 */
 export type KnowledgeCardKind = 'constraint' | 'decision' | 'failed-attempt';
 export type KnowledgeCardStatus = 'candidate' | 'reviewed' | 'rejected';
+/** 来源类别(INV-3647):这张卡是谁写下的。null = 未标注(旧行与表单建卡)。 */
+export const KNOWLEDGE_SOURCE_CLASSES = ['user_direct', 'local_verified', 'agent_inferred', 'external_untrusted', 'unknown'] as const;
+export type KnowledgeCardSourceClass = (typeof KNOWLEDGE_SOURCE_CLASSES)[number];
 
 export interface KnowledgeCardSourceRef {
   /** @session:{id} / requirement id / commit sha / 自由 url */
@@ -769,6 +772,8 @@ export interface KnowledgeCardRecord {
   sourceRefs: KnowledgeCardSourceRef[];
   counterexamples: KnowledgeCardCounterexample[];
   status: KnowledgeCardStatus;
+  /** 来源类别;agent 自报的候选恒为 agent_inferred,人工署名晋级后也不改写。 */
+  sourceClass?: KnowledgeCardSourceClass | null;
   reviewer: string | null;
   reviewedAt: number | null;
   /** 到期时间(null=不过期);过期由查询层按时间推导,不改写存储状态。 */
