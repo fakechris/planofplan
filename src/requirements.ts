@@ -77,7 +77,10 @@ export function classifyMessageIntent(text: string): MessageIntent {
   if (TOOL_REMINDER_RE.test(trimmed) || ERROR_ECHO_RE.test(trimmed)) return 'noise';
   if (ENVELOPE_EN_RE.test(trimmed)) return 'noise';
   if (CAPTURE_TOOL_RE.test(trimmed)) return 'noise';
-  const firstLine = trimmed.split('\n')[0] ?? trimmed;
+  // 只取首行,不 split 整篇:一条几 KB 的消息 split 出的全部行都是用完即弃的垃圾,
+  // 4 万条用户消息在 3 秒的同步循环里叠出 100 MB 以上的峰值(INV-4005)
+  const newline = trimmed.indexOf('\n');
+  const firstLine = newline < 0 ? trimmed : trimmed.slice(0, newline);
   if (/^你是/.test(firstLine) && !/[吗?？]\s*$/.test(firstLine)) return 'noise';
   if (/^作为一?[名个位]/.test(firstLine)) return 'noise';
   if (DISPATCH_EN_RE.test(firstLine)) return 'noise';
@@ -191,7 +194,18 @@ function spanReposFor(
  * 输入流式化(INV-1329):用户消息按 session 分组迭代,组内派生完即弃,
  * 不再把全量消息文本物化成大 map;输出按 (sessionId, seq) 排序保证确定性。
  */
-export function materializeRequirements(store: Store): number {
+/** 物化每处理这么多 session 强制回收一次(INV-4005);用例可用 options.gcEvery 调小。 */
+export const REQUIREMENT_GC_EVERY = 1_000;
+
+export function materializeRequirements(
+  store: Store,
+  options: { gcEvery?: number; gc?: () => void } = {},
+): number {
+  // 输入虽然是流式的,但整轮是同步循环,JSC 不在其中回收:4 万条用户消息的文本
+  // (本机 52 MB)连同分类时的中间串一路叠到相位结束。按 session 数定期回收。
+  const gcEvery = options.gcEvery ?? REQUIREMENT_GC_EVERY;
+  const gc = options.gc ?? (() => Bun.gc(true));
+  let sessionsSinceGc = 0;
   const sessionsById = new Map<string, SessionRecord>();
   for (const session of store.listSessionRows()) {
     if ((session.origin ?? 'user') !== 'user') continue;
@@ -199,6 +213,8 @@ export function materializeRequirements(store: Store): number {
   }
   const rows: RequirementRecord[] = [];
   const flushSession = (sessionId: string, messages: Array<{ seq: number; ts: number | null; text: string }>): void => {
+    sessionsSinceGc += 1;
+    if (gcEvery > 0 && sessionsSinceGc % gcEvery === 0) gc();
     const session = sessionsById.get(sessionId);
     if (!session) return;
     const derived = deriveSessionRequirements(session, messages);
