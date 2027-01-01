@@ -660,6 +660,19 @@ function citeMatches(citePath: string, memory: AgentMemoryRecord): boolean {
   return memory.path === citePath || memory.path.endsWith(`/${citePath}`);
 }
 
+/**
+ * 来源会话的状态(INV-3844,规则按 A 维持现状):
+ *  - `linked`:记忆写了来源,且来源会话在索引里(可回读,给 @session / pop: 引用);
+ *  - `missing`:记忆写了来源,但来源会话不在索引里——transcript 已被宿主按保留期清理
+ *    (Claude Code 会这样),或尚未被扫描到;
+ *  - `none`:记忆本身没写来源(没有 originSessionId / thread_id)。
+ * `missing` 与 `none` 都算无来源:照常检索、带标注、不建卡;但两者原因不同,读取面要分开说。
+ */
+export type AgentMemoryOriginState = 'linked' | 'missing' | 'none';
+
+export const ORIGIN_MISSING_NOTE = 'transcript 已不在索引里(宿主已清理,或尚未扫描到),未能回读';
+export const ORIGIN_NONE_NOTE = '记忆没有写来源(缺 originSessionId / thread_id)';
+
 export interface AgentMemoryProvenance {
   notice: string;
   /** 来源会话引用 @session:{id}(连得上会话时)。 */
@@ -669,6 +682,21 @@ export interface AgentMemoryProvenance {
   repo: string | null;
   /** 引用了这条记忆的 Codex 回答(隐藏/墓碑会话的引用不列)。 */
   citedBy: Array<{ sessionId: string; popRef: string; lines: string | null }>;
+  /** 来源状态(INV-3844)。 */
+  originState: AgentMemoryOriginState;
+  /** 记忆里写的来源原值(originSessionId / thread_id);没写为 null。 */
+  originNativeId: string | null;
+  /** 它在 planofplan 里对应的会话 id(provider:nativeId);连不上时也给出,便于人去核对。 */
+  originSessionId: string | null;
+  /** 连不上来源时的可读原因;连得上为 null。 */
+  originNote: string | null;
+}
+
+/** 出处一行的来源部分:连得上给引用,连不上说明是哪一种连不上。 */
+export function originLine(provenance: Pick<AgentMemoryProvenance, 'sessionRef' | 'popRef' | 'originState' | 'originSessionId' | 'originNote'>): string {
+  if (provenance.originState === 'linked') return [provenance.sessionRef, provenance.popRef].filter(Boolean).join(' · ');
+  if (provenance.originState === 'missing') return `来源会话 ${provenance.originSessionId} 的 ${provenance.originNote}`;
+  return `来源会话:${provenance.originNote}`;
 }
 
 /** 一条记忆的出处:来源会话、pop: 引用、仓库、引用它的回答。 */
@@ -679,6 +707,9 @@ export function memoryProvenance(store: Store, memory: AgentMemoryRecord): Agent
     && store.getSession(memory.originSession) != null
     ? memory.originSession
     : null;
+  const originState: AgentMemoryOriginState = linked != null ? 'linked' : memory.originNativeId != null ? 'missing' : 'none';
+  const originSessionId = linked ?? (memory.originNativeId != null ? `${memory.provider}:${memory.originNativeId}` : null);
+  const originNote = originState === 'missing' ? ORIGIN_MISSING_NOTE : originState === 'none' ? ORIGIN_NONE_NOTE : null;
   const citedBy: AgentMemoryProvenance['citedBy'] = [];
   for (const cite of store.listSessionMemoryCites(undefined, 'oai-mem-citation')) {
     // 引用方的会话已不在索引里(文件消失后被清理)时不给悬空的 pop: 引用
@@ -691,6 +722,10 @@ export function memoryProvenance(store: Store, memory: AgentMemoryRecord): Agent
     popRef: linked ? popSessionRef(linked) : null,
     repo: memory.repo,
     citedBy,
+    originState,
+    originNativeId: memory.originNativeId,
+    originSessionId,
+    originNote,
   };
 }
 

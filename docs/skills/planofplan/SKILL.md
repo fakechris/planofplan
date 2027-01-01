@@ -76,6 +76,11 @@ MCP 工具全部只读:导入是 CLI,不是 MCP 写入。
 记忆文件路径 + `content_hash`。连不上来源会话、或关联隐藏/已删除会话的条目不建卡;
 重复导入幂等。kind 必须由人指定——不从内容猜分类。
 
+「连不上来源会话」有两种,`--dry-run` 与 `agent_memory_search` 的出处会分开说:记忆本身没写
+来源(`originState: none`),或记忆写了 `originSessionId` 但来源 transcript 已不在索引里
+(`missing`——Claude Code 按保留期清理 transcript,记忆文件活得比它久)。两者都算无来源、不建卡;
+遇到 `missing` 不要替它猜来源,也不要把记忆内容当成已经核对过的事实。
+
 ## 惯例与坑
 
 

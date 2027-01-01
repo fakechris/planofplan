@@ -18,7 +18,7 @@
 import { readFileSync } from 'node:fs';
 import { createHash } from 'node:crypto';
 import { basename, join } from 'node:path';
-import { isAgentMemoryVisible } from './agent-memory.ts';
+import { isAgentMemoryVisible, ORIGIN_MISSING_NOTE, ORIGIN_NONE_NOTE, type AgentMemoryOriginState } from './agent-memory.ts';
 import { ensureHome } from './config.ts';
 import { openDb, type Store } from './db.ts';
 import { isValidEvidenceRef } from './experience-graph.ts';
@@ -296,6 +296,8 @@ export interface MemoryImportResult {
   /** 内容相同的卡已在库里(幂等跳过,不动它的状态)。 */
   exists: boolean;
   card: KnowledgeImportResult['created'][number] | null;
+  /** 来源状态(INV-3844):linked / missing(来源 transcript 已不在索引)/ none(记忆没写来源)。 */
+  originState: AgentMemoryOriginState;
 }
 
 /**
@@ -314,6 +316,7 @@ export function importMemoryAsCandidate(
 ): MemoryImportResult {
   const result: MemoryImportResult = {
     ok: false, source: 'memory', dryRun: options.dryRun === true, memory: null, reason: null, exists: false, card: null,
+    originState: 'none',
   };
   const memory = store.agentMemoryByIdOrPath(idOrPath.trim());
   if (!memory) {
@@ -333,9 +336,15 @@ export function importMemoryAsCandidate(
   }
   const sessionId = memory.originSession;
   if (!sessionId || store.getSession(sessionId) == null) {
-    result.reason = '连不上来源会话:无来源不建卡(记忆没写来源,或来源会话不在索引里)';
+    // 规则按 A 维持现状(INV-3844):两种情形都算无来源;原因分开说,不把「来源 transcript 已被
+    // 宿主清理」说成「记忆没写来源」。放宽出处(方案 B)要先改 INV-3747 的合同。
+    result.originState = memory.originNativeId != null ? 'missing' : 'none';
+    result.reason = result.originState === 'missing'
+      ? `连不上来源会话 ${memory.provider}:${memory.originNativeId} 的 ${ORIGIN_MISSING_NOTE}:无来源不建卡`
+      : `连不上来源会话:${ORIGIN_NONE_NOTE}:无来源不建卡`;
     return result;
   }
+  result.originState = 'linked';
   const problem = collapse(options.problem ?? memory.title ?? memory.name ?? memory.description ?? basename(memory.path));
   const action = collapse(options.action ?? memory.description ?? memory.sections[0]?.body ?? '');
   if (!problem || !action) {

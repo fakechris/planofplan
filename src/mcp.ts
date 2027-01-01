@@ -5,7 +5,7 @@ import { buildOverview } from './core.ts';
 import { buildUsageReport } from './usage.ts';
 import { searchSessions } from './sessions.ts';
 import { getBuildInfo } from './build-info.ts';
-import { AGENT_MEMORY_NOTICE, isAgentMemoryVisible, memoryProvenance, searchAgentMemories } from './agent-memory.ts';
+import { AGENT_MEMORY_NOTICE, isAgentMemoryVisible, memoryProvenance, originLine, searchAgentMemories } from './agent-memory.ts';
 import { visibleHighlights } from './message-query.ts';
 import { readRequirementEvidence } from './requirement-evidence.ts';
 import { buildHandoffPackage, sessionTail } from './handoff.ts';
@@ -821,7 +821,7 @@ function toolAgentMemorySearch(store: Store, args: Record<string, unknown>): str
     lines.push(`- [${hit.provider}] ${hit.title ?? hit.name ?? clipLine(hit.path, 100)}`);
     lines.push(`  路径:${hit.path} · content_hash=${hit.contentHash} · updated ${hit.updatedAt ? new Date(hit.updatedAt).toISOString().slice(0, 10) : '--'} · id ${hit.id}`);
     lines.push(`  片段:${clipLine(visibleHighlights(hit.snippet), 240)}`);
-    const origin = [provenance.sessionRef, provenance.popRef].filter(Boolean).join(' · ') || '(连不上来源会话)';
+    const origin = originLine(provenance);
     const cited = provenance.citedBy.length > 0
       ? ` · 被 ${provenance.citedBy.length} 个回答引用:${provenance.citedBy.map((cite) => `${cite.popRef}[${cite.lines ?? '-'}]`).join(' ; ')}`
       : '';
@@ -845,7 +845,7 @@ function toolAgentMemoryRead(store: Store, args: Record<string, unknown>): strin
     `=== agent 记忆 · [${memory.provider}] ${memory.title ?? memory.name ?? memory.path} ===`,
     AGENT_MEMORY_NOTICE,
     `路径:${memory.path} · content_hash=${memory.contentHash} · updated ${memory.updatedAt ? new Date(memory.updatedAt).toISOString() : '--'}`,
-    `出处:${[provenance.sessionRef, provenance.popRef].filter(Boolean).join(' · ') || '(连不上来源会话)'}${provenance.repo ? ` · repo ${provenance.repo}` : ''}${memory.cwd ? ` · cwd ${memory.cwd}` : ''}${memory.gitBranch ? ` · branch ${memory.gitBranch}` : ''}`,
+    `出处:${originLine(provenance)}${provenance.repo ? ` · repo ${provenance.repo}` : ''}${memory.cwd ? ` · cwd ${memory.cwd}` : ''}${memory.gitBranch ? ` · branch ${memory.gitBranch}` : ''}`,
   ];
   for (const cite of provenance.citedBy) {
     lines.push(`被引用:${cite.popRef} · 行 ${cite.lines ?? '-'}`);
