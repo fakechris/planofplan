@@ -415,15 +415,26 @@ function pathsIn(text: string): string[] {
 
 /** Repos a set of log records actually touched, in first-seen order. */
 export function reposOfRecords(records: readonly unknown[]): RepoRef[] {
+  const collector = repoRefCollector();
+  for (const record of records) collector.add(record);
+  return collector.refs();
+}
+
+/** 逐条喂入的 reposOfRecords:同一去重与顺序语义,但不持有 record(流式抽取用)。 */
+export function repoRefCollector(): { add(record: unknown): void; refs(): RepoRef[] } {
   const seen = new Set<string>();
   const out: RepoRef[] = [];
-  for (const record of records) {
-    for (const path of pathsOfRecord(record)) {
-      const ref = repoRefOf(path);
-      if (!ref || seen.has(ref.url)) continue;
-      seen.add(ref.url);
-      out.push(ref);
-    }
-  }
-  return out;
+  return {
+    add(record: unknown): void {
+      for (const path of pathsOfRecord(record)) {
+        const ref = repoRefOf(path);
+        if (!ref || seen.has(ref.url)) continue;
+        seen.add(ref.url);
+        out.push(ref);
+      }
+    },
+    refs(): RepoRef[] {
+      return out;
+    },
+  };
 }

@@ -147,7 +147,12 @@ export function touchReposFromRecords(
   sessionId: string,
   records: readonly unknown[],
 ): SessionRepo[] {
-  return reposOfRecords(records).map((ref, index) => ({
+  return touchReposFromRefs(sessionId, reposOfRecords(records));
+}
+
+/** 与 touchReposFromRecords 相同的行,从未去重前的引用列表直接构造(流式抽取用)。 */
+export function touchReposFromRefs(sessionId: string, refs: readonly RepoRef[]): SessionRepo[] {
+  return refs.map((ref, index) => ({
     sessionId,
     role: 'touch' as const,
     url: ref.url,

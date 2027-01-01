@@ -52,17 +52,14 @@ import { extractZcodeSessionStreaming } from './zcode-index.ts';
 import { refineRequirements } from './requirement-llm.ts';
 import { forEachJsonlLine } from './jsonl-stream.ts';
 import { readZstdLines, zstdDecompressedSize, zstdPrefix, ZSTD_INLINE_MAX_BYTES } from './zstd-stream.ts';
+import { execFileSync } from 'node:child_process';
 import { loadConfig } from './config.ts';
 import { materializePlanFiles, materializeProgressNotes, materializeTodoSnapshots } from './plans.ts';
 import type { AgentMemoryCite, SessionCommit, SessionIndexState, SessionList, SessionRecord, SessionRepo } from './types.ts';
 import { extractAntigravitySession, antigravityTranscriptPath } from './antigravity-session.ts';
-import {
-  extractOpencodeDb,
-  messagesFromOpencodeDb,
-  touchesFromOpencodeDb,
-  commitWitnessesFromOpencodeDb,
-  recordsFromOpencodeDb,
-} from './opencode-session.ts';
+import { extractOpencodeDb, touchesFromOpencodeDb } from './opencode-session.ts';
+import { extractOpencodeSessionStreaming } from './opencode-index.ts';
+import { touchReposFromRefs } from './session-repos.ts';
 import {
   extractAmpThread,
   messagesFromAmpThread,
@@ -1328,11 +1325,32 @@ function openReadonlySqlite(path: string): Database | null {
  * 耗时与 RSS 水位,平时零成本。定位重扫内存/耗时回归(INV-1329)用。 */
 const SCAN_TRACE = process.env.PLANOFPLAN_SCAN_TRACE === '1';
 let scanTraceStartedAt = Date.now();
+let scanTraceFootprint: { at: number; mb: number } | null = null;
+/** macOS 的 phys_footprint:RSS 里大半是已释放、尚未归还内核的可回收页,驻留要看这个数。 */
+function readFootprintMb(): number | null {
+  try {
+    const out = execFileSync('/usr/bin/footprint', ['-p', String(process.pid)], { encoding: 'utf8' });
+    const match = out.match(/Footprint:\s*([\d.]+)\s*(KB|MB|GB)/);
+    if (!match) return null;
+    return Math.round(Number(match[1]) * (match[2] === 'GB' ? 1024 : match[2] === 'KB' ? 1 / 1024 : 1));
+  } catch {
+    return null; // 没有 footprint 工具(非 macOS)
+  }
+}
 function scanTrace(phase: string): void {
   if (!SCAN_TRACE) return;
   const elapsedS = ((Date.now() - scanTraceStartedAt) / 1000).toFixed(1);
-  const rssMb = Math.round(process.memoryUsage.rss() / 1_048_576);
-  console.error(`[scan-trace] +${elapsedS}s ${phase} rss=${rssMb}MB`);
+  const mb = (bytes: number): number => Math.round(bytes / 1_048_576);
+  // heap(已用/总量)与 external(字符串存储、ArrayBuffer 等)一起打:单看 RSS 分不清驻留与碎片。
+  // footprint 要起子进程,最多 5 秒采一次,其余时候沿用上一次的值(带 ≈)
+  const memory = process.memoryUsage();
+  const now = Date.now();
+  if (!scanTraceFootprint || now - scanTraceFootprint.at >= 5_000) {
+    const value = readFootprintMb();
+    if (value !== null) scanTraceFootprint = { at: now, mb: value };
+  }
+  const footprint = scanTraceFootprint ? ` footprint${now - scanTraceFootprint.at >= 1_000 ? '≈' : '='}${scanTraceFootprint.mb}MB` : '';
+  console.error(`[scan-trace] +${elapsedS}s ${phase} rss=${mb(memory.rss)}MB heap=${mb(memory.heapUsed)}/${mb(memory.heapTotal)}MB ext=${mb(memory.external ?? 0)}MB${footprint}`);
   scanTraceStartedAt = Date.now();
 }
 
@@ -1457,7 +1475,7 @@ export async function collectSessionCatalog(store: Store, options: SessionCollec
       scanned += 1;
       const dbRows = extractSessionRecords(file.provider, file.path, file.mtimeMs);
       const opencodeRows: SessionRecord[] = [];
-      // 四个抽取器共用一个只读连接(INV-1329):此前每个 session 各自开库,
+      // 整个文件一个只读连接(INV-1329):此前每个 session 各自开库,
       // 数百个 session 一轮要开关上千次同一文件。
       const conn = openReadonlySqlite(file.path);
       try {
@@ -1466,16 +1484,22 @@ export async function collectSessionCatalog(store: Store, options: SessionCollec
           for (const row of dbRows) {
             if (tombstones.ids.has(row.id)) continue;
             const withWork = attachGit(row);
-            store.upsertSessionMessages(messagesFromOpencodeDb(file.path, row.nativeId, row.id, conn ?? undefined));
-            store.upsertSessionTouches(touchesFromOpencodeDb(file.path, row.nativeId, row.id, row.cwd, conn ?? undefined));
-            const opencodeWitnesses = commitWitnessesFromOpencodeDb(file.path, row.nativeId, row.id, conn ?? undefined);
-            store.upsertSessionCommitWitnesses(opencodeWitnesses.sha);
-            store.upsertSessionCommitMessageWitnesses(opencodeWitnesses.message);
-            const repos = extractSessionRepos(withWork, { records: recordsFromOpencodeDb(file.path, row.nativeId, conn ?? undefined) });
+            // 单趟流式抽取(INV-1334):消息按批回调落库,touch / commit 目击 / 仓库引用
+            // 同趟产出,不再四个抽取器各自 .all() 整份物化。库打不开时什么都抽不到
+            //(旧路径各自开库同样开不了),只落目录行
+            const extracted = conn
+              ? extractOpencodeSessionStreaming(conn, row.nativeId, row.id, row.cwd, (messages) => store.upsertSessionMessages(messages))
+              : { touches: [], witnesses: { sha: [], message: [] }, repoRefs: [] };
+            store.upsertSessionTouches(extracted.touches);
+            store.upsertSessionCommitWitnesses(extracted.witnesses.sha);
+            store.upsertSessionCommitMessageWitnesses(extracted.witnesses.message);
+            const repos = [
+              ...extractSessionRepos(withWork, { records: [] }),
+              ...touchReposFromRefs(row.id, extracted.repoRefs),
+            ];
             opencodeRows.push(attachRepos(withWork, repos));
             opencodeDone += 1;
-            // 四个抽取器各自 .all() + JSON.parse 的瞬态在数百 session 的
-            // 紧循环里同样堆高水位;每 8 个 session 强制回收(INV-1329)
+            // 数百 session 的紧循环里 JSC 不一定自动回收;每 8 个 session 强制回收(INV-1329)
             if (opencodeDone % 8 === 0) Bun.gc(true);
           }
           store.upsertSessionIndexState({
