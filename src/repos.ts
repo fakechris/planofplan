@@ -14,12 +14,34 @@ export interface RepoRef {
   name: string;
 }
 
+/**
+ * 查找结果缓存的两个上界(INV-4002)。候选来自 pathsOfRecord 对日志文本的正则,并不都是真实
+ * 路径:正文里的 and/or、URL 里的 //x.com/a、base64 片段都会进来,最长 32,000 字符。以前永不
+ * 淘汰,实测 471 个 opencode 会话抽完、强制 GC 之后仍驻留 50MB 字符串。
+ * - 键超过真实路径的长度上限就不缓存(重复遇到时最多再走 16 层 stat);
+ * - 条目数达到上限时清空重建,均摊 O(1),不需要 LRU 的簿记。
+ * 只影响缓存,不影响 repoRootOf / repoUrlOf 的返回值。
+ */
+const CACHE_MAX_KEY_CHARS = 512;
+const CACHE_MAX_ENTRIES = 20_000;
 const rootCache = new Map<string, string | undefined>();
 const urlCache = new Map<string, string>();
 
 export function _clearRepoCache(): void {
   rootCache.clear();
   urlCache.clear();
+}
+
+/** 测试用:根缓存的条目数。 */
+export function _repoCacheSize(): number {
+  return rootCache.size;
+}
+
+function putBounded<V>(cache: Map<string, V>, key: string, value: V): V {
+  if (key.length > CACHE_MAX_KEY_CHARS) return value;
+  if (cache.size >= CACHE_MAX_ENTRIES) cache.clear();
+  cache.set(key, value);
+  return value;
 }
 
 function hasGitMarker(dir: string): boolean {
@@ -53,15 +75,13 @@ export function repoRootOf(path: string): string | undefined {
       } catch {
         /* keep dir as root */
       }
-      rootCache.set(path, root);
-      return root;
+      return putBounded(rootCache, path, root);
     }
     const up = dirname(dir);
     if (up === dir) break;
     dir = up;
   }
-  rootCache.set(path, undefined);
-  return undefined;
+  return putBounded(rootCache, path, undefined);
 }
 
 export function repoUrlOf(root: string): string | undefined {
@@ -71,10 +91,9 @@ export function repoUrlOf(root: string): string | undefined {
     const config = readFileSync(`${root}/.git/config`, 'utf8');
     const origin = config.match(/\[remote\s+"?origin"?\][^\[]*?url\s*=\s*(\S+)/);
     const url = origin?.[1];
-    urlCache.set(root, url ?? '');
-    return url;
+    return putBounded(urlCache, root, url ?? '') || undefined;
   } catch {
-    urlCache.set(root, '');
+    putBounded(urlCache, root, '');
     return undefined;
   }
 }
