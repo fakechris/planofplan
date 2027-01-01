@@ -51,7 +51,7 @@ import { materializeRequirements } from './requirements.ts';
 import { extractZcodeSessionStreaming } from './zcode-index.ts';
 import { refineRequirements } from './requirement-llm.ts';
 import { forEachJsonlLine } from './jsonl-stream.ts';
-import { readZstdLines, zstdDecompressedSize, zstdPrefix } from './zstd-stream.ts';
+import { readZstdLines, zstdDecompressedSize, zstdPrefix, ZSTD_INLINE_MAX_BYTES } from './zstd-stream.ts';
 import { loadConfig } from './config.ts';
 import { materializePlanFiles, materializeProgressNotes, materializeTodoSnapshots } from './plans.ts';
 import type { AgentMemoryCite, SessionCommit, SessionIndexState, SessionList, SessionRecord, SessionRepo } from './types.ts';
@@ -478,7 +478,7 @@ function extractCodex(path: string, mtimeMs: number): SessionRecord | null {
 }
 
 /** INV-3968 存量修复的哨兵(session_index_state 里的一行):每个索引库只跑一次。 */
-const CODEX_SUBAGENT_REPAIR_STATE = '__codex_subagent_repair__';
+export const CODEX_SUBAGENT_REPAIR_STATE = '__codex_subagent_repair__';
 
 /** 修复前 extractCodex 给这个文件定的线程 id:头部最后一条 session_meta 的 id。 */
 function legacyCodexThreadId(path: string): string | null {
@@ -1154,6 +1154,31 @@ function logIndexFailure(path: string, error: unknown): void {
   console.error(`[sessions] index failed for ${path}: ${message} (will retry next scan)`);
 }
 
+/** 旧读取器遗留水位的作废标记(session_index_state 哨兵行,非真实路径)。 */
+export const ZSTD_OVER_CAP_REINDEX_STATE_PATH = '__zstd_over_cap_reindex__';
+
+/**
+ * INV-4000 迁移:旧读取器解压后超过 8MB 的压缩文件读不出头部,却按"全量已解析"
+ * 记了水位(零消息、目录行没有 cwd)。水位本身是新鲜的,增量短路会让这些文件
+ * 永远不被重读——修复部署后第一轮按 zstd 头部声明的解压大小作废这些水位,随后的
+ * 扫描循环照常重读。哨兵行保证只做一次;窗口外的文件等覆盖到它的那一轮再重读。
+ */
+function invalidateStaleZstdWatermarks(store: Store): void {
+  if (store.getSessionIndexState(ZSTD_OVER_CAP_REINDEX_STATE_PATH)) return;
+  const stale = store.listSessionIndexStatePaths().filter((path) => (
+    isCompressedLog(path) && (zstdDecompressedSize(path) ?? 0) > ZSTD_INLINE_MAX_BYTES
+  ));
+  if (stale.length > 0) store.deleteSessionIndexStates(stale);
+  store.upsertSessionIndexState({
+    path: ZSTD_OVER_CAP_REINDEX_STATE_PATH,
+    mtimeMs: Date.now(),
+    size: 0,
+    parsedBytes: 0,
+    lines: stale.length,
+    parserVersion: 0,
+  });
+}
+
 function indexSessionFileMessages(
   store: Store,
   session: SessionRecord,
@@ -1345,6 +1370,7 @@ export async function collectSessionCatalog(store: Store, options: SessionCollec
     list.push(row);
     existingByFile.set(row.sourceFile, list);
   }
+  invalidateStaleZstdWatermarks(store);
 
   // 标题补充源提前加载(codex 官方线程名覆盖启发式;claude history 兜底
   // 无标题 session——信封开头的会话头部解析抽不出标题):在行入列时即时
@@ -1767,7 +1793,12 @@ export async function collectSessionCatalog(store: Store, options: SessionCollec
   // 359/1920 行)按存在性清理;消息按保留期裁剪,目录行永久保留。
   try {
     const statePaths = store.listSessionIndexStatePaths();
-    const migrationMarkers = new Set<string>([...ORIGIN_BACKFILL_STATE_PATHS, REDACT_BACKFILL_STATE_PATH, CODEX_SUBAGENT_REPAIR_STATE]);
+    const migrationMarkers = new Set<string>([
+      ...ORIGIN_BACKFILL_STATE_PATHS,
+      REDACT_BACKFILL_STATE_PATH,
+      CODEX_SUBAGENT_REPAIR_STATE,
+      ZSTD_OVER_CAP_REINDEX_STATE_PATH,
+    ]);
     const deadStates = statePaths.filter((path) => !migrationMarkers.has(path) && pathPresence(path) === 'missing');
     if (deadStates.length > 0) store.deleteSessionIndexStates(deadStates);
     const scanPaths = store.listUsageScanFilePaths();

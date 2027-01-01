@@ -1,11 +1,11 @@
 import { afterAll, describe, expect, test } from 'bun:test';
 import { spawnSync } from 'node:child_process';
-import { mkdirSync, mkdtempSync, rmSync, utimesSync, writeFileSync } from 'node:fs';
+import { mkdirSync, mkdtempSync, rmSync, statSync, utimesSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { zstdCompressSync } from 'node:zlib';
 import { openMemoryDb, type Store } from '../src/db.ts';
-import { collectSessionCatalog, extractSessionFile } from '../src/sessions.ts';
+import { CODEX_SUBAGENT_REPAIR_STATE, collectSessionCatalog, extractSessionFile, MESSAGE_PARSER_VERSION, ZSTD_OVER_CAP_REINDEX_STATE_PATH } from '../src/sessions.ts';
 import { ZSTD_INLINE_MAX_BYTES, removeSpillDirectory, zstdBinary } from '../src/zstd-stream.ts';
 
 /**
@@ -192,6 +192,144 @@ describe('压缩日志入索引 (INV-4000)', () => {
       const row = extractSessionFile('codex', file, FILE_MTIME.getTime());
       expect(row).toMatchObject({ id: `codex:${ID}`, cwd: CWD, startedAt: Date.parse(STAMP), title: '请把压缩日志的读取补上测试再继续别的工作' });
     } finally {
+      rmSync(root, { recursive: true, force: true });
+    }
+  });
+});
+
+/** 旧读取器留下的状态:按文件名派生的目录行(读不到头部,没有 cwd)+ 新鲜的水位 + 零消息。 */
+function seedLegacyState(store: Store, file: string, sessionId: string): void {
+  const stat = statSync(file);
+  store.upsertSessions([{
+    id: sessionId,
+    provider: 'codex',
+    nativeId: sessionId.slice('codex:'.length),
+    cwd: null,
+    title: null,
+    sourceFile: file,
+    startedAt: null,
+    updatedAt: FILE_MTIME.getTime(),
+    inputTokens: 0,
+    outputTokens: 0,
+    totalTokens: 0,
+    estimatedCostUsd: null,
+    seenAt: Date.now(),
+  }]);
+  store.upsertSessionIndexState({
+    path: file,
+    mtimeMs: Math.floor(stat.mtimeMs),
+    size: stat.size,
+    parsedBytes: stat.size,
+    lines: 5,
+    parserVersion: MESSAGE_PARSER_VERSION,
+  });
+}
+
+const EXPECTED_TEXTS = [
+  '请把压缩日志的读取补上测试再继续别的工作',
+  `{"file_path":"${CWD}/inside.txt"}`,
+  `{"file_path":"${CWD}/outside.txt"}`,
+  '压缩日志的读取已经补上测试,文件末尾这一条也在',
+];
+
+describe('旧读取器留下的"已解析"水位 (INV-4000 迁移)', () => {
+  const PARENT = '0199f0bb-2222-7222-8222-eeeeeeeeeeee';
+  /** 本机 subagent rollout 的真实形态(INV-3968):第 1 行是线程自己的 meta,第 2 行回放父线程的 meta。 */
+  function writeSubagentRollout(codexRoot: string): string {
+    const file = join(codexRoot, `rollout-2026-12-19T08-00-00-${ID}.jsonl.zst`);
+    const lines = rolloutText(OVER_OLD_CAP).split('\n');
+    lines[0] = [
+      jsonlLine({
+        type: 'session_meta',
+        payload: { id: ID, cwd: CWD, timestamp: STAMP, source: { subagent: { thread_spawn: { parent_thread_id: PARENT, depth: 1 } } } },
+      }),
+      jsonlLine({ type: 'session_meta', payload: { id: PARENT, cwd: '/tmp/codex-zstd-parent', timestamp: STAMP } }),
+    ].join('');
+    writeFileSync(file, zstdCompressSync(Buffer.from(lines.join('\n'), 'utf8')) as Buffer);
+    utimesSync(file, FILE_MTIME, FILE_MTIME);
+    return file;
+  }
+  const textsOf = (store: Store, sessionId: string): string[] => store.db.query(
+    'SELECT text FROM session_messages WHERE session_id = ? ORDER BY seq',
+  ).all(sessionId).map((row) => (row as { text: string }).text);
+  /**
+   * 扫一轮:消息补齐、水位重新写下;再扫一轮,文件是新鲜的,手动删掉的一条消息不会被补回来。
+   * 返回 zstd 迁移哨兵里记下的作废个数。
+   */
+  async function expectReread(store: Store, options: ReturnType<typeof catalogOptions>, file: string): Promise<number | undefined> {
+    await collectSessionCatalog(store, options);
+    expect(textsOf(store, `codex:${ID}`)).toEqual(EXPECTED_TEXTS);
+    expect(store.db.query('SELECT parser_version, lines > 0 AS indexed FROM session_index_state WHERE path = ?').get(file))
+      .toEqual({ parser_version: MESSAGE_PARSER_VERSION, indexed: 1 });
+    const invalidated = store.getSessionIndexState(ZSTD_OVER_CAP_REINDEX_STATE_PATH)?.lines;
+    store.db.query('DELETE FROM session_messages WHERE session_id = ? AND text = ?').run(`codex:${ID}`, EXPECTED_TEXTS[3]);
+    await collectSessionCatalog(store, options);
+    expect(textsOf(store, `codex:${ID}`)).toEqual(EXPECTED_TEXTS.slice(0, 3));
+    return invalidated;
+  }
+  function tempRoots(): { root: string; codexRoot: string } {
+    const root = mkdtempSync(join(tmpdir(), 'planofplan-sessions-zstd-'));
+    const codexRoot = join(root, 'codex');
+    mkdirSync(codexRoot, { recursive: true });
+    return { root, codexRoot };
+  }
+
+  // 旧读取器读不出子代理文件的头部,只能按文件名派生 id——恰好就是线程自己的 id(INV-3968 的身份规则),
+  // 所以重读之后旧行原地更新,不会另起一行。
+  test.skipIf(!hasZstd)('子代理文件,索引来自 INV-3968 之前的版本:那边的存量修复现在读得出它的头部,先一步作废了水位', async () => {
+    const { root, codexRoot } = tempRoots();
+    const file = writeSubagentRollout(codexRoot);
+    const store = openMemoryDb();
+    try {
+      seedLegacyState(store, file, `codex:${ID}`);
+      const invalidated = await expectReread(store, catalogOptions(codexRoot, root), file);
+      expect(store.getSession(`codex:${ID}`)).toMatchObject({
+        cwd: CWD, origin: 'subagent', parentId: `codex:${PARENT}`, sourceFile: file,
+      });
+      // 父线程自己的 rollout 不在磁盘上:不会凭 subagent 文件拼出一个父会话
+      expect(store.getSession(`codex:${PARENT}`)).toBeNull();
+      expect(invalidated).toBe(0);
+    } finally {
+      store.db.close();
+      rmSync(root, { recursive: true, force: true });
+    }
+  });
+
+  test.skipIf(!hasZstd)('子代理文件,索引来自带 INV-3968 修复、还没有本修复的版本:只剩 zstd 迁移,作废水位后旧行原地补全', async () => {
+    const { root, codexRoot } = tempRoots();
+    const file = writeSubagentRollout(codexRoot);
+    const store = openMemoryDb();
+    try {
+      seedLegacyState(store, file, `codex:${ID}`);
+      // INV-3968 的修复已经跑过(那时还读不出这个文件的头部):它的哨兵在,本文件只剩 zstd 迁移这一条路
+      store.upsertSessionIndexState({
+        path: CODEX_SUBAGENT_REPAIR_STATE, mtimeMs: Date.now(), size: 0, parsedBytes: 0, lines: 0, parserVersion: 0,
+      });
+      const invalidated = await expectReread(store, catalogOptions(codexRoot, root), file);
+      expect(store.getSession(`codex:${ID}`)).toMatchObject({
+        cwd: CWD, origin: 'subagent', parentId: `codex:${PARENT}`, sourceFile: file,
+      });
+      expect(store.getSession(`codex:${PARENT}`)).toBeNull();
+      expect(invalidated).toBe(1);
+    } finally {
+      store.db.close();
+      rmSync(root, { recursive: true, force: true });
+    }
+  });
+
+  test.skipIf(!hasZstd)('普通会话(头部 id 就是文件名 uuid):旧行原地补全', async () => {
+    const { root, codexRoot } = tempRoots();
+    const file = join(codexRoot, `rollout-2026-12-19T08-00-00-${ID}.jsonl.zst`);
+    writeFileSync(file, zstdCompressSync(Buffer.from(rolloutText(OVER_OLD_CAP), 'utf8')) as Buffer);
+    utimesSync(file, FILE_MTIME, FILE_MTIME);
+    const store = openMemoryDb();
+    try {
+      seedLegacyState(store, file, `codex:${ID}`);
+      const invalidated = await expectReread(store, catalogOptions(codexRoot, root), file);
+      expect(store.getSession(`codex:${ID}`)).toMatchObject({ cwd: CWD, title: EXPECTED_TEXTS[0], sourceFile: file });
+      expect(invalidated).toBe(1);
+    } finally {
+      store.db.close();
       rmSync(root, { recursive: true, force: true });
     }
   });
