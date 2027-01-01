@@ -275,6 +275,38 @@ describe('opencode 单趟流式抽取与旧四函数等价 (INV-1334)', () => {
     }
   });
 
+  test('消息回调中途抛错(写库失败)不会让同一连接上的后续抽取失效', () => {
+    const dir = mkdtempSync(join(tmpdir(), 'pop-opencode-index-'));
+    const path = join(dir, 'opencode.db');
+    try {
+      // 1,003 个 part:第一批 400 行在游标走到一半时就回调,抛错时循环还没完
+      const db = new Database(path);
+      db.exec(LEGACY_TABLES);
+      db.query('INSERT INTO session VALUES (?, ?, ?, ?, NULL, ?, ?)').run(SESSION, '标题', '/tmp/w', '/tmp/w', T0, T0 + 400);
+      db.query('INSERT INTO message VALUES (?, ?, ?, ?)').run('m1', SESSION, T0, JSON.stringify({ role: 'assistant' }));
+      const insert = db.query('INSERT INTO part VALUES (?, ?, ?, ?, ?, ?, 0)');
+      for (let i = 0; i < 1_003; i += 1) {
+        insert.run(`prt_${String(i).padStart(5, '0')}`, 'm1', SESSION, T0, T0, JSON.stringify({ type: 'text', text: `第 ${i} 段正文` }));
+      }
+      db.close();
+      const reader = new Database(path, { readonly: true });
+      try {
+        // 异常原样冒出去,由调用方决定事务回滚
+        expect(() => extractOpencodeSessionStreaming(reader, SESSION, SESSION_ID, '/tmp/w', () => { throw new Error('disk full'); })).toThrow('disk full');
+        // 同一连接上的重试照常:Bun 1.4.2 的缓存语句在 iterate 中途退出后会一直报错,
+        // 这里逐语句 prepare + finalize,不受影响
+        const messages: unknown[] = [];
+        extractOpencodeSessionStreaming(reader, SESSION, SESSION_ID, '/tmp/w', (rows) => messages.push(...rows));
+        expect(messages).toHaveLength(1_003);
+        expect(JSON.stringify(messages)).toBe(JSON.stringify(legacyOf(path, SESSION, SESSION_ID).messages));
+      } finally {
+        reader.close();
+      }
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
   test('目录扫描走流式抽取后,库里落的消息 / touch / 目击与旧四函数的输出一致', async () => {
     const root = mkdtempSync(join(tmpdir(), 'pop-opencode-scan-'));
     const opencodeRoot = join(root, 'opencode');

@@ -62,6 +62,21 @@ function parse(text: string): Part | null {
   }
 }
 
+/**
+ * 单参数查询的逐行游标。不用 db.query 的缓存语句:iterate 中途退出(循环体抛错、break)
+ * 会把那条缓存语句留在坏状态,同一 SQL 之后每次 iterate 都报 "bad parameter or other API
+ * misuse"(Bun 1.4.2 实测)——一个会话写库失败,同文件后面所有会话都抽不出消息。
+ * 每次单独 prepare,finally 里 finalize,中途退出不留后患。
+ */
+function iterateRows<T>(db: Database, sql: string, param: string, visit: (row: T) => void): void {
+  const stmt = db.prepare(sql);
+  try {
+    for (const row of stmt.iterate(param) as Generator<T>) visit(row);
+  } finally {
+    stmt.finalize();
+  }
+}
+
 export function extractOpencodeSessionStreaming(
   db: Database,
   nativeId: string,
@@ -146,35 +161,38 @@ function extractV2(
     }
     index += 1;
   };
-  const rows = db.query(
+  type V2Row = { id: string; type: string; data: string; time_created: number | null };
+  iterateRows<V2Row>(
+    db,
     'SELECT id, type, data, time_created FROM session_message WHERE session_id = ? ORDER BY seq',
-  ).iterate(nativeId) as Generator<{ id: string; type: string; data: string; time_created: number | null }>;
-  for (const row of rows) {
-    found = true;
-    let data: Record<string, unknown>;
-    try {
-      data = JSON.parse(row.data) as Record<string, unknown>;
-    } catch {
-      continue;
-    }
-    const ts = row.time_created;
-    if (row.type === 'user' && typeof data.text === 'string' && data.text) {
-      emit({ id: row.id, role: 'user', text: data.text, toolName: null, input: null, ts });
-    } else if (row.type === 'shell' && typeof data.command === 'string' && data.command) {
-      emit({ id: row.id, role: 'tool', text: data.command, toolName: 'bash', input: { command: data.command }, ts });
-    } else if (row.type === 'assistant' && Array.isArray(data.content)) {
-      data.content.forEach((block: unknown, position: number) => {
-        if (!block || typeof block !== 'object') return;
-        const b = block as { type?: string; text?: unknown; name?: unknown; state?: { input?: unknown } };
-        const id = `${row.id}:${position}`;
-        if (b.type === 'text' && typeof b.text === 'string' && b.text) {
-          emit({ id, role: 'assistant', text: b.text, toolName: null, input: null, ts });
-        } else if (b.type === 'tool') {
-          emit({ id, role: 'tool', text: '', toolName: typeof b.name === 'string' && b.name ? b.name : 'tool', input: b.state?.input ?? null, ts });
-        }
-      });
-    }
-  }
+    nativeId,
+    (row) => {
+      found = true;
+      let data: Record<string, unknown>;
+      try {
+        data = JSON.parse(row.data) as Record<string, unknown>;
+      } catch {
+        return;
+      }
+      const ts = row.time_created;
+      if (row.type === 'user' && typeof data.text === 'string' && data.text) {
+        emit({ id: row.id, role: 'user', text: data.text, toolName: null, input: null, ts });
+      } else if (row.type === 'shell' && typeof data.command === 'string' && data.command) {
+        emit({ id: row.id, role: 'tool', text: data.command, toolName: 'bash', input: { command: data.command }, ts });
+      } else if (row.type === 'assistant' && Array.isArray(data.content)) {
+        data.content.forEach((block: unknown, position: number) => {
+          if (!block || typeof block !== 'object') return;
+          const b = block as { type?: string; text?: unknown; name?: unknown; state?: { input?: unknown } };
+          const id = `${row.id}:${position}`;
+          if (b.type === 'text' && typeof b.text === 'string' && b.text) {
+            emit({ id, role: 'assistant', text: b.text, toolName: null, input: null, ts });
+          } else if (b.type === 'tool') {
+            emit({ id, role: 'tool', text: '', toolName: typeof b.name === 'string' && b.name ? b.name : 'tool', input: b.state?.input ?? null, ts });
+          }
+        });
+      }
+    },
+  );
   return found;
 }
 
@@ -189,56 +207,58 @@ function extractV1(
 ): void {
   if (!hasTable(db, 'part')) return;
   let seq = 0;
-  const rows = db.query(
+  iterateRows<V1Row>(
+    db,
     `SELECT p.id AS part_id, m.data AS message, p.data AS part, m.time_created AS created, p.time_created AS part_created
      FROM part p JOIN message m ON m.id = p.message_id
      WHERE p.session_id = ?
      ORDER BY m.time_created, p.time_created, p.id`,
-  ).iterate(nativeId) as Generator<V1Row>;
-  for (const row of rows) {
-    seq += 1;
-    // 消息要 message 与 part 都解析成功;touch 只看 part——两个旧函数各自的容错
-    const message = parse(row.message);
-    const part = parse(row.part);
-    if (message !== null && part !== null) {
-      const id = `${sessionId}:${row.part_id}`;
-      const role = (message as { role?: unknown }).role === 'user' ? 'user' : 'assistant';
-      const ts = row.part_created ?? row.created;
-      if (part.type === 'text' && part.text) {
-        const text = textRow(sessionId, id, seq, role, part.text as string, ts);
-        if (text) pushMessage(text);
-      } else if (part.type === 'tool') {
-        const input = part.state?.input;
-        const inputStr = typeof input === 'object' && input !== null ? JSON.stringify(input) : '';
-        pushMessage(toolRow(sessionId, id, seq, (part.tool ?? part.name ?? 'tool') as string, inputStr, ts));
-      } else if (part.type === 'patch') {
-        pushMessage(toolRow(sessionId, id, seq, 'patch', JSON.stringify(Array.isArray(part.files) ? part.files : []), ts));
-      }
-    }
-    // touch:ts 只取 part 的 time_created;workdir 覆盖 cwd;patch 按文件展开
-    const ts = row.part_created;
-    const cwd = (typeof part?.state?.workdir === 'string' && part.state.workdir.startsWith('/'))
-      ? part.state.workdir
-      : fallbackCwd;
-    if (part?.type === 'tool') {
-      const toolName = (part.tool ?? part.name ?? '') as string;
-      const op = opOfTool(toolName);
-      if (!SHELL_OPS.has(op)) {
-        const rawPath = filePathOfInput(part.state?.input);
-        if (rawPath) {
-          touches.push({ id: `${sessionId}:${row.part_id}`, sessionId, provider: 'opencode', filePath: normalizeTouchPath(rawPath, cwd), toolName, op, ts, ordinal: seq * 1000 });
+    nativeId,
+    (row) => {
+      seq += 1;
+      // 消息要 message 与 part 都解析成功;touch 只看 part——两个旧函数各自的容错
+      const message = parse(row.message);
+      const part = parse(row.part);
+      if (message !== null && part !== null) {
+        const id = `${sessionId}:${row.part_id}`;
+        const role = (message as { role?: unknown }).role === 'user' ? 'user' : 'assistant';
+        const ts = row.part_created ?? row.created;
+        if (part.type === 'text' && part.text) {
+          const text = textRow(sessionId, id, seq, role, part.text as string, ts);
+          if (text) pushMessage(text);
+        } else if (part.type === 'tool') {
+          const input = part.state?.input;
+          const inputStr = typeof input === 'object' && input !== null ? JSON.stringify(input) : '';
+          pushMessage(toolRow(sessionId, id, seq, (part.tool ?? part.name ?? 'tool') as string, inputStr, ts));
+        } else if (part.type === 'patch') {
+          pushMessage(toolRow(sessionId, id, seq, 'patch', JSON.stringify(Array.isArray(part.files) ? part.files : []), ts));
         }
       }
-    } else if (part?.type === 'patch') {
-      const files = Array.isArray(part.files) ? part.files : [];
-      for (let fIdx = 0; fIdx < files.length; fIdx += 1) {
-        const rawPath = files[fIdx];
-        if (typeof rawPath === 'string' && rawPath.trim()) {
-          touches.push({ id: `${sessionId}:${row.part_id}:${fIdx}`, sessionId, provider: 'opencode', filePath: normalizeTouchPath(rawPath, cwd), toolName: 'patch', op: 'edit', ts, ordinal: seq * 1000 + fIdx });
+      // touch:ts 只取 part 的 time_created;workdir 覆盖 cwd;patch 按文件展开
+      const ts = row.part_created;
+      const cwd = (typeof part?.state?.workdir === 'string' && part.state.workdir.startsWith('/'))
+        ? part.state.workdir
+        : fallbackCwd;
+      if (part?.type === 'tool') {
+        const toolName = (part.tool ?? part.name ?? '') as string;
+        const op = opOfTool(toolName);
+        if (!SHELL_OPS.has(op)) {
+          const rawPath = filePathOfInput(part.state?.input);
+          if (rawPath) {
+            touches.push({ id: `${sessionId}:${row.part_id}`, sessionId, provider: 'opencode', filePath: normalizeTouchPath(rawPath, cwd), toolName, op, ts, ordinal: seq * 1000 });
+          }
+        }
+      } else if (part?.type === 'patch') {
+        const files = Array.isArray(part.files) ? part.files : [];
+        for (let fIdx = 0; fIdx < files.length; fIdx += 1) {
+          const rawPath = files[fIdx];
+          if (typeof rawPath === 'string' && rawPath.trim()) {
+            touches.push({ id: `${sessionId}:${row.part_id}:${fIdx}`, sessionId, provider: 'opencode', filePath: normalizeTouchPath(rawPath, cwd), toolName: 'patch', op: 'edit', ts, ordinal: seq * 1000 + fIdx });
+          }
         }
       }
-    }
-  }
+    },
+  );
 }
 
 /** 与 commitWitnessesFromOpencodeDb 同一条 SQL(含顺序);只认 tool='bash' 的 part。
@@ -248,31 +268,33 @@ function witnessesOf(db: Database, nativeId: string, sessionId: string): CommitW
   let sha: CommitWitness[] = [];
   let message: CommitMessageWitness[] = [];
   try {
-    const rows = db.query(
+    iterateRows<{ part: string; created: number | null }>(
+      db,
       `SELECT p.data AS part, m.time_created AS created
        FROM part p JOIN message m ON m.id = p.message_id
        WHERE p.session_id = ? AND json_extract(p.data, '$.tool') = 'bash'`,
-    ).iterate(nativeId) as Generator<{ part: string; created: number | null }>;
-    for (const row of rows) {
-      try {
-        const part = parse(row.part);
-        const state = part?.state as { input?: { command?: unknown }; output?: unknown; time?: unknown } | null | undefined;
-        const command = typeof state?.input?.command === 'string' ? state.input.command : '';
-        if (!command || !isGitCommitCommand(command)) continue;
-        const time = state?.time;
-        const ts = typeof time === 'number'
-          ? time
-          : (typeof (time as { start?: unknown } | undefined)?.start === 'number'
-            ? (time as { start: number }).start
-            : row.created);
-        const hit = shaFromOutput(typeof state?.output === 'string' ? state.output : '');
-        if (hit) sha.push({ sessionId, sha: hit, ts: ts ?? null });
-        // 消息目击不依赖输出:-q 提交没有 sha 时靠它(INV-3296)
-        message.push(...messageWitnessesOfCommand(sessionId, command, ts ?? null));
-      } catch {
-        /* skip */
-      }
-    }
+      nativeId,
+      (row) => {
+        try {
+          const part = parse(row.part);
+          const state = part?.state as { input?: { command?: unknown }; output?: unknown; time?: unknown } | null | undefined;
+          const command = typeof state?.input?.command === 'string' ? state.input.command : '';
+          if (!command || !isGitCommitCommand(command)) return;
+          const time = state?.time;
+          const ts = typeof time === 'number'
+            ? time
+            : (typeof (time as { start?: unknown } | undefined)?.start === 'number'
+              ? (time as { start: number }).start
+              : row.created);
+          const hit = shaFromOutput(typeof state?.output === 'string' ? state.output : '');
+          if (hit) sha.push({ sessionId, sha: hit, ts: ts ?? null });
+          // 消息目击不依赖输出:-q 提交没有 sha 时靠它(INV-3296)
+          message.push(...messageWitnessesOfCommand(sessionId, command, ts ?? null));
+        } catch {
+          /* skip */
+        }
+      },
+    );
   } catch {
     sha = [];
     message = [];
@@ -284,8 +306,9 @@ function witnessesOf(db: Database, nativeId: string, sessionId: string): CommitW
 function repoRefsOf(db: Database, nativeId: string): RepoRef[] {
   const collector = repoRefCollector();
   try {
-    const rows = db.query('SELECT p.data AS part FROM part p WHERE p.session_id = ?').iterate(nativeId) as Generator<{ part: string }>;
-    for (const row of rows) collector.add(parse(row.part) ?? row.part);
+    iterateRows<{ part: string }>(db, 'SELECT p.data AS part FROM part p WHERE p.session_id = ?', nativeId, (row) => {
+      collector.add(parse(row.part) ?? row.part);
+    });
   } catch {
     /* 与旧函数一致:读不了的库当没有记录 */
   }
