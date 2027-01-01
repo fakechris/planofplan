@@ -27,9 +27,9 @@ import {
 import type { SessionRecord, SessionRepo } from './types.ts';
 import { recordsFromOpencodeDb } from './opencode-session.ts';
 import { recordsFromAmpThread } from './amp-session.ts';
+import { zstdPrefix } from './zstd-stream.ts';
 
 export const TOUCH_BYTES = 2 * 1024 * 1024;
-export const ZSTD_MAX_BYTES = 8 * 1024 * 1024;
 export const SESSION_GRACE_MS = 10 * 60 * 1000;
 export const TRAILER_SESSION = 'Harness-Session';
 
@@ -107,17 +107,7 @@ function parseJsonl(raw: string): unknown[] {
 
 function readLogText(path: string, maxBytes = TOUCH_BYTES): string {
   if (path.endsWith('.jsonl.zstd') || path.endsWith('.jsonl.zst')) {
-    try {
-      const zstd = process.env.ZSTD_PATH?.trim()
-        || (existsSync('/opt/homebrew/bin/zstd') ? '/opt/homebrew/bin/zstd' : 'zstd');
-      const output = execFileSync(zstd, ['-dc', path], {
-        encoding: 'utf8',
-        maxBuffer: ZSTD_MAX_BYTES,
-      });
-      return output.slice(0, maxBytes);
-    } catch {
-      return '';
-    }
+    return zstdPrefix(path, maxBytes);
   }
   let fd: number | null = null;
   try {
