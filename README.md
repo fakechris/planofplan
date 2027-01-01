@@ -231,9 +231,21 @@ planofplan hook install          # 卸载:planofplan hook uninstall
 
 两张目击表（`session_commit_witnesses` / `session_commit_message_witnesses`）是从 L0
 派生的小表，随会话目录行保留，**不随消息保留期裁剪**（`PLANOFPLAN_MESSAGE_RETENTION_DAYS`，
-默认 60 天，只管消息 / 文件 touch / 水位）；只有会话被删除时才级联删除。这样任何窗口
+默认 60 天，只管消息 / 文件 touch，见下节）；只有会话被删除时才级联删除。这样任何窗口
 的归因重算都能复现强证据——此前目击跟着消息一起按 60 天裁，而 daemon 启动扫描按
 90 天重算，60–90 天前会话的 witnessed 行每次重启都会降成 candidate（INV-3331）。
+
+### 消息保留期与水位
+
+`PLANOFPLAN_MESSAGE_RETENTION_DAYS`（默认 60 天）只裁消息与文件 touch：每轮扫描收尾把
+`updated_at` 早于截止点的会话的消息 / touch 删掉；目录行、commit 目击、仓库归属都留着。
+daemon 启动扫描的窗口是 90 天，比保留期长 30 天，61–90 天前更新过的会话每轮都会被
+发现。它们的**水位保留、只把位置清零**（`session_index_state` 的 `parsed_bytes` /
+`lines` 置 0，INV-4004）：文件没变，新鲜度判断照常跳过；文件变了（续写），位置为 0
+不能续扫，整文件重读，被裁掉的旧行随之回来。此前裁剪连水位一起删，这 30 天的日志每轮
+都被整文件重读一遍再裁掉（本机 211 个文件 / 13 秒）。保留期调大或关掉清理时，位置为 0
+的水位失效一次，消息在下一轮补回来；多会话库（opencode）要等库文件变化时才整库重抽。
+kimi / grok 的水位记在正文文件（`wire.jsonl` / `chat_history.jsonl`）上，清零的也是它。
 
 ## macOS menubar app
 

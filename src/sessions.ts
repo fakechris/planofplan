@@ -98,7 +98,7 @@ export interface SessionCollectOptions {
    */
   claudeMemoryRoot?: string | null;
   codexMemoryRoot?: string | null;
-  /** 消息/touch/水位保留天数(目录行永久保留);0 = 关闭清理。默认取 PLANOFPLAN_MESSAGE_RETENTION_DAYS 或 60。 */
+  /** 消息/touch 保留天数(目录行永久保留,水位只清零位置);0 = 关闭清理。默认取 PLANOFPLAN_MESSAGE_RETENTION_DAYS 或 60。 */
   messageRetentionDays?: number;
   /**
    * commit 归因的 git runner 注入口(INV-2194):默认 boundedGitRunner(5s
@@ -1357,6 +1357,14 @@ function scanTrace(phase: string): void {
 export async function collectSessionCatalog(store: Store, options: SessionCollectOptions = {}): Promise<number> {
   const since = options.since ?? Date.now() - 30 * DAY_MS;
   const until = options.until ?? Date.now();
+  // 消息保留期的截止点,扫描循环与收尾的裁剪共用同一个值(INV-4004):裁剪清零的水位
+  // 只回答"文件变没变";被裁的会话若又回到保留期内(保留期调大、或关掉清理),得重读
+  // 一次把消息补回来。0 / 非正数 = 关闭清理,此时一切都算保留期内。
+  const retentionDays = options.messageRetentionDays
+    ?? Number(process.env.PLANOFPLAN_MESSAGE_RETENTION_DAYS ?? 60);
+  const retentionCutoffMs = Number.isFinite(retentionDays) && retentionDays > 0
+    ? Date.now() - retentionDays * DAY_MS
+    : null;
   // 墓碑过滤(参照 Wake 的双键设计):用户删除的 session 不能在重建后复活。
   // 三道闸:发现层拦 file_path、行层拦 session id、stub 层拦 usage 回填;
   // 收尾再把墓碑期间漏进库的存量行清掉。
@@ -1460,13 +1468,23 @@ export async function collectSessionCatalog(store: Store, options: SessionCollec
       }
     }
     const state = file.provider === 'zcode' ? null : store.getSessionIndexState(readPath);
+    // 保留期裁剪清零的水位(INV-4004,pruneSessionDataBefore)只回答"文件变没变":
+    // 没变就跳过。它裁掉的会话若已全部回到保留期内,位置为 0 的水位要失效一次,
+    // 让文件重读把消息补回来;读完后位置恢复,不再触发。多会话库(opencode)只要
+    // 还有保留期外的会话就不触发,等库变化时整库重抽。
+    const prunedBackInRetention = state != null
+      && state.parsedBytes === 0
+      && existingRows != null
+      && existingRows.length > 0
+      && (retentionCutoffMs == null || existingRows.every((row) => row.updatedAt >= retentionCutoffMs));
     // mtime 同毫秒可能撞车（测试和快速重写都撞过），新鲜度必须 mtime + size 双等
     const indexFresh = state != null
       && state.parserVersion === MESSAGE_PARSER_VERSION
       && state.mtimeMs >= compositeMtimeMs
       && state.size === compositeSize
       && state.parsedBytes <= state.size
-      && compositeSize > 0;
+      && compositeSize > 0
+      && !prunedBackInRetention;
     if (file.provider !== 'zcode' && existingRows && latestSeen >= compositeMtimeMs && indexFresh) {
       for (const row of existingRows) pushRow(row);
       continue;
@@ -1546,10 +1564,12 @@ export async function collectSessionCatalog(store: Store, options: SessionCollec
       // 行级水位：session_index_state.lines 存最大 position（append-only、
       // 单调递增），只解析新增行；parser 版本变化或库截断回退全量重扫。
       // 消息 id = sessionId:eventId（云端事件 id 稳定），upsert 幂等。
+      // 位置清零的水位(保留期裁剪,INV-4004)从头读:被裁掉的行要先回来,续扫才有意义
       const devinState = store.getSessionIndexState(readPath);
       const devinSincePos = devinState != null
         && devinState.parserVersion === MESSAGE_PARSER_VERSION
         && devinState.size <= compositeSize
+        && devinState.parsedBytes > 0
         ? devinState.lines
         : -1;
       const devinHandle = openDevinSqlite(file.path);
@@ -1828,10 +1848,9 @@ export async function collectSessionCatalog(store: Store, options: SessionCollec
     const scanPaths = store.listUsageScanFilePaths();
     const deadScans = scanPaths.filter((path) => pathPresence(path) === 'missing');
     if (deadScans.length > 0) store.deleteUsageScanFiles(deadScans);
-    const retentionDays = options.messageRetentionDays
-      ?? Number(process.env.PLANOFPLAN_MESSAGE_RETENTION_DAYS ?? 60);
-    if (Number.isFinite(retentionDays) && retentionDays > 0) {
-      store.pruneSessionDataBefore(Date.now() - retentionDays * DAY_MS);
+    // 水位按消息索引实际读的路径清零(kimi/grok 的正文在重定向文件里)
+    if (retentionCutoffMs != null) {
+      store.pruneSessionDataBefore(retentionCutoffMs, (row) => messageReadPath(row.provider, row.sourceFile));
     }
     // 库空间治理(INV-1329):空闲页超阈值才动手(未激活的老库一次性
     // auto_vacuum=INCREMENTAL + VACUUM,已激活的增量回收),并截断 WAL。

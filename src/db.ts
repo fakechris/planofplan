@@ -2958,26 +2958,46 @@ export class Store {
   }
 
   /**
-   * 消息保留期清理:窗口外的 session 删消息/touch/水位,目录行保留(元数据便宜,
-   * 图谱/谱系还要用)。水位必须同步删——否则 session 恢复续写时按水位追加会
-   * 以为旧行还在索引里。返回清理的 session 数。
+   * 消息保留期清理:窗口外的 session 删消息/touch,目录行保留(元数据便宜,
+   * 图谱/谱系还要用)。返回清理的 session 数。
+   *
+   * 水位不删,只把位置清零(INV-4004)。以前连水位一起删,为的是 session 恢复续写时
+   * 不要按旧水位追加、以为被裁掉的行还在;但 daemon 启动窗口是 90 天、保留期是 60 天,
+   * 61–90 天前更新过的会话从此每轮都没有水位——整文件重读、入库,收尾又被裁掉,下一轮
+   * 再来(本机 211 个文件 / 13 秒,占稳态一轮的 9%)。清零的水位只回答"文件变没变":
+   * 没变照常跳过;变了(续写)时位置为 0 不能续扫,自然走整文件重读,原意不变。
+   *
+   * watermarkPathOf 把目录行的 source_file 换成消息索引实际读的路径(kimi/grok 的正文
+   * 在重定向文件里,水位记在那条路径上;按 source_file 删/清零都碰不到它)。不传按 source_file。
    *
    * commit 目击(sha / 消息)不在这里裁(INV-3331):它们是从 L0 派生的小表,随目录行
    * 保留,只有 deleteSession 级联删除。此前跟着消息一起按 60 天裁,而 daemon 启动
    * 扫描按 90 天重算——60–90 天前会话的目击先被删、行再被清掉重算,witnessed 每次
    * 重启都降成 candidate。
    */
-  pruneSessionDataBefore(cutoffMs: number): number {
+  pruneSessionDataBefore(
+    cutoffMs: number,
+    watermarkPathOf?: (row: { id: string; provider: string; sourceFile: string }) => string,
+  ): number {
     const stale = (this.db.query(
-      'SELECT id, source_file FROM sessions WHERE updated_at < ? AND source_file IS NOT NULL',
-    ).all(cutoffMs) as Array<{ id: string; source_file: string }>);
+      'SELECT id, provider, source_file FROM sessions WHERE updated_at < ? AND source_file IS NOT NULL',
+    ).all(cutoffMs) as Array<{ id: string; provider: string; source_file: string }>);
     if (stale.length === 0) return 0;
     this.withTransaction(() => {
       for (const row of stale) {
         this.deleteSessionMessages(row.id);
         this.deleteSessionTouches(row.id);
       }
-      this.deleteByPaths('DELETE FROM session_index_state WHERE path IN', stale.map((r) => r.source_file));
+      const watermarks = [...new Set(stale.map((row) => (watermarkPathOf
+        ? watermarkPathOf({ id: row.id, provider: row.provider, sourceFile: row.source_file })
+        : row.source_file)))];
+      // SQLite 绑定参数上限 999,分块清零
+      for (let i = 0; i < watermarks.length; i += 500) {
+        const chunk = watermarks.slice(i, i + 500);
+        this.db.query(
+          `UPDATE session_index_state SET parsed_bytes = 0, lines = 0 WHERE path IN (${chunk.map(() => '?').join(',')})`,
+        ).run(...chunk);
+      }
     });
     return stale.length;
   }
