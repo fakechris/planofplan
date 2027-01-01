@@ -1,6 +1,6 @@
 import { describe, expect, test } from 'bun:test';
 import { execFileSync } from 'node:child_process';
-import { mkdirSync, mkdtempSync, rmSync } from 'node:fs';
+import { mkdirSync, mkdtempSync, realpathSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { _clearRepoCache, _repoCacheSize, repoRefOf, repoRootOf, repoUrlOf } from '../src/repos.ts';
@@ -43,6 +43,28 @@ describe('git 根缓存有上界 (INV-4002)', () => {
       expect(repoUrlOf(repo)).toBe('git@github.com:example/repo.git');
       // 目录身份不变:没在 git 里的路径仍是 undefined
       expect(repoRootOf(join(dir, 'elsewhere', 'c.ts'))).toBeUndefined();
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  test('git worktree(.git 是文件):根目录解析到主仓库,两次调用一致,条目进缓存', () => {
+    const dir = mkdtempSync(join(tmpdir(), 'pop-repos-cache-'));
+    try {
+      const repo = join(dir, 'repo');
+      mkdirSync(repo);
+      const git = (args: string[]): string => execFileSync('git', args, { encoding: 'utf8', stdio: ['ignore', 'pipe', 'ignore'] });
+      git(['init', '-q', repo]);
+      git(['-C', repo, '-c', 'user.name=t', '-c', 'user.email=t@example.invalid', 'commit', '-q', '--allow-empty', '-m', 'init']);
+      const worktree = join(dir, 'wt');
+      git(['-C', repo, 'worktree', 'add', '-q', '-b', 'side', worktree]);
+      const inside = join(worktree, 'x.ts');
+      // .git 文件里的 gitdir 是 git 解析过的规范路径(macOS 上 /var → /private/var)
+      const canonical = realpathSync(repo);
+      const before = _repoCacheSize();
+      expect(repoRootOf(inside)).toBe(canonical);
+      expect(repoRootOf(inside)).toBe(canonical);
+      expect(_repoCacheSize()).toBe(before + 1);
     } finally {
       rmSync(dir, { recursive: true, force: true });
     }
