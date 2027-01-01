@@ -304,8 +304,18 @@ function headOfFactory(): (dir: string) => string | null {
   };
 }
 
-/** 捕获循环每捕获这么多文件强制回收一次(INV-4005);测试可用 options.gcEvery 调小。 */
+/**
+ * 捕获循环的回收节奏(INV-4005):每捕获 PLAN_CAPTURE_GC_EVERY 个文件、或累计读入
+ * PLAN_CAPTURE_GC_BYTES 的文件字节(stat.size,即 UTF-8 字节),二者先到先回收。
+ * 一个文件留下的垃圾约是它字节数的 3–4 倍:读入的 Buffer、解码后的字符串、按行
+ * split 出的数组、sha1 的输入字节,全是用完即弃,但循环是同步的,JSC 不在其中回收。
+ * 冷扫的头一批 843 个文件(中文正文,JS 字符数 8 MB、UTF-8 约 24 MB)叠出 110 MB,
+ * 所以阈值按磁盘字节算而不是按字符数。测试可用 options.gcEvery / gcEveryBytes 调小。
+ */
 export const PLAN_CAPTURE_GC_EVERY = 1_000;
+export const PLAN_CAPTURE_GC_BYTES = 8 * 1024 * 1024;
+/** 目录树遍历每走这么多个根回收一次。 */
+export const PLAN_WALK_GC_EVERY = 200;
 
 /**
  * 扫盘物化(mtime 门控):内容变化才捕获新快照(确定性 id 幂等);
@@ -326,11 +336,13 @@ export const PLAN_CAPTURE_GC_EVERY = 1_000;
  */
 export async function materializePlanFiles(
   store: Store,
-  options: { now?: number; spotlight?: boolean; gcEvery?: number; gc?: () => void } = {},
+  options: { now?: number; spotlight?: boolean; gcEvery?: number; gcEveryBytes?: number; gc?: () => void } = {},
 ): Promise<number> {
   const now = options.now ?? Date.now();
   const gcEvery = options.gcEvery ?? PLAN_CAPTURE_GC_EVERY;
+  const gcEveryBytes = options.gcEveryBytes ?? PLAN_CAPTURE_GC_BYTES;
   const gc = options.gc ?? (() => Bun.gc(true));
+  let bytesSinceGc = 0;
   const roots = planRootsOf(store.sessionCwds(), store.projectRoots());
   const rootSet = new Set(roots);
   const repoOf = repoOfFactory();
@@ -345,15 +357,22 @@ export async function materializePlanFiles(
     if (NOT_PLAN_EXTRA.test(basename(row.path))) continue;
     touchedRepo.set(row.path, row.repoUrl ?? '');
   }
-  // 通道 B:目录树
+  // 通道 B:目录树。1,000 多个根、深度 ≤2,每个条目都 readdir 出 Dirent 并 join 路径,
+  // 稳态实测这一步抬 90 MB(160 → 252 MB);每 200 个根回收一次,不让整趟遍历的
+  // 条目一起堆着
   const walked = new Set<string>();
+  let rootsWalked = 0;
   for (const root of roots) {
     for (const path of discoverPlanFiles(root)) walked.add(path);
+    rootsWalked += 1;
+    if (rootsWalked % PLAN_WALK_GC_EVERY === 0) gc();
   }
   // 通道 C:Spotlight
   const spotlit = new Set(options.spotlight === false ? [] : await spotlightPlanFiles());
 
   const candidates = new Set<string>([...touchedRepo.keys(), ...walked, ...spotlit]);
+  // 进捕获循环前再回收一次:遍历末尾不足一个批量的条目、touched / spotlight 的中间对象
+  gc();
   scanTrace(`plan-candidates roots=${roots.length} touched=${touchedRepo.size} walked=${walked.size} total=${candidates.size}`);
   let visited = 0;
   for (const path of candidates) {
@@ -414,7 +433,9 @@ export async function materializePlanFiles(
     store.upsertPlanFileWithSnapshot(row);
     captured += 1;
     visited += 1;
-    if (gcEvery > 0 && captured % gcEvery === 0) {
+    bytesSinceGc += stat.size;
+    if ((gcEvery > 0 && captured % gcEvery === 0) || (gcEveryBytes > 0 && bytesSinceGc >= gcEveryBytes)) {
+      bytesSinceGc = 0;
       gc();
       scanTrace(`plan-capture ${visited}/${candidates.size} captured=${captured}`);
     }
