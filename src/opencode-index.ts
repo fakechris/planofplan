@@ -27,6 +27,8 @@ import {
 import type { SessionFileTouch, SessionMessageRow } from './types.ts';
 
 export interface OpencodeSessionExtraction {
+  /** 这个会话走的是哪条路:有 session_message 行就是 v2,否则 v1(message + part)。 */
+  shape: 'v2' | 'v1';
   touches: SessionFileTouch[];
   witnesses: CommitWitnesses;
   /** 与 reposOfRecords(recordsFromOpencodeDb(…)) 逐项相同,含顺序。 */
@@ -86,12 +88,14 @@ export function extractOpencodeSessionStreaming(
 ): OpencodeSessionExtraction {
   const touches: SessionFileTouch[] = [];
   const emit = messageEmitter(onMessages);
-  if (!extractV2(db, nativeId, sessionId, fallbackCwd, emit.push, touches)) {
+  const shape = extractV2(db, nativeId, sessionId, fallbackCwd, emit.push, touches) ? 'v2' : 'v1';
+  if (shape === 'v1') {
     extractV1(db, nativeId, sessionId, fallbackCwd, emit.push, touches);
   }
   emit.flush();
   const hasParts = hasTable(db, 'part');
   return {
+    shape,
     touches,
     witnesses: hasParts ? witnessesOf(db, nativeId, sessionId) : { sha: [], message: [] },
     repoRefs: hasParts ? repoRefsOf(db, nativeId) : [],

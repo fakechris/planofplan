@@ -1151,6 +1151,39 @@ function logIndexFailure(path: string, error: unknown): void {
   console.error(`[sessions] index failed for ${path}: ${message} (will retry next scan)`);
 }
 
+/**
+ * 收尾的 best-effort 阶段失败时留一条可检索的日志。以前一律静默吞掉:存量索引上
+ * 需求物化每轮都撞 UNIQUE 约束、requirements 表停在 517 行,没有任何人知道(INV-4019)。
+ * 仍然不拖垮扫描。
+ */
+function logTailFailure(phase: string, error: unknown): void {
+  console.error(`[sessions] ${phase} failed: ${error instanceof Error ? error.message : String(error)}`);
+}
+
+/** INV-4019 一次性清理的哨兵(session_index_state 里的一行):每个索引库只跑一次。 */
+export const OPENCODE_V1_ROWS_PURGE_STATE = '__opencode_v1_rows_purge__';
+
+/**
+ * INV-4019:opencode 从 v1(message + part,行 id `<session>:prt_…`)迁到 v2
+ * (session_message,`<session>:msg_…`)之后,旧构建按 v1 写的行没人删——消息按 id
+ * upsert,会话重扫走 v2 时不再产出它们——同一 (session_id, seq) 的新旧两行并存,
+ * requirements 的 UNIQUE (session_id, seq) 被撞上,整轮物化失败。
+ * 重扫时逐会话清(见扫描循环);这里是存量的一次性清理,opencode.db 不再变化的
+ * 索引也能清掉。只有 v2 行(`:msg_`)的会话里的 `:prt_` 行才是遗留:纯 v1 的会话
+ * 现在也还这样入索引,不能动。
+ */
+function purgeLegacyOpencodeV1Rows(store: Store): void {
+  if (store.getSessionIndexState(OPENCODE_V1_ROWS_PURGE_STATE)) return;
+  const purged = store.deleteSessionMessagesWhere(
+    "id LIKE '%:prt\\_%' ESCAPE '\\' AND session_id IN (SELECT DISTINCT session_id FROM session_messages WHERE id LIKE '%:msg\\_%' ESCAPE '\\')",
+    [],
+  );
+  store.upsertSessionIndexState({
+    path: OPENCODE_V1_ROWS_PURGE_STATE, mtimeMs: Date.now(), size: 0, parsedBytes: 0, lines: purged, parserVersion: 0,
+  });
+  if (purged > 0) scanTrace(`opencode-v1-rows-purged rows=${purged}`);
+}
+
 /** 旧读取器遗留水位的作废标记(session_index_state 哨兵行,非真实路径)。 */
 export const ZSTD_OVER_CAP_REINDEX_STATE_PATH = '__zstd_over_cap_reindex__';
 
@@ -1389,6 +1422,7 @@ export async function collectSessionCatalog(store: Store, options: SessionCollec
     existingByFile.set(row.sourceFile, list);
   }
   invalidateStaleZstdWatermarks(store);
+  purgeLegacyOpencodeV1Rows(store);
 
   // 标题补充源提前加载(codex 官方线程名覆盖启发式;claude history 兜底
   // 无标题 session——信封开头的会话头部解析抽不出标题):在行入列时即时
@@ -1478,6 +1512,8 @@ export async function collectSessionCatalog(store: Store, options: SessionCollec
       // 整个文件一个只读连接(INV-1329):此前每个 session 各自开库,
       // 数百个 session 一轮要开关上千次同一文件。
       const conn = openReadonlySqlite(file.path);
+      // 清掉的带遗留 v1 行的会话数(INV-4019),只在 scan-trace 里报
+      let staleV1Rows = 0;
       try {
         store.withTransaction(() => {
           let opencodeDone = 0;
@@ -1489,7 +1525,12 @@ export async function collectSessionCatalog(store: Store, options: SessionCollec
             //(旧路径各自开库同样开不了),只落目录行
             const extracted = conn
               ? extractOpencodeSessionStreaming(conn, row.nativeId, row.id, row.cwd, (messages) => store.upsertSessionMessages(messages))
-              : { touches: [], witnesses: { sha: [], message: [] }, repoRefs: [] };
+              : { shape: null as 'v2' | 'v1' | null, touches: [], witnesses: { sha: [], message: [] }, repoRefs: [] };
+            // 走 v2 的会话:旧构建按 v1(message + part)写的 `<session>:prt_…` 行是遗留,
+            // 新抽取器不再产出它们;不清掉会与 v2 行共用 (session_id, seq)(INV-4019)
+            if (extracted.shape === 'v2' && store.deleteSessionMessagesWithIdPrefix(row.id, `${row.id}:prt_`) > 0) {
+              staleV1Rows += 1;
+            }
             store.upsertSessionTouches(extracted.touches);
             store.upsertSessionCommitWitnesses(extracted.witnesses.sha);
             store.upsertSessionCommitMessageWitnesses(extracted.witnesses.message);
@@ -1512,7 +1553,7 @@ export async function collectSessionCatalog(store: Store, options: SessionCollec
           });
         });
         for (const row of opencodeRows) pushRow(row);
-        scanTrace(`opencode-file sessions=${dbRows.length}`);
+        scanTrace(`opencode-file sessions=${dbRows.length}${staleV1Rows > 0 ? ` stale-v1-rows=${staleV1Rows}` : ''}`);
       } catch (error) {
         // 整库回滚、水位不前进;目录行沿用上一轮的,下一轮重试(INV-903)
         logIndexFailure(readPath, error);
@@ -1822,6 +1863,7 @@ export async function collectSessionCatalog(store: Store, options: SessionCollec
       REDACT_BACKFILL_STATE_PATH,
       CODEX_SUBAGENT_REPAIR_STATE,
       ZSTD_OVER_CAP_REINDEX_STATE_PATH,
+      OPENCODE_V1_ROWS_PURGE_STATE,
     ]);
     const deadStates = statePaths.filter((path) => !migrationMarkers.has(path) && pathPresence(path) === 'missing');
     if (deadStates.length > 0) store.deleteSessionIndexStates(deadStates);
@@ -1841,8 +1883,8 @@ export async function collectSessionCatalog(store: Store, options: SessionCollec
       console.error(`[maintenance] reclaimed ${Math.round((reclaimed.beforeBytes - reclaimed.afterBytes) / 1_048_576)}MB free pages (vacuum)`);
     }
     store.walCheckpoint();
-  } catch {
-    /* maintenance is best-effort */
+  } catch (error) {
+    logTailFailure('maintenance', error);
   }
   scanTrace('maintenance-prune');
   applySessionUsage(store, since, until);
@@ -1852,15 +1894,15 @@ export async function collectSessionCatalog(store: Store, options: SessionCollec
   // 不为 fixture 的非 git 临时目录付真 git 的时序抖动。
   try {
     await collectSessionCommits(store, { since, until, git: options.git === undefined ? undefined : options.git });
-  } catch {
-    /* commit attribution is best-effort */
+  } catch (error) {
+    logTailFailure('commit attribution', error);
   }
   // 交接回链(INV-1427):把 agent 交付后新起的接手会话链回 handoff 行。
   // 纯本地 join,失败不拖垮目录扫描
   try {
     linkHandoffTargets(store);
-  } catch {
-    /* handoff linking is best-effort */
+  } catch (error) {
+    logTailFailure('handoff linking', error);
   }
   // origin 归因:一次性 backfill(user_version <4 时跑,重读 codex 文件头 +
   // claude 路径判断;dsh/factory 是独立哨兵的二次 pass)+ 每轮 herdr 升级。
@@ -1869,29 +1911,29 @@ export async function collectSessionCatalog(store: Store, options: SessionCollec
     backfillSessionOrigins(store);
     backfillDshFactoryOrigins(store);
     applyHerdrOrigin(store);
-  } catch {
-    /* origin attribution is best-effort */
+  } catch (error) {
+    logTailFailure('origin attribution', error);
   }
   // projects 实体物化(IA 第一步):从 session_repos 增量 upsert,幂等
   try {
     store.materializeProjects();
-  } catch {
-    /* project materialization is best-effort */
+  } catch (error) {
+    logTailFailure('project materialization', error);
   }
   // Agent 记忆只读索引(INV-3747):Claude auto-memory 与 Codex learned memory。
   // 来源会话靠 sessions 行反查,所以放在会话扫描之后;失败不拖垮目录扫描
   scanTrace('agent-memory');
   try {
     indexAgentMemories(store, { claudeRoot: options.claudeMemoryRoot, codexRoot: options.codexMemoryRoot });
-  } catch {
-    /* agent memory indexing is best-effort */
+  } catch (error) {
+    logTailFailure('agent memory indexing', error);
   }
   // Launch 边物化(IA 第二步):claude parent 补链 + parent_id → 边 +
   // plugin:claude 回链,幂等
   try {
     materializeSessionLinks(store);
-  } catch {
-    /* launch link materialization is best-effort */
+  } catch (error) {
+    logTailFailure('launch link materialization', error);
   }
   // 需求实体物化(IA 第三步):user 消息流规则抽取 + span 级项目归因,
   // 全量重导,确定性 id,幂等
@@ -1902,11 +1944,11 @@ export async function collectSessionCatalog(store: Store, options: SessionCollec
     try {
       const llmCfg = loadConfig().llm ?? { provider: null as never, model: null as never };
       await refineRequirements(store, llmCfg);
-    } catch {
-      /* refinement is best-effort */
+    } catch (error) {
+      logTailFailure('requirement refinement', error);
     }
-  } catch {
-    /* requirement materialization is best-effort */
+  } catch (error) {
+    logTailFailure('requirement materialization', error);
   }
   // 计划态物化(计划研究 §5.3):TodoWrite 消息快照(纯库内)+ plan 文件
   // 扫盘(mtime 门控,增量快照)
@@ -1914,13 +1956,13 @@ export async function collectSessionCatalog(store: Store, options: SessionCollec
   try {
     materializeTodoSnapshots(store);
     materializeProgressNotes(store);
-  } catch {
-    /* todo snapshot materialization is best-effort */
+  } catch (error) {
+    logTailFailure('todo snapshot materialization', error);
   }
   try {
     materializePlanFiles(store, { spotlight: false });
-  } catch {
-    /* plan file materialization is best-effort */
+  } catch (error) {
+    logTailFailure('plan file materialization', error);
   }
   scanTrace('plan-files');
   return scanned;
