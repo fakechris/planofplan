@@ -9,7 +9,7 @@
 | Provider | 源目录（L0，只读） | 已验证 |
 | --- | --- | --- |
 | claude | `~/.claude/projects/<urlencoded-cwd>/<uuid>.jsonl`（+ `subagents/agent-*.jsonl`） | 2026-08-29 |
-| codex | `~/.codex/sessions/YYYY/MM/DD/rollout-<ts>-<uuid>.jsonl`（+ `~/.codex/session_index.jsonl`） | 2026-08-29 |
+| codex | `~/.codex/sessions/YYYY/MM/DD/rollout-<ts>-<uuid>.jsonl`（+ `~/.codex/session_index.jsonl`） | 2026-12-31 |
 | grok | `~/.grok/sessions/<urlencoded-cwd>/<uuid>/summary.json`（正文在 `chat_history.jsonl`） | 2026-08-29 |
 | dsh | `~/.dsh/sessions/**/session.jsonl.zstd`（zstd 压缩，透明解压） | 2026-08-29 |
 | kimi | `~/.kimi-code/sessions/<dir>/state.json`（正文在 `agents/main/wire.jsonl`） | 2026-08-29 |
@@ -59,6 +59,14 @@
   「文件级水位新鲜但目录行未命中」分支复用。
 - 证据：本机 `~/.codex/sessions/2026/*/*/rollout-*.jsonl`（信封普查全量扫描）、
   `~/.codex/session_index.jsonl`。
+- **身份规则（2026-12-31 修正，INV-3968）**：subagent 的 rollout 恰有两条 `session_meta`——第 1 行是
+  线程自己的（id = 文件名里的线程 id，带 `source.subagent`），第 2 行回放父线程的 meta（本机 503 个
+  文件、67 个父线程）。全部 2,356 个可读文件的第 1 行 meta id 都等于文件名线程 id，没有例外。
+  修复前 `extractCodex` 让头部每条 `session_meta` 覆盖身份、最后一条说了算，subagent 线程因此被记到
+  父线程 id 下；消息 id 是 `codex:<id>:<行号>`，几个文件落在同一个 id 下时同行号的行互相覆盖。
+  **现在**：身份以文件名线程 id 为准（文件名解析不出 id 才退回首条 meta 的 id），只认首条
+  `session_meta` 的 cwd / timestamp / 来源。存量索引由 `repairFoldedCodexSubagents` 一次性重建
+  （哨兵 `__codex_subagent_repair__`，每库一次）。
 
 ## grok
 
