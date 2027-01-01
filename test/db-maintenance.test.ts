@@ -197,18 +197,21 @@ describe('库维护:孤儿水位与保留期', () => {
     }
   });
 
-  test('保留期外的消息/touch/水位被裁,目录行保留', async () => {
+  test('保留期外的消息/touch 被裁,目录行保留,水位只清零位置(INV-4004)', async () => {
     const root = mkdtempSync(join(tmpdir(), 'pop-prune-'));
     try {
       const { store, file } = seed(root);
       await collectSessionCatalog(store, makeRoots(root));
       expect(store.countSessionMessages(SESSION_ID)).toBeGreaterThan(0);
+      const before = store.getSessionIndexState(file)!;
+      expect(before).not.toBeNull();
       // 模拟 session 变旧(复用路径不会用旧 mtime 回写 updated_at,直接老化目录行)
       store.db.exec('UPDATE sessions SET updated_at = ? WHERE id = ?', [Date.now() - 100 * 86_400_000, SESSION_ID]);
       await collectSessionCatalog(store, makeRoots(root, { messageRetentionDays: 30 }));
       expect(store.countSessionMessages(SESSION_ID)).toBe(0);
       expect(store.getSession(SESSION_ID)).not.toBeNull(); // 目录行保留
-      expect(store.getSessionIndexState(file)).toBeNull(); // 水位同步清
+      // 水位留着只清零位置:文件没变时下一轮照常跳过,变了(续写)不能按位置续扫
+      expect(store.getSessionIndexState(file)).toEqual({ ...before, parsedBytes: 0, lines: 0 });
     } finally {
       rmSync(root, { recursive: true, force: true });
     }
