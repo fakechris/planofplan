@@ -169,13 +169,42 @@ export function identifierTerms(query: string): IdentifierTerm[] {
   return out;
 }
 
-/** SQL making a message row satisfy one identifier term, plus its bound parameters. `m` is the session_messages alias. */
+/**
+ * SQL making a message row satisfy one identifier term, plus its bound parameters. `m` is the session_messages alias.
+ *
+ * A prefix is an index range on (kind, value), not a LIKE: `value LIKE 'd2741b6%'` inside the
+ * OR made SQLite scan every row of the kind (about 135 ms on a 2 GB index). The path-tail
+ * match cannot be a range, so it is its own SELECT over the path rows.
+ */
 export function entityClause(term: IdentifierTerm, m = 'm'): { sql: string; params: string[] } {
-  const sql = [`${m}.id IN (SELECT message_id FROM message_entities WHERE kind IN (${term.kinds.map(() => '?').join(',')}) AND value = ?`];
-  const params = [...term.kinds, term.value];
-  if (term.prefix) { sql.push(" OR value LIKE ? ESCAPE '\\'"); params.push(`${escapeLike(term.value)}%`); }
-  if (term.suffix) { sql.push(" OR value LIKE ? ESCAPE '\\'"); params.push(`%/${escapeLike(term.value)}`); }
-  return { sql: `${sql.join('')})`, params };
+  const kinds = term.kinds.map(() => '?').join(',');
+  const lookups: string[] = [];
+  const params: string[] = [];
+  if (term.prefix) {
+    lookups.push(`SELECT message_id FROM message_entities WHERE kind IN (${kinds}) AND value >= ? AND value < ?`);
+    params.push(...term.kinds, term.value, afterPrefix(term.value) ?? String.fromCodePoint(0x10ffff));
+  } else {
+    lookups.push(`SELECT message_id FROM message_entities WHERE kind IN (${kinds}) AND value = ?`);
+    params.push(...term.kinds, term.value);
+  }
+  if (term.suffix) {
+    lookups.push(`SELECT message_id FROM message_entities WHERE kind IN (${kinds}) AND value LIKE ? ESCAPE '\\'`);
+    params.push(...term.kinds, `%/${escapeLike(term.value)}`);
+  }
+  return { sql: `${m}.id IN (${lookups.join(' UNION ALL ')})`, params };
+}
+
+/** The smallest string that sorts after everything beginning with `prefix` (collation order; values are ASCII in practice). */
+export function afterPrefix(prefix: string): string | null {
+  const points = [...prefix];
+  for (let i = points.length - 1; i >= 0; i--) {
+    const point = points[i]!.codePointAt(0)!;
+    if (point >= 0x10ffff) continue;
+    // U+D7FF's successor is in the surrogate range, which no string can hold as one point
+    const next = point === 0xd7ff ? 0xe000 : point + 1;
+    return `${points.slice(0, i).join('')}${String.fromCodePoint(next)}`;
+  }
+  return null;
 }
 
 function escapeLike(value: string): string {

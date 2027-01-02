@@ -5,7 +5,8 @@ import { join } from 'node:path';
 import { openMemoryDb, openDb, type Store } from '../src/db.ts';
 import { handleMcpBody } from '../src/mcp.ts';
 import { collectSessionCatalog } from '../src/sessions.ts';
-import { identifierTerms } from '../src/message-query.ts';
+import { afterPrefix, identifierTerms } from '../src/message-query.ts';
+import { searchSessionsByContent } from '../src/message-evidence.ts';
 import type { SessionMessageRow, SessionRecord } from '../src/types.ts';
 
 /**
@@ -83,6 +84,16 @@ describe('identifier terms go through the entity channel (INV-1608)', () => {
     expect(sessions(store, '/Users/chris/workspace/planofplan/src/db.ts')).toEqual(['i']);
     expect(sessions(store, 'planofplan/src/db.ts')).toEqual(['i']);
     expect(sessions(store, 'web/app.js')).toEqual(['k']);
+    // a prefix is an index range on the NOCASE column, so the case of the query does not matter
+    expect(sessions(store, 'SRC/SESSIONS.TS')).toEqual(['h']);
+  });
+
+  test('the upper bound of a prefix range sits right after everything that starts with it', () => {
+    expect(afterPrefix('d2741b6')).toBe('d2741b7');
+    expect(afterPrefix('src/sessions.t')).toBe('src/sessions.u');
+    expect(afterPrefix('abcdefz')).toBe('abcdef{'); // still above "abcdefz" + any text
+    expect(afterPrefix('ab~')).toBe('ab\u007f');
+    expect(afterPrefix('ab\u{10ffff}')).toBe('ac');
   });
 
   test('PR numbers, cross-system references and error classes are exact', () => {
@@ -237,5 +248,69 @@ describe('session_search ranks by (tier, score) and explains itself', () => {
     expect(listed(store, 'INV-1008')).toEqual([['a', 'tier 2 · every term in 1 message · INV-1008 (entity)'], ['t', 'title/project match']]);
     expect(text.indexOf('(claude:a)')).toBeLessThan(text.indexOf('(claude:t)'));
     expect(text).not.toContain('(claude:b)');
+  });
+  test('a session whose terms are spread over messages is listed even when many sessions have them in one message', () => {
+    // the Q2 shape: "磁盘 清理" has dozens of same-message sessions, and the sessions about INV-1008
+    // mention 磁盘 in one message and 清理 in another
+    const corpus: Array<[id: string, text: string | string[]]> = [
+      ...Array.from({ length: 25 }, (_, i): [string, string] => [`s${i}`, '磁盘快满了，空间不够']), // not the query verbatim: tier 1, not 2
+      ['n', ['磁盘 清理 一下', '空间 释放 出来']],
+    ];
+    const store = seeded(corpus);
+    const result = searchSessionsByContent(store, {}, '磁盘 空间');
+    expect(result.ranking).toEqual({ strict: 26, partial: 0, suppressed: 0, minTerms: 2 });
+    const spread = result.sessions.find((hit) => hit.sessionId === 'claude:n')!;
+    expect(spread).toMatchObject({ tier: 1, allInOneMessage: false, allTermsMessages: null, terms: ['磁盘', '空间'], channels: ['like'], termHits: [{ term: '磁盘', count: 1 }, { term: '空间', count: 1 }] });
+    expect(result.sessions[25]).toBe(spread); // after the 25 that carry both terms in one message
+    const text = (handleMcpBody(store, { port: 9291, plans: [] }, { jsonrpc: '2.0', id: 1, method: 'tools/call', params: { name: 'session_search', arguments: { q: '磁盘 空间', limit: 30 } } }) as any).result.content[0].text;
+    expect(text.split('\n').filter((line: string) => line.startsWith('- ')).slice(-2).map((line: string) => line.split(' — ')[1])).toEqual([
+      'tier 1 · every term in 1 message · 磁盘, 空间 (like)',
+      'tier 1 · 磁盘 ×1, 空间 ×1 (like)',
+    ]);
+    expect(text).not.toContain('Note:');
+  });
+
+  test('partial matches are listed at tier 0 after a long every-term list, not only when that list is short', () => {
+    const corpus: Array<[id: string, text: string | string[]]> = [
+      ...Array.from({ length: 25 }, (_, i): [string, string] => [`s${i}`, '磁盘 空间 清理 快满']),
+      ['k', '磁盘 快满了'], // two of the four terms
+      ['l', '空间 不够'], // one term: held back and counted
+    ];
+    const store = seeded(corpus);
+    const result = searchSessionsByContent(store, {}, '磁盘 空间 清理 快满');
+    expect(result.ranking).toEqual({ strict: 25, partial: 1, suppressed: 1, minTerms: 2 });
+    expect(result.sessions.slice(-1)[0]).toMatchObject({ sessionId: 'claude:k', tier: 0, terms: ['磁盘', '快满'] });
+  });
+
+  test('an identifier next to a short term: the scan needs the identifier in the same message for pass 1, anywhere for tier 2', () => {
+    const store = seeded([...IDENTIFIERS.slice(0, 2),
+      ['y', ['all about INV-1008 here', '磁盘 快满了']], // the identifier in one message, the term in another
+      ['z', ['INV-1009 mentioned', '磁盘 清理 一下']], // the term only: held back
+    ]);
+    const result = searchSessionsByContent(store, {}, 'INV-1008 磁盘');
+    expect(result.mode).toBe('like_short_query+entity');
+    expect(result.ranking).toEqual({ strict: 2, partial: 0, suppressed: 1, minTerms: 2 });
+    expect(result.sessions.map((hit) => [hit.sessionId, hit.tier, hit.allInOneMessage, hit.channels.join('+')])).toEqual([
+      ['claude:a', 2, true, 'entity+like'],
+      ['claude:y', 2, false, 'entity+like'],
+    ]);
+  });
+
+  test('a short term next to a long one: FTS finds the long term, the scan for the short one visits only those sessions', () => {
+    // enough unrelated sessions that the three with "git" are a small share: the scan is limited to them
+    const store = seeded([
+      ['q', 'git status and 回滚 in one line'],
+      ['p', ['git status first', 'then 回滚 everything']],
+      ['r', 'only 回滚 here'],
+      ['s', 'only git here'],
+      ...Array.from({ length: 30 }, (_, i): [string, string] => [`f${i}`, 'nothing to see here']),
+    ]);
+    const result = searchSessionsByContent(store, {}, 'git 回滚');
+    expect(result.mode).toBe('fts5+like');
+    expect(result.ranking).toEqual({ strict: 2, partial: 0, suppressed: 1, minTerms: 2 });
+    expect(result.sessions.map((hit) => [hit.sessionId, hit.tier, hit.allInOneMessage, hit.channels.join('+')])).toEqual([
+      ['claude:q', 1, true, 'fts5+like'],
+      ['claude:p', 1, false, 'fts5+like'],
+    ]);
   });
 });

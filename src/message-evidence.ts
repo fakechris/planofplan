@@ -373,12 +373,9 @@ export interface SessionContentSearch {
   ranking: {
     /** tier-2 / tier-1 sessions found. */
     strict: number;
-    /** tier-0 sessions listed after them (only when the strict list was short). */
+    /** tier-0 sessions listed after them (at most TIER0_CAP). */
     partial: number;
-    /** Whether pass 2 ran: fewer than `fillBelow` sessions had every term in one message. */
-    filled: boolean;
-    fillBelow: number;
-    /** tier-0 sessions that hit too few terms to be listed. */
+    /** tier-0 sessions not listed: too few terms hit, or past the cap. */
     suppressed: number;
     /** Tier-0 needs this many distinct term hits. */
     minTerms: number;
@@ -386,30 +383,30 @@ export interface SessionContentSearch {
 }
 
 const SESSION_HIT_CAP = 500;
-/**
- * Pass 2 only runs when fewer than this many sessions have every term in one message:
- * each short term there is one LIKE scan of the whole index (about 7 s on a 2 GB index),
- * so the every-term list is left alone once it can fill a result page.
- */
-const TIER0_FILL_BELOW = 20;
 const TIER0_CAP = 100;
 
 type AggregateRow = { sessionId: string; r: number; n: number; last: number | null; rid: number };
+type ScanRow = { sid: string; rid: number; ts: number | null; mask: number; allRow: number };
+type Tally = { terms: string[]; channels: string[]; rank: number; ranked: boolean; hits: number; termCounts: Map<string, number>; last: number | null; best: { rid: number; r: number; ts: number | null } };
 
 /**
- * Content search aggregated per session, ranked by (tier, score) (INV-1608).
+ * Content search aggregated per session, ranked by (tier, score) (INV-1608). Every
+ * tier is always computed; nothing is held back because a page was already full.
  *
  * Pass 1 is the every-term query of INV-901 (every term in one message, counted
  * per session in SQL, so a long session with hundreds of hits cannot crowd the
- * others out); its sessions are tier 2 when an identifier hit exactly or the
- * best message carries the whole query verbatim, tier 1 otherwise. Only when
- * that list is short does pass 2 look for the rest: each term in its own channel
- * (identifiers exactly in message_entities, long terms in FTS, short terms as
- * LIKE), tallied per session — a session where every term appears somewhere is
- * tier 1, one with some terms is tier 0 and is listed only when at least two
- * terms hit, so a session that shares one common word with the query is not
- * passed off as a match. How many were held back is reported instead of being
- * silently dropped.
+ * others out). Its sessions are tier 2 when an identifier hit exactly or the best
+ * message carries the whole query verbatim, tier 1 otherwise. FTS runs it when
+ * there is a long term; on the LIKE path it falls out of the scan below.
+ *
+ * Pass 2 looks for the rest: where each term appears on its own, tallied per
+ * session — identifiers exactly in message_entities and long terms in FTS (both
+ * cheap), short terms in one LIKE scan for all of them at once (it used to be one
+ * scan per term). A session where every term appears somewhere is tier 1, one
+ * with some terms is tier 0 and is listed only when at least two terms hit (two
+ * of the long terms when there are several), so a session that shares one common
+ * word with the query is not passed off as a match. How many were held back is
+ * reported instead of being silently dropped.
  */
 export function searchSessionsByContent(store: Store, args: Record<string, unknown>, q: string): SessionContentSearch {
   const params: Array<string | number> = [];
@@ -440,99 +437,160 @@ export function searchSessionsByContent(store: Store, args: Record<string, unkno
     ...(channels.plan.match != null ? ['fts5'] : []),
     ...(channels.plan.likes.length > 0 ? ['like'] : []),
   ];
+  const plan = channels.plan;
+  const isShort = (term: string): boolean => [...term].length < 3;
 
   // ── pass 1: every term in one message ──
   let mode = channels.mode;
-  let ranked: boolean;
-  let rows: AggregateRow[];
-  if (channels.plan.match == null) {
-    ranked = false;
-    const likes = channels.plan.likes.length > 0 ? ` AND ${likeClauses('m.text', channels.plan.likes.length)}` : '';
-    rows = aggregate(FROM_TABLE, `1 = 1${likes}${channels.entitySql}`, [...params, ...channels.plan.likes, ...channels.entityParams], '-coalesce(m.timestamp, 0)');
-  } else {
-    const shortTerms = channels.plan.likes.length > 0 ? ` AND ${likeClauses('m.text', channels.plan.likes.length)}` : '';
+  let ranked = false;
+  let ftsRan = false;
+  const best = new Map<string, { r: number; n: number; last: number | null; rid: number; ts: number }>();
+  if (plan.match != null) {
     try {
+      const shortTerms = plan.likes.length > 0 ? ` AND ${likeClauses('m.text', plan.likes.length)}` : '';
       ranked = true;
-      rows = aggregate(FROM_FTS, `session_messages_fts MATCH ?${shortTerms}${channels.entitySql}`, [...params, channels.plan.match, ...channels.plan.likes, ...channels.entityParams], 'session_messages_fts.rank');
+      ftsRan = true;
+      for (const row of aggregate(FROM_FTS, `session_messages_fts MATCH ?${shortTerms}${channels.entitySql}`, [...params, plan.match, ...plan.likes, ...channels.entityParams], 'session_messages_fts.rank')) {
+        best.set(row.sessionId, { r: row.r, n: row.n, last: row.last, rid: row.rid, ts: row.last ?? 0 });
+      }
     } catch (error) {
       if (!isFtsQueryError(error)) throw error;
-      ranked = false;
       mode = `like_fallback${channels.identifiers.length > 0 ? '+entity' : ''}`;
-      const all = likeAllTerms(channels.plan);
-      rows = aggregate(FROM_TABLE, `${likeClauses('m.text', all.length)}${channels.entitySql}`, [...params, ...all, ...channels.entityParams], '-coalesce(m.timestamp, 0)');
+    }
+  } else if (plan.terms.length === 0) {
+    // identifiers only: the entity channel drives the aggregate and there is nothing to scan
+    for (const row of aggregate(FROM_TABLE, `1 = 1${channels.entitySql}`, [...params, ...channels.entityParams], '-coalesce(m.timestamp, 0)')) {
+      best.set(row.sessionId, { r: row.r, n: row.n, last: row.last, rid: row.rid, ts: row.last ?? 0 });
     }
   }
+  // which terms the LIKE scan tallies: the short ones when FTS ran, every term when it did
+  // not (pass 1 needs them all there). A one-character term tallies nothing either way, and
+  // FTS already applied it to pass 1, so it never starts a scan.
+  const scanned = ftsRan ? plan.terms.filter((term) => isShort(term) && [...term].length > 1) : [...plan.terms];
+  // on the LIKE path pass 1 comes out of the same scan
+  const fromScan = !ftsRan && plan.terms.length > 0;
+
+  // ── pass 2: each term on its own, tallied per session ──
   const strict = new Map<string, SessionContentHit>();
+  const tallies = new Map<string, Tally>();
+  const tally = (sessionId: string, term: string, channel: string, wasRanked: boolean, r: number, n: number, last: number | null, rid: number): void => {
+    if (strict.has(sessionId)) return;
+    const entry = tallies.get(sessionId) ?? { terms: [], channels: [], rank: 0, ranked: false, hits: 0, termCounts: new Map<string, number>(), last: null, best: { rid, r, ts: last } };
+    if (!entry.terms.includes(term)) entry.terms.push(term);
+    if (!entry.channels.includes(channel)) entry.channels.push(channel);
+    if (wasRanked) { entry.rank += r; entry.ranked = true; }
+    entry.hits += n;
+    entry.termCounts.set(term, (entry.termCounts.get(term) ?? 0) + n);
+    if (last != null && (entry.last == null || last > entry.last)) entry.last = last;
+    if (wasRanked || !entry.ranked) {
+      if (r < entry.best.r || (r === entry.best.r && (last ?? 0) > (entry.best.ts ?? 0))) entry.best = { rid, r, ts: last };
+    }
+    tallies.set(sessionId, entry);
+  };
+  const addRows = (hits: AggregateRow[], term: string, channel: string, wasRanked: boolean): void => {
+    for (const row of hits) tally(row.sessionId, term, channel, wasRanked, row.r, row.n, row.last, row.rid);
+  };
+  // sessions hit by a term the scan does not tally
+  const others = new Set<string>();
+  for (const term of channels.identifiers) {
+    if ([...term.text].length > 1) {
+      const clause = entityClause(term);
+      const hits = aggregate(FROM_TABLE, clause.sql, [...params, ...clause.params], '0');
+      addRows(hits, term.text, 'entity', false);
+      for (const hit of hits) others.add(hit.sessionId);
+    }
+  }
+  if (ftsRan) {
+    for (const term of new Set(plan.terms.filter((candidate) => !isShort(candidate)))) {
+      try {
+        const hits = aggregate(FROM_FTS, 'session_messages_fts MATCH ?', [...params, `"${term.replaceAll('"', '""')}"`], 'session_messages_fts.rank');
+        addRows(hits, term, 'fts5', true);
+        for (const hit of hits) others.add(hit.sessionId);
+      } catch (error) {
+        if (!isFtsQueryError(error)) throw error;
+        const hits = aggregate(FROM_TABLE, "m.text LIKE ? ESCAPE '\\'", [...params, likePattern(term)], '0');
+        addRows(hits, term, 'like', false);
+        for (const hit of hits) others.add(hit.sessionId);
+      }
+    }
+  }
+  // One short term next to terms FTS or the entity channel found: a session can only
+  // reach two terms if it is one of those, so the scan seeks through the index to just
+  // their messages (when the other term is everywhere, that is most of the index anyway).
+  // And when no session hit the other terms at all, there is nothing left to find.
+  const alone = ftsRan && scanned.length === 1;
+  const narrow = alone && others.size > 0;
+  let scan: ScanRow[] = [];
+  if (scanned.length > 0 && !(alone && others.size === 0)) {
+    const entityAll = channels.identifiers.map((term) => entityClause(term, 't').sql).join(' AND ');
+    const entityParams = channels.identifiers.flatMap((term) => entityClause(term).params);
+    // one bit per scanned term says which terms the message carries
+    const mask = `(${scanned.map((_, i) => `(CASE WHEN m.text LIKE ? ESCAPE '\\' THEN ${1 << i} ELSE 0 END)`).join(' + ')})`;
+    scan = store.db.query(
+      `SELECT sid, rid, ts, mask, (CASE WHEN mask = ?${entityAll ? ` AND ${entityAll}` : ''} THEN 1 ELSE 0 END) AS allRow
+       FROM (SELECT m.session_id AS sid, m.id AS id, m.rowid AS rid, m.timestamp AS ts, ${mask} AS mask
+             ${FROM_TABLE}
+             WHERE ${where} AND ${searchableRowSql('m')}${narrow ? ' AND m.session_id IN (SELECT value FROM json_each(?))' : ''}) t
+       WHERE mask > 0`
+    ).all((1 << scanned.length) - 1, ...entityParams, ...scanned.map(likePattern), ...params, ...(narrow ? [JSON.stringify([...others])] : [])) as ScanRow[];
+    if (fromScan) {
+      // pass 1 on the LIKE path: the most recent message carrying every term is the session's best row
+      for (const row of scan) {
+        if (!row.allRow) continue;
+        const seen = best.get(row.sid);
+        if (!seen) { best.set(row.sid, { r: 0, n: 1, last: row.ts, rid: row.rid, ts: row.ts ?? 0 }); continue; }
+        seen.n += 1;
+        if (row.ts != null && (seen.last == null || row.ts > seen.last)) seen.last = row.ts;
+        if ((row.ts ?? 0) > seen.ts) { seen.ts = row.ts ?? 0; seen.rid = row.rid; }
+      }
+    }
+  }
+
+  // pass 1 stands first; the per-term tallies only rank the sessions it did not already cover
   const lowerQuery = q.toLowerCase();
   const textAt = store.db.query('SELECT text FROM session_messages WHERE rowid = ?');
-  for (const row of rows) {
+  for (const [sessionId, row] of best) {
     // verbatim: the best message carries the whole query (only meaningful without identifiers, which are exact already)
     const verbatim = channels.identifiers.length === 0 && q.length >= 3
       && String((textAt.get(row.rid) as { text: string | null } | null)?.text ?? '').toLowerCase().includes(lowerQuery);
-    strict.set(row.sessionId, { sessionId: row.sessionId, tier: channels.identifiers.length > 0 || verbatim ? 2 : 1,
+    strict.set(sessionId, { sessionId, tier: channels.identifiers.length > 0 || verbatim ? 2 : 1,
       bestRank: ranked ? row.r : null, hits: row.n, lastHitAt: row.last, bestRowid: row.rid, terms: [...channels.terms],
       allTermsMessages: row.n, termHits: [], channels: [...allChannels], allInOneMessage: true });
   }
-
-  // ── pass 2: the terms spread over messages, only when the strict list is short ──
-  const filled = strict.size < TIER0_FILL_BELOW;
-  const partial: SessionContentHit[] = [];
-  let suppressed = 0;
-  if (filled) {
-    // a one-character term matches almost everything and ranks nothing: it is not looked for here
-    const terms = [...new Set([...channels.identifiers.map((term) => term.text), ...channels.plan.terms])].filter((term) => [...term].length > 1);
-    const tallies = new Map<string, { terms: string[]; channels: string[]; rank: number; ranked: boolean; hits: number; termCounts: Map<string, number>; last: number | null; best: { rid: number; r: number; ts: number | null } }>();
-    const add = (hits: AggregateRow[], term: string, channel: string, wasRanked: boolean): void => {
-      for (const row of hits) {
-        if (strict.has(row.sessionId)) continue;
-        const tally = tallies.get(row.sessionId) ?? { terms: [], channels: [], rank: 0, ranked: false, hits: 0, termCounts: new Map<string, number>(), last: null, best: { rid: row.rid, r: row.r, ts: row.last } };
-        if (!tally.terms.includes(term)) tally.terms.push(term);
-        if (!tally.channels.includes(channel)) tally.channels.push(channel);
-        if (wasRanked) { tally.rank += row.r; tally.ranked = true; }
-        tally.hits += row.n;
-        tally.termCounts.set(term, Math.max(tally.termCounts.get(term) ?? 0, row.n));
-        if (row.last != null && (tally.last == null || row.last > tally.last)) tally.last = row.last;
-        if (wasRanked || !tally.ranked) {
-          if (row.r < tally.best.r || (row.r === tally.best.r && (row.last ?? 0) > (tally.best.ts ?? 0))) tally.best = { rid: row.rid, r: row.r, ts: row.last };
-        }
-        tallies.set(row.sessionId, tally);
-      }
-    };
-    for (const term of channels.identifiers) {
-      if ([...term.text].length > 1) add(aggregate(FROM_TABLE, entityClause(term).sql, [...params, ...entityClause(term).params], '0'), term.text, 'entity', false);
+  for (const sessionId of strict.keys()) tallies.delete(sessionId);
+  for (const row of scan) {
+    if (strict.has(row.sid)) continue;
+    for (let i = 0; i < scanned.length; i++) {
+      // a one-character term is scanned (pass 1 needs it) but tallies nothing
+      if ((row.mask & (1 << i)) && [...scanned[i]!].length > 1) tally(row.sid, scanned[i]!, 'like', false, -(row.ts ?? 0), 1, row.ts, row.rid);
     }
-    for (const term of channels.plan.terms) {
-      if ([...term].length > 1 && [...term].length < 3) { add(aggregate(FROM_TABLE, "m.text LIKE ? ESCAPE '\\'", [...params, likePattern(term)], '0'), term, 'like', false); continue; }
-      if ([...term].length >= 3) {
-        try {
-          add(aggregate(FROM_FTS, 'session_messages_fts MATCH ?', [...params, `"${term.replaceAll('"', '""')}"`], 'session_messages_fts.rank'), term, 'fts5', true);
-        } catch (error) {
-          if (!isFtsQueryError(error)) throw error;
-          add(aggregate(FROM_TABLE, "m.text LIKE ? ESCAPE '\\'", [...params, likePattern(term)], '0'), term, 'like', false);
-        }
-      }
-    }
-    const longTerms = channels.plan.terms.filter((term) => [...term].length >= 3).map((term) => term.toLowerCase());
-    const enough = (hit: string[]): boolean => (longTerms.length >= 2 ? hit.filter((term) => longTerms.includes(term)).length : hit.length) >= 2;
-    const candidates: SessionContentHit[] = [];
-    for (const [sessionId, tally] of tallies) {
-      const everyTerm = terms.every((term) => tally.terms.includes(term));
-      const tier: 2 | 1 | 0 = everyTerm && channels.identifiers.length > 0 && channels.identifiers.every((term) => tally.terms.includes(term.text))
-        ? 2 : everyTerm ? 1 : 0;
-      if (tier === 0 && !enough(tally.terms)) { suppressed += 1; continue; }
-      candidates.push({ sessionId, tier, bestRank: tally.ranked ? tally.rank : null, hits: tally.hits, lastHitAt: tally.last, bestRowid: tally.best.rid,
-        terms: tally.terms, allTermsMessages: null, termHits: tally.terms.map((term) => ({ term, count: tally.termCounts.get(term) ?? 0 })),
-        channels: tally.channels, allInOneMessage: false });
-    }
-    const rest = candidates.filter((hit) => hit.tier === 0);
-    partial.push(...rest.sort(byScore).slice(0, TIER0_CAP));
-    suppressed += rest.length - partial.length;
-    // sessions with every term spread over messages rank after the ones that have them in one message
-    for (const hit of candidates.filter((candidate) => candidate.tier > 0)) strict.set(hit.sessionId, hit);
   }
+
+  // a one-character term matches almost everything and ranks nothing: it is not a term here
+  const terms = [...new Set([...channels.identifiers.map((term) => term.text), ...plan.terms])].filter((term) => [...term].length > 1);
+  const longTerms = plan.terms.filter((term) => !isShort(term)).map((term) => term.toLowerCase());
+  const enough = (hit: string[]): boolean => (longTerms.length >= 2 ? hit.filter((term) => longTerms.includes(term)).length : hit.length) >= 2;
+  const candidates: SessionContentHit[] = [];
+  let suppressed = 0;
+  for (const [sessionId, entry] of tallies) {
+    // the terms that hit, in query order (the scan meets them in the order the messages do)
+    const hitTerms = terms.filter((term) => entry.terms.includes(term));
+    const everyTerm = hitTerms.length === terms.length;
+    const tier: 2 | 1 | 0 = everyTerm && channels.identifiers.length > 0 && channels.identifiers.every((term) => hitTerms.includes(term.text))
+      ? 2 : everyTerm ? 1 : 0;
+    if (tier === 0 && !enough(hitTerms)) { suppressed += 1; continue; }
+    candidates.push({ sessionId, tier, bestRank: entry.ranked ? entry.rank : null, hits: entry.hits, lastHitAt: entry.last, bestRowid: entry.best.rid,
+      terms: hitTerms, allTermsMessages: null, termHits: hitTerms.map((term) => ({ term, count: entry.termCounts.get(term) ?? 0 })),
+      channels: entry.channels, allInOneMessage: false });
+  }
+  const rest = candidates.filter((hit) => hit.tier === 0);
+  const partial = rest.sort(byScore).slice(0, TIER0_CAP);
+  suppressed += rest.length - partial.length;
+  // sessions with every term spread over messages rank after the ones that have them in one message
+  for (const hit of candidates) if (hit.tier > 0) strict.set(hit.sessionId, hit);
   const ordered = [...strict.values()].sort(byScore).slice(0, SESSION_HIT_CAP);
   return { sessions: [...ordered, ...partial.slice(0, Math.max(0, SESSION_HIT_CAP - ordered.length))], mode,
-    ranking: { strict: ordered.length, partial: partial.length, filled, suppressed, minTerms: 2, fillBelow: TIER0_FILL_BELOW } };
+    ranking: { strict: ordered.length, partial: partial.length, suppressed, minTerms: 2 } };
 }
 
 function byScore(a: SessionContentHit, b: SessionContentHit): number {

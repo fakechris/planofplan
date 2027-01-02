@@ -126,8 +126,9 @@ daemon 在 `POST http://localhost:<port>/mcp` 提供只读 MCP（streamable HTTP
 - `plan_quota_status` 各订阅的配额窗口、重置倒计时与本地消耗预测
 - `usage_summary` 本地日志的 token 用量/成本估算（按天/provider/模型）
 - `session_search` 跨全部 agent 会话的元数据 ∪ 消息正文搜索，按 (tier, score) 排名：
-  标识符精确命中 / 查询逐字出现为 tier 2，每个词都命中为 tier 1，只命中部分词为 tier 0
-  （至少两个词才列出，被略去的会计数说明）；每行带命中的词与通道（INV-1608）
+  标识符精确命中 / 查询逐字出现为 tier 2，每个词都命中（同一条消息里，或分散在该会话的
+  多条消息里）为 tier 1，只命中部分词为 tier 0（至少两个词才列出，被略去的会计数说明）；
+  每行带命中的词与通道（INV-1608）
   （`exclude` 参数可排除调用者自己的 session id——agent 搜历史时不把当前会话误当证据）
 - `read_session` 分页深读一条会话的消息正文（信封已过滤；每条截 2000 字符，
   整页有字节预算，页尾给出 `Use offset=N to continue` 续读指示）
