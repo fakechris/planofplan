@@ -371,6 +371,23 @@ export interface SessionIndexState {
   parserVersion: number;
 }
 
+/**
+ * zcode 一个会话的变更信号（zcode_session_state 表，INV-4021）。`parts` 来自索引-only 的
+ * 计数，抓新增 / 删除；`sessionUpdated` 是 zcode 自己的 session.time_updated——工具调用
+ * pending → completed 这类原地更新不加行，只抬 part 与 session 的 time_updated（本机快照
+ * 385 个会话、17.5 万次原地更新，没有一次比 session.time_updated 新）。`partUpdated` 是
+ * 抽取时精确的 max(part.time_updated)，只给每轮一次的核对用：核对发现它变了而便宜信号
+ * 没变，说明有就地更新没碰 session 行，那个会话重抽。
+ */
+export interface ZcodeSessionState {
+  parts: number;
+  partUpdated: number;
+  sessionUpdated: number;
+  parserVersion: number;
+  /** 上一次用精确聚合核对过的时刻；每轮核对最久没核对的一个会话。 */
+  checkedAt: number;
+}
+
 /** session_file_touches 表行:一次工具调用对一个文件的触碰。 */
 export interface SessionFileTouch {
   id: string;

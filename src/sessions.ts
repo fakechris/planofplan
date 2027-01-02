@@ -49,14 +49,15 @@ import {
 } from './session-origin.ts';
 import { claudeParentOfPath, materializeSessionLinks } from './session-links.ts';
 import { materializeRequirements } from './requirements.ts';
-import { extractZcodeSessionStreaming } from './zcode-index.ts';
+import { extractZcodeSessionStreaming, zcodePartCounts, zcodePartStamp } from './zcode-index.ts';
 import { refineRequirements } from './requirement-llm.ts';
 import { forEachJsonlLine } from './jsonl-stream.ts';
 import { readZstdLines, zstdDecompressedSize, zstdPrefix, ZSTD_INLINE_MAX_BYTES } from './zstd-stream.ts';
 import { execFileSync } from 'node:child_process';
 import { loadConfig } from './config.ts';
 import { materializePlanFiles, materializeProgressNotes, materializeTodoSnapshots } from './plans.ts';
-import type { AgentMemoryCite, SessionCommit, SessionIndexState, SessionList, SessionRecord, SessionRepo } from './types.ts';
+import type {
+  AgentMemoryCite, SessionCommit, SessionIndexState, SessionList, SessionRecord, SessionRepo } from './types.ts';
 import { extractAntigravitySession, antigravityTranscriptPath } from './antigravity-session.ts';
 import { extractOpencodeDb, touchesFromOpencodeDb } from './opencode-session.ts';
 import { extractOpencodeSessionStreaming } from './opencode-index.ts';
@@ -1519,8 +1520,8 @@ export async function collectSessionCatalog(store: Store, options: SessionCollec
   // 增量两道闸:目录行按 seenAt 复用(跳过 head 解析);消息级按
   // session_index_state 水位,mtime 未变整体跳过,文件尾部增长则从字节偏移
   // 续扫(只 parse 新增行),截断/轮换/解析器版本变了才全量重扫。
-  // zcode 的 db.sqlite 有 WAL,主文件 mtime 不可信,总是重扫(part id 稳定,
-  // 消息 upsert 幂等)。
+  // zcode 的 db.sqlite 有 WAL,主文件 mtime 不可信,水位用不上:靠按会话的
+  // 变更信号判断要不要重抽(INV-4021)。
   // 目录行全程只加载这一次(INV-1329):此前的墓碑清理、cwd 回填各自再拉
   // 一次全表;现在三处共用同一快照——本轮新入库的行不在这份快照里,但它们
   // 既未被墓碑标记、源文件又刚被发现存在,清理语义不受影响。
@@ -1744,8 +1745,64 @@ export async function collectSessionCatalog(store: Store, options: SessionCollec
       // 4.7 万行每行一次 fsync,WAL 与耗时被放大一个数量级。块内先备料后
       // 写库,JSON 解析留在事务外,缩短写锁持有窗口;单 session 抽取失败
       // 只丢该 session 的消息(与此前逐语句提交的可见语义一致),写库失败
-      // 整块回滚、目录行照常保留,zcode 总是重扫,下一轮自动重试。
+      // 整块回滚、目录行照常保留;失败的会话不记变更信号,下一轮自动重试。
       const conn = openReadonlySqlite(file.path);
+      // 按会话的变更信号(INV-4021):上一轮记下的 part 行数与 zcode 自己的
+      // session.time_updated 都没变的会话不重抽,消息 / touch / 目击沿用上一轮落的;
+      // 此前每轮整库重抽,117 个会话 42 秒,是稳态一轮扫描几乎全部的耗时。行数是
+      // 索引-only 的计数(约 90 毫秒);原地更新不加行,靠 session.time_updated 抓
+      // (本机快照里没有一次 part 更新比它新)。信号在抽取完整走完后、同一个事务里记,
+      // 中途失败或整块回滚的会话照旧下一轮重抽。
+      const counts = conn ? zcodePartCounts(conn) : null;
+      const known = counts ? store.listZcodeSessionStates() : null;
+      const retentionDays = options.messageRetentionDays
+        ?? Number(process.env.PLANOFPLAN_MESSAGE_RETENTION_DAYS ?? 60);
+      const retentionCutoffMs = Number.isFinite(retentionDays) && retentionDays > 0 ? Date.now() - retentionDays * DAY_MS : null;
+      let zcodeUnchanged = 0;
+      /** 抽取一个会话并记信号;返回是否完整走完。 */
+      const extractZcodeRow = (row: SessionRecord): boolean => {
+        // conn 正常时由抽取器同趟产出的 headRecords 推导(省掉
+        // recordsFromZcodeDb 的第三趟全量解析);兜底路径才退回旧语义
+        let sessionRepos: ReturnType<typeof extractSessionRepos> | null = null;
+        let extracted = false;
+        let partUpdated = 0;
+        try {
+          if (conn) {
+            // 单趟合并抽取:消息/touch/witness 一条流式游标出全;
+            // 消息按 400 行分批回调落库,巨型会话不再整程驻留(INV-1329)
+            let zcodeBatches = 0;
+            const result = extractZcodeSessionStreaming(conn, row.nativeId, row.id, row.cwd, (messages) => {
+              store.upsertSessionMessages(messages);
+              // 巨型会话(数万条消息)的批间瞬态在没有 GC 点时会堆出
+              // 高水位;每 4 批强制回收一次(INV-1329)
+              zcodeBatches += 1;
+              if (zcodeBatches % 4 === 0) Bun.gc(true);
+            });
+            store.upsertSessionTouches(result.touches);
+            store.upsertSessionCommitWitnesses(result.witnesses);
+            store.upsertSessionCommitMessageWitnesses(result.messageWitnesses);
+            sessionRepos = extractSessionRepos(row, { records: result.headRecords });
+            partUpdated = result.partUpdated;
+          } else {
+            const fallback = commitWitnessesFromZcodeDb(file.path, row.nativeId, row.id);
+            store.upsertSessionMessages(messagesFromZcodeDb(file.path, row.nativeId, row.id));
+            store.upsertSessionCommitWitnesses(fallback.sha);
+            store.upsertSessionCommitMessageWitnesses(fallback.message);
+            store.upsertSessionTouches(touchesFromOpencodeDb(file.path, row.nativeId, row.id, row.cwd));
+          }
+          extracted = true;
+        } catch {
+          /* 单个 session 的消息抽取失败不拖垮目录 */
+        }
+        if (counts && extracted) {
+          const signal = { parts: counts.get(row.nativeId) ?? 0, partUpdated, sessionUpdated: row.updatedAt };
+          store.upsertZcodeSessionState(row.nativeId, signal, MESSAGE_PARSER_VERSION);
+          // 本轮的核对看的是这份内存快照:刚重抽过的会话别再被当成久未核对
+          known?.set(row.nativeId, { ...signal, parserVersion: MESSAGE_PARSER_VERSION, checkedAt: Date.now() });
+        }
+        pushRow(attachRepos(row, sessionRepos ?? extractSessionRepos(row)));
+        return extracted;
+      };
       const ZCODE_TX_SESSIONS = 8;
       try {
         for (let i = 0; i < dbRows.length; i += ZCODE_TX_SESSIONS) {
@@ -1754,37 +1811,17 @@ export async function collectSessionCatalog(store: Store, options: SessionCollec
           try {
             store.withTransaction(() => {
               for (const row of batch) {
-                const withWork = attachGit(row);
-                // conn 正常时由抽取器同趟产出的 headRecords 推导(省掉
-                // recordsFromZcodeDb 的第三趟全量解析);兜底路径才退回旧语义
-                let sessionRepos: ReturnType<typeof extractSessionRepos> | null = null;
-                try {
-                  if (conn) {
-                    // 单趟合并抽取:消息/touch/witness 一条流式游标出全;
-                    // 消息按 400 行分批回调落库,巨型会话不再整程驻留(INV-1329)
-                    let zcodeBatches = 0;
-                    const extracted = extractZcodeSessionStreaming(conn, row.nativeId, row.id, row.cwd, (batch) => {
-                      store.upsertSessionMessages(batch);
-                      // 巨型会话(数万条消息)的批间瞬态在没有 GC 点时会堆出
-                      // 高水位;每 4 批强制回收一次(INV-1329)
-                      zcodeBatches += 1;
-                      if (zcodeBatches % 4 === 0) Bun.gc(true);
-                    });
-                    store.upsertSessionTouches(extracted.touches);
-                    store.upsertSessionCommitWitnesses(extracted.witnesses);
-                    store.upsertSessionCommitMessageWitnesses(extracted.messageWitnesses);
-                    sessionRepos = extractSessionRepos(withWork, { records: extracted.headRecords });
-                  } else {
-                    const fallback = commitWitnessesFromZcodeDb(file.path, row.nativeId, row.id);
-                    store.upsertSessionMessages(messagesFromZcodeDb(file.path, row.nativeId, row.id));
-                    store.upsertSessionCommitWitnesses(fallback.sha);
-                    store.upsertSessionCommitMessageWitnesses(fallback.message);
-                    store.upsertSessionTouches(touchesFromOpencodeDb(file.path, row.nativeId, row.id, row.cwd));
-                  }
-                } catch {
-                  /* 单个 session 的消息抽取失败不拖垮目录 */
+                const stored = counts && known ? known.get(row.nativeId) : undefined;
+                // 保留期内却一条消息都没有 = 在保留期外时被裁过(之后保留期调大了):
+                // 信号没变也要重抽一次,否则它一直空着
+                const prunedBack = retentionCutoffMs != null && row.updatedAt >= retentionCutoffMs && !store.hasSessionMessages(row.id);
+                if (stored && stored.parserVersion === MESSAGE_PARSER_VERSION
+                  && stored.parts === (counts!.get(row.nativeId) ?? 0) && stored.sessionUpdated === row.updatedAt && !prunedBack) {
+                  zcodeUnchanged += 1;
+                  pushRow(attachRepos(attachGit(row), store.listSessionRepos(row.id)));
+                  continue;
                 }
-                pushRow(attachRepos(withWork, sessionRepos ?? extractSessionRepos(withWork)));
+                extractZcodeRow(attachGit(row));
               }
             });
           } catch (error) {
@@ -1796,12 +1833,39 @@ export async function collectSessionCatalog(store: Store, options: SessionCollec
           // 实测把 RSS 推到 1.2GB;每块收尾强制回收,压住高水位(INV-1329)
           Bun.gc(true);
         }
+        // 核对(INV-4021):便宜信号假定原地更新会抬 session.time_updated。每轮挑最久
+        // 没核对的一个会话,用精确聚合比 max(part.time_updated):变了而信号没变的
+        // (就地更新没碰 session 行)当场重抽。全部会话轮一遍要会话数那么多轮。
+        if (conn && known && known.size > 0) {
+          const [nativeId, oldest] = [...known.entries()].sort((a, b) => a[1].checkedAt - b[1].checkedAt)[0]!;
+          let stamp: { parts: number; partUpdated: number } | null = null;
+          try { stamp = zcodePartStamp(conn, nativeId); } catch { /* 更老的库没有可用的列:这一轮不核对 */ }
+          const current = counts!.get(nativeId) ?? 0;
+          const row = dbRows.find((candidate) => candidate.nativeId === nativeId);
+          if (stamp && row && !tombstones.ids.has(row.id) && (stamp.parts !== current || stamp.partUpdated !== oldest.partUpdated)) {
+            // 便宜信号没看见的变化(就地更新没碰 session 行):重抽,信号重记
+            zcodeUnchanged = Math.max(0, zcodeUnchanged - 1);
+            try {
+              store.withTransaction(() => { extractZcodeRow(attachGit(row)); });
+            } catch (error) {
+              logIndexFailure(readPath, error);
+            }
+            flushRows();
+          } else if (stamp && stamp.parts === current) {
+            store.markZcodeSessionStateChecked(nativeId, stamp.partUpdated);
+          }
+        }
+        // zcode 库里已经没有的会话(删掉 / 清理过),信号跟着删
+        if (counts && known) {
+          const gone = [...known.keys()].filter((nativeId) => !counts.has(nativeId) && !dbRows.some((row) => row.nativeId === nativeId));
+          if (gone.length > 0) store.deleteZcodeSessionStates(gone);
+        }
       } finally {
         conn?.close();
       }
       processed += 1;
       bytesSinceYield += readSize;
-      scanTrace(`zcode-file sessions=${dbRows.length}`);
+      scanTrace(`zcode-file sessions=${dbRows.length} unchanged=${zcodeUnchanged}`);
       if (processed % CATALOG_YIELD_BATCH === 0 || bytesSinceYield >= 8 * 1024 * 1024) {
         bytesSinceYield = 0;
         await yieldEventLoop();

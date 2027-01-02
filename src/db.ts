@@ -25,6 +25,7 @@ import type {
   SessionLinkView,
   TodoSnapshotRecord,
   SessionIndexState,
+  ZcodeSessionState,
   SessionMessageHit,
   SessionMessageRow,
   SessionRecord,
@@ -293,6 +294,18 @@ CREATE TABLE IF NOT EXISTS session_index_state (
   parsed_bytes INTEGER NOT NULL DEFAULT 0,
   lines INTEGER NOT NULL DEFAULT 0,
   parser_version INTEGER NOT NULL DEFAULT 1
+);
+-- zcode 整库的按会话变更信号(INV-4021)。zcode 的全部会话在同一个 WAL 库里,主文件
+-- mtime 不可信,字节水位用不上;每个会话记 part 行数(索引-only 计数)、zcode 自己的
+-- session.time_updated 与抽取时精确的 max(part.time_updated),下一轮信号没变的会话不重抽。
+-- 可重建的 L1:删库即失,首轮全量重抽后再记。
+CREATE TABLE IF NOT EXISTS zcode_session_state (
+  native_id TEXT PRIMARY KEY,
+  parts INTEGER NOT NULL,
+  part_updated INTEGER NOT NULL,
+  session_updated INTEGER NOT NULL,
+  parser_version INTEGER NOT NULL,
+  checked_at INTEGER NOT NULL DEFAULT 0
 );
 -- 用户数据层:星标/隐藏/删除墓碑(参照 Wake 的 tombstones 双键设计)。
 -- L1 目录可整体重建,用户意图必须独立存放:重建后墓碑拦住被删 session 复活,
@@ -3048,6 +3061,8 @@ export class Store {
       this.db.query('DELETE FROM session_repos WHERE session_id = ?').run(id);
       this.db.query('DELETE FROM session_memory_cites WHERE session_id = ?').run(id);
       this.db.query('DELETE FROM sessions WHERE id = ?').run(id);
+      // zcode 的变更信号跟着会话走:会话删了,信号没有意义
+      if (id.startsWith('zcode:')) this.db.query('DELETE FROM zcode_session_state WHERE native_id = ?').run(id.slice('zcode:'.length));
     });
   }
 
@@ -3145,6 +3160,40 @@ export class Store {
       ? this.db.query('SELECT COUNT(*) AS n FROM session_messages WHERE session_id = ?').get(sessionId) as { n: number }
       : this.db.query('SELECT COUNT(*) AS n FROM session_messages').get() as { n: number };
     return row.n;
+  }
+
+  /** 该会话在索引里是否已有消息行(保留期内却没有 = 被裁过,要重抽一次)。 */
+  hasSessionMessages(sessionId: string): boolean {
+    return this.db.query('SELECT 1 AS one FROM session_messages WHERE session_id = ? LIMIT 1').get(sessionId) != null;
+  }
+
+  // ── zcode 按会话变更信号(INV-4021) ───────────────────────────────
+
+  listZcodeSessionStates(): Map<string, ZcodeSessionState> {
+    const rows = this.db.query(
+      'SELECT native_id, parts, part_updated, session_updated, parser_version, checked_at FROM zcode_session_state',
+    ).all() as Array<{ native_id: string; parts: number; part_updated: number; session_updated: number; parser_version: number; checked_at: number }>;
+    return new Map(rows.map((row) => [row.native_id, {
+      parts: row.parts, partUpdated: row.part_updated, sessionUpdated: row.session_updated,
+      parserVersion: row.parser_version, checkedAt: row.checked_at,
+    }]));
+  }
+
+  /** 记下抽取完整走完时的信号;checked_at 同时记为现在。 */
+  upsertZcodeSessionState(nativeId: string, signal: { parts: number; partUpdated: number; sessionUpdated: number }, parserVersion: number): void {
+    this.db.query(
+      `INSERT INTO zcode_session_state (native_id, parts, part_updated, session_updated, parser_version, checked_at) VALUES (?, ?, ?, ?, ?, ?)
+       ON CONFLICT(native_id) DO UPDATE SET parts = excluded.parts, part_updated = excluded.part_updated,
+         session_updated = excluded.session_updated, parser_version = excluded.parser_version, checked_at = excluded.checked_at`,
+    ).run(nativeId, signal.parts, signal.partUpdated, signal.sessionUpdated, parserVersion, Date.now());
+  }
+
+  markZcodeSessionStateChecked(nativeId: string, partUpdated: number): void {
+    this.db.query('UPDATE zcode_session_state SET part_updated = ?, checked_at = ? WHERE native_id = ?').run(partUpdated, Date.now(), nativeId);
+  }
+
+  deleteZcodeSessionStates(nativeIds: string[]): void {
+    this.deleteByPaths('DELETE FROM zcode_session_state WHERE native_id IN', nativeIds);
   }
 
   /** 全部 session 的有序用户文本(seq 升序),供动机抽取。66k 行量级,内存分组。 */
