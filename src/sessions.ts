@@ -20,7 +20,7 @@ import { basename, dirname, join } from 'node:path';
 import { Database } from 'bun:sqlite';
 import type { Store } from './db.ts';
 import { buildWorkGraph } from './graph.ts';
-import { CODEX_ROLLOUT_RE } from './codex-rollout.ts';
+import { CODEX_ROLLOUT_RE, codexThreadFromPath } from './codex-rollout.ts';
 import { repoRefOf, sessionProjectNames } from './repos.ts';
 import { attachRepos, extractSessionRepos, TOUCH_BYTES } from './session-repos.ts';
 import { messagesFromRecord, messagesFromZcodeDb, isClaudeMetaRecord, isClaudeCompactSummary, isCodexMetaUserText, MESSAGE_PARSER_VERSION } from './transcript.ts';
@@ -2164,8 +2164,11 @@ function applySessionUsage(store: Store, since: number, until: number, sessions?
   const corrected = new Set<string>(correctedValue ? JSON.parse(correctedValue) as string[] : []);
   const rows = sessions ?? store.listSessionRows();
   for (const session of rows) {
+    const fileThread = session.provider === 'codex' ? codexThreadFromPath(session.sourceFile) : null;
+    // 保留下来的旧父会话可能仍指向子线程文件,不能通过文件回退继承子线程的用量。
+    const otherCodexThread = fileThread !== null && fileThread.toLowerCase() !== session.nativeId.toLowerCase();
     const agg = byId.get(session.id)
-      ?? (session.sourceFile ? byFile.get(session.sourceFile) : undefined);
+      ?? (session.sourceFile && !otherCodexThread ? byFile.get(session.sourceFile) : undefined);
     if (!agg) {
       if (corrected.has(session.id)) {
         const remaining = store.db.query(

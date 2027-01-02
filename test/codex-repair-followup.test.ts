@@ -79,6 +79,39 @@ describe('Codex subagent repair follow-up', () => {
     } finally { f.close(); }
   });
 
+  test('retained parent does not inherit child usage through its source file', async () => {
+    const f = fixture();
+    try {
+      await collectSessionCatalog(f.store, f.options);
+      // Simulate a titled parent retained by recovery of the previous repair.
+      const scanned = scanCodexLogs(f.codexRoot, 0, now + 86_400_000);
+      expect(scanned).toHaveLength(1);
+      expect(scanned[0]!.sessionId).toBe(CHILD);
+
+      // Seed the legacy parent and legacy usage directly.
+      const child = f.store.listSessionRows().find((r) => r.id === `codex:${CHILD}`)!;
+      f.store.upsertSessions([{ ...child, id: `codex:${PARENT}`, nativeId: PARENT, title: 'retained parent', parentId: null }]);
+      f.store.upsertUsageRecords(scanned);
+      f.store.db.query("UPDATE usage_records SET session_id = ? WHERE source_file = ?").run(PARENT, f.file);
+      f.store.db.query("UPDATE sessions SET input_tokens = 10, output_tokens = 2, total_tokens = 12 WHERE id = ?").run(`codex:${PARENT}`);
+      f.store.db.query(
+        "INSERT INTO usage_scan_files(path, provider, size, mtime_ms, scanned_at, scanned_since, parsed_bytes, cursor_json) VALUES (?, 'codex', 1, 1, 1, 0, 1, ?)",
+      ).run(f.file, JSON.stringify({ v: 3, parsedBytes: 1, eventIndex: 1, model: 'unknown', sessionId: PARENT }));
+      f.store.db.query("DELETE FROM maintenance_state WHERE key = 'codex_usage_filename_attribution_v1'").run();
+
+      f.store.db.query("DELETE FROM maintenance_state WHERE key = 'codex_subagent_repair_resumable_v2'").run();
+      await collectSessionCatalog(f.store, f.options);
+      for (let scan = 0; scan < 2; scan++) {
+        const parent = f.store.listSessionRows().find((r) => r.id === `codex:${PARENT}`)!;
+        expect(parent).toBeDefined();
+        expect([parent.inputTokens, parent.outputTokens, parent.totalTokens]).toEqual([0, 0, 0]);
+        expect(f.store.listSessionRows().find((r) => r.id === `codex:${CHILD}`)!.totalTokens).toBe(12);
+        expect(f.store.db.query('SELECT session_id, total_tokens FROM usage_records').all()).toEqual([{ session_id: CHILD, total_tokens: 12 }]);
+        if (scan === 0) await collectSessionCatalog(f.store, { ...f.options });
+      }
+    } finally { f.close(); }
+  });
+
   test('interrupted rebuild resumes outside the scan window without repeating initial deletion', async () => {
     const f = fixture();
     try {
