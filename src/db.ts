@@ -41,6 +41,7 @@ import type {
   CommitRelayKind,
 } from './types.ts';
 import { buildUsageReport } from './usage.ts';
+import { codexThreadFromPath } from './codex-rollout.ts';
 import { nameOfUrl, planRepoNameOf } from './repos.ts';
 import { isKnownEnvelope } from './motivation.ts';
 import { backfillLaunchLinks } from './session-links.ts';
@@ -1931,6 +1932,53 @@ export class Store {
     this.withTransaction(() => this.writeUsageRecords(records, Date.now()));
   }
 
+  /** INV-3968: 原地修正用量归属,不重读文件,历史用量和文件已删除的记录都保留。 */
+  migrateCodexUsageAttribution(): void {
+    const key = 'codex_usage_filename_attribution_v1';
+    if (this.getMaintenanceState(key)) return;
+    this.withTransaction(() => {
+      const rows = this.db.query(
+        `SELECT DISTINCT source_file, session_id FROM usage_records
+         WHERE source = 'local' AND provider = 'codex'
+           AND source_file IS NOT NULL AND substr(id, 1, 12) = 'local:codex:'`,
+      ).all() as Array<{ source_file: string; session_id: string | null }>;
+      const update = this.db.query(
+        `UPDATE usage_records SET session_id = ?
+         WHERE source = 'local' AND provider = 'codex' AND source_file = ?
+           AND session_id IS ? AND substr(id, 1, 12) = 'local:codex:'`,
+      );
+      const affected = new Set<string>();
+      for (const row of rows) {
+        const id = codexThreadFromPath(row.source_file);
+        if (id === null || id === row.session_id) continue;
+        update.run(id, row.source_file, row.session_id);
+        if (row.session_id) affected.add(`codex:${row.session_id}`);
+        affected.add(`codex:${id}`);
+      }
+      const cursors = this.db.query(
+        "SELECT path, cursor_json FROM usage_scan_files WHERE provider = 'codex' AND cursor_json IS NOT NULL",
+      ).all() as Array<{ path: string; cursor_json: string }>;
+      const updateCursor = this.db.query('UPDATE usage_scan_files SET cursor_json = ? WHERE path = ?');
+      for (const row of cursors) {
+        const id = codexThreadFromPath(row.path);
+        if (id === null) continue;
+        try {
+          const cursor = JSON.parse(row.cursor_json);
+          if (!cursor || typeof cursor !== 'object' || Array.isArray(cursor)) continue;
+          if (cursor.sessionId !== id) {
+            cursor.sessionId = id;
+            updateCursor.run(JSON.stringify(cursor), row.path);
+          }
+        } catch { /* 无效游标由原有扫描逻辑重建 */ }
+      }
+      // 下次目录扫描应用用量时清除不再有用量的旧汇总。
+      if (affected.size > 0) {
+        this.setMaintenanceState('codex_usage_attribution_sessions', JSON.stringify([...affected]));
+      }
+      this.setMaintenanceState(key, '1');
+    });
+  }
+
   private writeUsageRecords(records: UsageRecord[], updatedAt: number): void {
     const stmt = this.db.query(
       `INSERT INTO usage_records (
@@ -1962,13 +2010,15 @@ export class Store {
          updated_at = excluded.updated_at`,
     );
     for (const record of records) {
+      const codexId = record.source === 'local' && record.provider === 'codex' && record.id.startsWith('local:codex:')
+        ? codexThreadFromPath(record.sourceFile) : null;
       stmt.run(
         record.id,
         record.day,
         record.timestamp,
         record.provider,
         record.model,
-        record.sessionId ?? null,
+        codexId ?? record.sessionId ?? null,
         record.project ?? null,
         record.sourceFile ?? null,
         record.inputTokens,

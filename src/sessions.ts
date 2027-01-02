@@ -20,6 +20,7 @@ import { basename, dirname, join } from 'node:path';
 import { Database } from 'bun:sqlite';
 import type { Store } from './db.ts';
 import { buildWorkGraph } from './graph.ts';
+import { CODEX_ROLLOUT_RE } from './codex-rollout.ts';
 import { repoRefOf, sessionProjectNames } from './repos.ts';
 import { attachRepos, extractSessionRepos, TOUCH_BYTES } from './session-repos.ts';
 import { messagesFromRecord, messagesFromZcodeDb, isClaudeMetaRecord, isClaudeCompactSummary, isCodexMetaUserText, MESSAGE_PARSER_VERSION } from './transcript.ts';
@@ -113,7 +114,6 @@ const HEAD_BYTES = 256 * 1024;
 const SHORT_ACK_MAX = 12;
 const TITLE_MAX = 80;
 const UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
-const CODEX_ROLLOUT_RE = /^rollout-\d{4}-\d{2}-\d{2}T\d{2}-\d{2}-\d{2}-([0-9a-f-]{36})\.jsonl(?:\.zst)?$/i;
 // claude subagent transcript:<proj>/<uuid>/subagents/agent-*.jsonl(文件名不是
 // UUID,所以早期发现和标题提取把它们漏了,只能靠 usage stub 入库、无标题)
 const CLAUDE_SUBAGENT_RE = /^agent-[\w-]+\.jsonl$/i;
@@ -502,7 +502,139 @@ function legacyCodexThreadId(path: string): string | null {
  * 水位,再把这些文件交回本轮扫描——它们多半在 mtime 窗口之外,不加进来就没人重扫。
  * 父线程自己的 rollout 不在磁盘上时,父会话行是 subagent 文件拼出来的幻影,删掉即可。
  */
+const CODEX_REPAIR_PENDING = 'codex_subagent_repair_pending_v2';
+const CODEX_REPAIR_UPGRADED = 'codex_subagent_repair_resumable_v2';
+
+function pendingCodexRepair(store: Store): string[] | null {
+  const value = store.getMaintenanceState(CODEX_REPAIR_PENDING);
+  if (!value) return null;
+  return JSON.parse(value) as string[];
+}
+
+function codexRepairPath(path: string): string {
+  if (path.endsWith('.jsonl') && pathPresence(path) === 'missing' && pathPresence(`${path}.zst`) === 'present') {
+    return `${path}.zst`;
+  }
+  return path;
+}
+
+function codexRepairRemaining(store: Store, paths: string[]): SessionScanFile[] {
+  const tombstones = store.tombstonedSessionInfo();
+  const ids = new Set((store.db.query("SELECT id FROM sessions WHERE provider = 'codex'").all() as Array<{ id: string }>).map((r) => r.id));
+  const remaining: SessionScanFile[] = [];
+  const seen = new Set<string>();
+  for (const original of paths) {
+    const path = codexRepairPath(original);
+    if (seen.has(path)) continue;
+    seen.add(path);
+    const threadId = CODEX_ROLLOUT_RE.exec(basename(path))?.[1];
+    if (!threadId) continue;
+    const id = sessionKey('codex', threadId);
+    if (tombstones.paths.has(path) || tombstones.paths.has(original) || tombstones.ids.has(id)) continue;
+    let st;
+    try {
+      st = statSync(path);
+    } catch {
+      if (pathPresence(path) !== 'missing') {
+        // 暂时读不到(权限、外接卷):保留待办,下次再试。
+        remaining.push({ provider: 'codex', path, mtimeMs: 0 });
+      }
+      continue;
+    }
+    const state = store.getSessionIndexState(path);
+    if (ids.has(id) && (st.size === 0 || state != null)) continue;
+    remaining.push({ provider: 'codex', path, mtimeMs: wholeMtimeMs(st) });
+  }
+  return remaining;
+}
+
+function finishCodexRepair(store: Store): void {
+  const pending = pendingCodexRepair(store);
+  if (!pending) return;
+  const remaining = codexRepairRemaining(store, pending);
+  store.withTransaction(() => {
+    if (remaining.length > 0) {
+      store.setMaintenanceState(CODEX_REPAIR_PENDING, JSON.stringify(remaining.map((f) => f.path)));
+      return;
+    }
+    store.upsertSessionIndexState({
+      path: CODEX_SUBAGENT_REPAIR_STATE, mtimeMs: Date.now(), size: 0, parsedBytes: 0, lines: 0, parserVersion: 0,
+    });
+    store.setMaintenanceState(CODEX_REPAIR_PENDING, '');
+    store.setMaintenanceState(CODEX_REPAIR_UPGRADED, '1');
+  });
+}
+
+/** 旧版已经提前写下完成标记的索引:只补回缺失会话,并移除由用量重新生成的幻影父会话。 */
+function recoverLegacyCodexRepair(store: Store): void {
+  const candidates = new Set<string>();
+  for (const path of store.listSessionIndexStatePaths()) {
+    if (CODEX_ROLLOUT_RE.test(basename(path))) candidates.add(path);
+  }
+  const rows = store.listSessionRows().filter((r) => r.provider === 'codex');
+  const byId = new Map(rows.map((r) => [r.id, r]));
+  for (const row of rows) {
+    if (row.sourceFile && CODEX_ROLLOUT_RE.test(basename(row.sourceFile))) candidates.add(row.sourceFile);
+  }
+  const usagePaths = store.db.query(
+    `SELECT DISTINCT source_file FROM usage_records
+     WHERE provider = 'codex' AND source = 'local' AND source_file IS NOT NULL`,
+  ).all() as Array<{ source_file: string }>;
+  for (const row of usagePaths) {
+    if (CODEX_ROLLOUT_RE.test(basename(row.source_file))) candidates.add(row.source_file);
+  }
+
+  const byThread = new Map<string, string[]>();
+  const folded = new Map<string, string[]>();
+  for (const path of candidates) {
+    const threadId = CODEX_ROLLOUT_RE.exec(basename(path))![1]!;
+    const key = threadId.toLowerCase();
+    (byThread.get(key) ?? byThread.set(key, []).get(key)!).push(path);
+    const legacyId = legacyCodexThreadId(path);
+    if (legacyId && legacyId.toLowerCase() !== key) {
+      (folded.get(legacyId) ?? folded.set(legacyId, []).get(legacyId)!).push(path);
+    }
+  }
+
+  store.withTransaction(() => {
+    const files = new Set<string>();
+    for (const [legacyId, children] of folded) {
+      const parentId = sessionKey('codex', legacyId);
+      const parentFiles = byThread.get(legacyId.toLowerCase()) ?? [];
+      const parent = byId.get(parentId);
+      if (parent?.sourceFile) {
+        const sourceThread = CODEX_ROLLOUT_RE.exec(basename(parent.sourceFile))?.[1];
+        const hasOwnUsage = store.db.query(
+          "SELECT 1 FROM usage_records WHERE provider = 'codex' AND source = 'local' AND session_id = ? LIMIT 1",
+        ).get(legacyId);
+        const hasMessages = store.db.query('SELECT 1 FROM session_messages WHERE session_id = ? LIMIT 1').get(parentId);
+        // 只删除明显由旧用量重建的空父会话;有正文或自身用量的会话保留。
+        if (sourceThread && sourceThread.toLowerCase() !== legacyId.toLowerCase()
+            && parent.title == null && !hasOwnUsage && !hasMessages) {
+          store.deleteSession(parentId);
+          byId.delete(parentId);
+        }
+      }
+      for (const path of [...children, ...parentFiles]) {
+        const thread = CODEX_ROLLOUT_RE.exec(basename(path))![1]!;
+        if (!byId.has(sessionKey('codex', thread)) && pathPresence(path) !== 'missing') files.add(path);
+      }
+    }
+    if (files.size > 0) {
+      const paths = [...files];
+      store.deleteSessionIndexStates(paths);
+      store.deleteSessionIndexStates([CODEX_SUBAGENT_REPAIR_STATE]);
+      store.setMaintenanceState(CODEX_REPAIR_PENDING, JSON.stringify(paths));
+    }
+    store.setMaintenanceState(CODEX_REPAIR_UPGRADED, '1');
+  });
+}
+
 function repairFoldedCodexSubagents(store: Store): SessionScanFile[] {
+  const completed = store.getSessionIndexState(CODEX_SUBAGENT_REPAIR_STATE);
+  if (completed && !store.getMaintenanceState(CODEX_REPAIR_UPGRADED)) recoverLegacyCodexRepair(store);
+  const pending = pendingCodexRepair(store);
+  if (pending) return codexRepairRemaining(store, pending);
   if (store.getSessionIndexState(CODEX_SUBAGENT_REPAIR_STATE)) return [];
   const candidates = new Set<string>();
   for (const path of store.listSessionIndexStatePaths()) {
@@ -522,22 +654,33 @@ function repairFoldedCodexSubagents(store: Store): SessionScanFile[] {
       (folded.get(legacyId) ?? folded.set(legacyId, []).get(legacyId)!).push(path);
     }
   }
-  const files: SessionScanFile[] = [];
-  for (const [legacyId, subagentPaths] of folded) {
-    store.deleteSession(sessionKey('codex', legacyId));
-    const paths = [...new Set([...subagentPaths, ...(byThread.get(legacyId.toLowerCase()) ?? [])])];
-    store.deleteSessionIndexStates(paths);
-    for (const path of paths) {
-      try {
-        files.push({ provider: 'codex', path, mtimeMs: wholeMtimeMs(statSync(path)) });
-      } catch { /* 文件已不在:没有可重扫的 */ }
+  return store.withTransaction(() => {
+    const files: SessionScanFile[] = [];
+    for (const [legacyId, subagentPaths] of folded) {
+      store.deleteSession(sessionKey('codex', legacyId));
+      const paths = [...new Set([...subagentPaths, ...(byThread.get(legacyId.toLowerCase()) ?? [])])];
+      store.deleteSessionIndexStates(paths);
+      for (const path of paths) {
+        try {
+          files.push({ provider: 'codex', path, mtimeMs: wholeMtimeMs(statSync(path)) });
+        } catch {
+          // 确认不存在才放弃;暂时读不到的文件保留到下次。
+          if (pathPresence(path) !== 'missing') files.push({ provider: 'codex', path, mtimeMs: 0 });
+        }
+      }
     }
-  }
-  store.upsertSessionIndexState({
-    path: CODEX_SUBAGENT_REPAIR_STATE, mtimeMs: Date.now(), size: 0, parsedBytes: 0, lines: 0, parserVersion: 0,
+    if (files.length > 0) {
+      // 重建完成前不写完成标记;中断后从持久保存的列表继续。
+      store.setMaintenanceState(CODEX_REPAIR_PENDING, JSON.stringify([...new Set(files.map((file) => file.path))]));
+    } else {
+      store.upsertSessionIndexState({
+        path: CODEX_SUBAGENT_REPAIR_STATE, mtimeMs: Date.now(), size: 0, parsedBytes: 0, lines: 0, parserVersion: 0,
+      });
+      store.setMaintenanceState(CODEX_REPAIR_UPGRADED, '1');
+    }
+    scanTrace(`codex-subagent-repair parents=${folded.size} rescan=${files.length}`);
+    return files;
   });
-  scanTrace(`codex-subagent-repair parents=${folded.size} rescan=${files.length}`);
-  return files;
 }
 
 function extractDsh(path: string, mtimeMs: number): SessionRecord | null {
@@ -1355,6 +1498,7 @@ function scanTrace(phase: string): void {
 }
 
 export async function collectSessionCatalog(store: Store, options: SessionCollectOptions = {}): Promise<number> {
+  store.migrateCodexUsageAttribution();
   const since = options.since ?? Date.now() - 30 * DAY_MS;
   const until = options.until ?? Date.now();
   // 墓碑过滤(参照 Wake 的双键设计):用户删除的 session 不能在重建后复活。
@@ -1813,6 +1957,9 @@ export async function collectSessionCatalog(store: Store, options: SessionCollec
   existingByFile = null;
   Bun.gc(true);
   scanTrace('release-scan-vars');
+  // 目录和消息都已写入;必须在保留期清理删除旧水位之前确认修复状态。
+  finishCodexRepair(store);
+
   // 库维护(有界,失败不拖垮扫描):磁盘上已不存在的孤儿水位(实测积累过
   // 359/1920 行)按存在性清理;消息按保留期裁剪,目录行永久保留。
   try {
@@ -2013,11 +2160,23 @@ function applySessionUsage(store: Store, since: number, until: number, sessions?
   }> = [];
   // 复用调用方已持有的 session 行,避免重复 listSessionRows() 全表加载
   // (2,861+ 行 × 15 字段,与 allRows 同时活在堆上白白多占一份)
+  const correctedValue = store.getMaintenanceState('codex_usage_attribution_sessions');
+  const corrected = new Set<string>(correctedValue ? JSON.parse(correctedValue) as string[] : []);
   const rows = sessions ?? store.listSessionRows();
   for (const session of rows) {
     const agg = byId.get(session.id)
       ?? (session.sourceFile ? byFile.get(session.sourceFile) : undefined);
-    if (!agg) continue;
+    if (!agg) {
+      if (corrected.has(session.id)) {
+        const remaining = store.db.query(
+          "SELECT 1 FROM usage_records WHERE provider = 'codex' AND source = 'local' AND session_id = ? LIMIT 1",
+        ).get(session.nativeId);
+        if (!remaining) patches.push({
+          id: session.id, inputTokens: 0, outputTokens: 0, totalTokens: 0, estimatedCostUsd: null,
+        });
+      }
+      continue;
+    }
     patches.push({
       id: session.id,
       inputTokens: agg.inputTokens,
@@ -2027,6 +2186,7 @@ function applySessionUsage(store: Store, since: number, until: number, sessions?
     });
   }
   store.updateSessionTokens(patches);
+  if (correctedValue) store.setMaintenanceState('codex_usage_attribution_sessions', '');
 }
 
 export function buildSessionList(
