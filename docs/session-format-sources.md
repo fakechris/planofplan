@@ -66,7 +66,7 @@
   父线程 id 下；消息 id 是 `codex:<id>:<行号>`，几个文件落在同一个 id 下时同行号的行互相覆盖。
   **现在**：身份以文件名线程 id 为准（文件名解析不出 id 才退回首条 meta 的 id），只认首条
   `session_meta` 的 cwd / timestamp / 来源。存量索引由 `repairFoldedCodexSubagents` 一次性重建
-  （哨兵 `__codex_subagent_repair__`，每库一次）。
+  （哨兵 `__codex_subagent_repair__`，每库一次）。待重建文件保存在 `maintenance_state`，目录和消息索引写完后才写入完成标记，中断后下次扫描继续。用量记录也按文件名线程 id 归属；已保存的用量和扫描游标会原地修正，不改变 token 数量。
 
 ## grok
 

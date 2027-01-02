@@ -1,4 +1,5 @@
 import { forEachJsonlLine } from './jsonl-stream.ts';
+import { codexThreadFromPath } from './codex-rollout.ts';
 import { existsSync, readdirSync, readFileSync, statSync } from 'node:fs';
 import { execFileSync } from 'node:child_process';
 import { homedir } from 'node:os';
@@ -834,6 +835,8 @@ function scanCodexFile(
   } catch { return { records: [], cursor: initialCursor ?? emptyCodexCursor() }; }
   const start = initialCursor && initialCursor.parsedBytes <= fileSize ? initialCursor.parsedBytes : 0;
   const cursor = initialCursor && start > 0 ? { ...initialCursor } : emptyCodexCursor();
+  const fromName = codexThreadFromPath(file);
+  if (fromName !== null) cursor.sessionId = fromName;
   const dedupeCache = new Set(cursor.dedupeKeys);
   const result: UsageRecord[] = [];
   try {
@@ -852,7 +855,7 @@ function scanCodexFile(
       if (!payload || typeof payload !== 'object') return;
       const payloadRecord = payload as Record<string, unknown>;
       if (rootRecord.type === 'session_meta') {
-        const session = payloadRecord.session_id ?? payloadRecord.id;
+        const session = fromName ?? payloadRecord.session_id ?? payloadRecord.id;
         if (typeof session === 'string') cursor.sessionId = session;
         // subagent 检测(借鉴 ccusage):subagent rollout 重放父会话的全部
         // token 历史,last 直加口径会把父历史双计。重放事件全部共享创建
@@ -1441,6 +1444,7 @@ export async function collectUsageReport(store: Store, options: CollectUsageOpti
     since: options.since ?? defaultUsageRange(30).since,
     until: options.until ?? Date.now(),
   };
+  store.migrateCodexUsageAttribution();
   const needsMigration = store.hasUnattributedLocalUsageRecords();
   const migrationSince = needsMigration
     ? Math.min(range.since, store.oldestUnattributedLocalUsageTimestamp() ?? range.since)
