@@ -108,7 +108,13 @@ export function deriveSessionRequirements(
   messages: Array<{ seq: number; ts: number | null; text: string }>,
 ): DerivedRequirement[] {
   const explicit: DerivedRequirement[] = [];
+  // 同一会话里重复的 seq 只取第一条:requirements 有 UNIQUE (session_id, seq),
+  // 撞上会让整轮物化失败(INV-4019:存量索引里旧抽取器留下的 opencode 行与新行
+  // 同一个 seq)。iterateUserMessageRows 按 (session_id, seq) 排序,顺序稳定。
+  const seenSeq = new Set<number>();
   for (const message of messages) {
+    if (seenSeq.has(message.seq)) continue;
+    seenSeq.add(message.seq);
     if (classifyMessageIntent(message.text) !== 'requirement') continue;
     const text = message.text.trim().slice(0, TEXT_MAX);
     if (!text) continue;

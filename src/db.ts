@@ -2848,6 +2848,23 @@ export class Store {
   }
 
   /**
+   * 删掉一个会话里 id 以 prefix 开头的消息行(INV-4019):opencode 从 v1(message + part,
+   * 行 id 是 `<session>:prt_…`)迁到 v2(session_message,`<session>:msg_…`)之后,
+   * 旧构建留下的 v1 行不会被新抽取器重写,也没有人删——同一 (session_id, seq) 的
+   * 新旧两行并存。按前缀精确匹配,不用 LIKE(session id 里有 `_`)。
+   */
+  deleteSessionMessagesWithIdPrefix(sessionId: string, prefix: string): number {
+    return this.deleteSessionMessagesWhere('session_id = ? AND substr(id, 1, length(?)) = ?', [sessionId, prefix, prefix]);
+  }
+
+  /** 删除前先数一遍:Statement.run() 的 changes 在 bun:sqlite 里不是本条语句改的行数。 */
+  deleteSessionMessagesWhere(where: string, params: unknown[]): number {
+    const count = (this.db.query(`SELECT COUNT(*) AS n FROM session_messages WHERE ${where}`).all(...params as never[])[0] as { n: number }).n;
+    if (count > 0) this.db.query(`DELETE FROM session_messages WHERE ${where}`).run(...params as never[]);
+    return count;
+  }
+
+  /**
    * read_session 工具的分页读:按 seq 升序返回该会话的消息行(信封过滤
    * 已在入库时完成)。offset 是 1 起的行序(不是源文件 seq——各 provider
    * 的 seq 是稀疏行号,行序才是模型能机械续读的契约),与返回体里的 #n
