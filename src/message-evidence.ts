@@ -1,5 +1,5 @@
 import { createHash } from 'node:crypto';
-import { isFtsQueryError, likeAllTerms, likeClauses, likeSnippet, planMessageQuery, searchableRowSql, visibleHighlights } from './message-query.ts';
+import { entityClause, identifierTerms, isFtsQueryError, likeAllTerms, likeClauses, likeSnippet, planMessageQuery, searchableRowSql, visibleHighlights, type IdentifierTerm, type MessageQueryPlan } from './message-query.ts';
 import { statSync } from 'node:fs';
 import type { Store } from './db.ts';
 import type { Hono } from 'hono';
@@ -122,6 +122,135 @@ export function eligibleMessageSessionIds(store: Store, args: Record<string, unk
   return new Set(rows.map((row) => row.id));
 }
 
+// ── 查询分通道 (INV-1608) ──────────────────────────────────────────────
+//
+// Every term of a query is still required (INV-899); what changes is where each
+// term is looked up. An identifier term (INV number, sha, path, PR number, uuid,
+// cross-system reference, error class) goes to message_entities and matches
+// exactly; the remaining terms go to FTS / LIKE as before. A result is tier 2
+// when it satisfied an identifier exactly (or carries the whole query verbatim),
+// tier 1 otherwise, and `why` names the terms and the channels that found them.
+
+export interface QueryChannels {
+  /** The FTS / LIKE plan over the non-identifier terms. */
+  plan: MessageQueryPlan;
+  identifiers: IdentifierTerm[];
+  /** Every term as typed, in query order. */
+  terms: string[];
+  entitySql: string;
+  entityParams: string[];
+  mode: string;
+}
+
+export function channelsFor(q: string, entitiesReady = true): QueryChannels {
+  // before the one-time backfill the entity table is empty: identifier terms would
+  // match nothing, so they are looked up as plain text (the pre-INV-1608 behaviour)
+  const identifiers = entitiesReady ? identifierTerms(q) : [];
+  const identifierTexts = new Set(identifiers.map((term) => term.text.toLowerCase()));
+  const rest = q.trim().split(/\s+/).filter((part) => part && !identifierTexts.has(part.toLowerCase()));
+  const plan = planMessageQuery(rest.join(' '));
+  const clauses = identifiers.map((term) => entityClause(term));
+  const base = plan.match != null ? (plan.likes.length > 0 ? 'fts5+like' : 'fts5')
+    : plan.likes.length > 0 ? 'like_short_query' : identifiers.length > 0 ? 'entity' : 'none';
+  return {
+    plan, identifiers, terms: q.trim().split(/\s+/).filter(Boolean),
+    entitySql: clauses.map((clause) => ` AND ${clause.sql}`).join(''),
+    entityParams: clauses.flatMap((clause) => clause.params),
+    mode: identifiers.length > 0 && base !== 'entity' ? `${base}+entity` : base,
+  };
+}
+
+export interface Why {
+  tier: 2 | 1;
+  channels: string[];
+  terms: string[];
+}
+
+/** Why one message matched: identifiers always hit exactly (they were required); the rest are checked against the text. */
+export function whyFor(channels: QueryChannels, text: string): Why {
+  const lower = (text ?? '').toLowerCase();
+  const terms = channels.terms.filter((term) => lower.includes(term.toLowerCase()));
+  const list = channels.identifiers.length > 0 ? channels.terms : terms;
+  const channelList = [
+    ...(channels.identifiers.length > 0 ? ['entity'] : []),
+    ...(channels.plan.match != null ? ['fts5'] : []),
+    ...(channels.plan.likes.length > 0 ? ['like'] : []),
+  ];
+  const verbatim = channels.identifiers.length === 0 && channels.terms.length > 1 && lower.includes(channels.terms.join(' ').toLowerCase());
+  return { tier: channels.identifiers.length > 0 || verbatim ? 2 : 1, channels: channelList, terms: list };
+}
+
+/**
+ * Messages matching every term in one statement: FTS phrases for the long
+ * terms, LIKE for the short ones (INV-899) and exact entity lookups for the
+ * identifiers (INV-1608). Returns the rows and, when FTS rejected the query,
+ * re-runs it as LIKEs (INV-904) and says so.
+ */
+export function rowsMatchingAll(
+  store: Store, where: string, params: Array<string | number>, channels: QueryChannels,
+  limit: number, offset: number, snippetSize: number,
+  /** Web session search only needs the session id and text: skip the sessions join (tests index messages without a session row). */
+  loose = false,
+): { rows: Array<MessageEvidenceRow & { snippet?: string }>; mode: string; fallbackReason: string | null } {
+  const columns = loose ? `m.session_id AS sessionId, m.text` : COLUMNS;
+  const sessions = loose ? '' : ' JOIN sessions s ON s.id=m.session_id';
+  const order = loose ? 'm.rowid' : 'm.timestamp DESC, m.session_id, m.seq, m.id';
+  const likeAll = (patterns: string[]): Array<MessageEvidenceRow & { snippet?: string }> => store.db.query(`SELECT ${columns} FROM session_messages m${sessions}
+    WHERE ${where} AND ${searchableRowSql('m')}${patterns.length > 0 ? ` AND ${likeClauses('m.text', patterns.length)}` : ''}${channels.entitySql}
+    ORDER BY ${order} LIMIT ? OFFSET ?`)
+    .all(...params, ...patterns, ...channels.entityParams, limit, offset) as Array<MessageEvidenceRow>;
+  if (channels.plan.match == null) {
+    return { rows: likeAll(channels.plan.likes), mode: channels.mode, fallbackReason: null };
+  }
+  const shortTerms = channels.plan.likes.length > 0 ? ` AND ${likeClauses('m.text', channels.plan.likes.length)}` : '';
+  try {
+    // FTS5's rank column supports its ranked scan; a separate bm25 + tie sort
+    // forces SQLite to sort all common-term matches before applying LIMIT.
+    const rows = store.db.query(`SELECT ${columns}, snippet(session_messages_fts, 0, char(1), char(2), '…', ?) AS snippet
+      FROM session_messages_fts JOIN session_messages m ON m.rowid=session_messages_fts.rowid${sessions}
+      WHERE ${where}${loose ? '' : ` AND ${searchableRowSql('m')}`} AND session_messages_fts MATCH ?${shortTerms}${channels.entitySql}
+      ORDER BY session_messages_fts.rank LIMIT ? OFFSET ?`)
+      .all(snippetSize, ...params, channels.plan.match, ...channels.plan.likes, ...channels.entityParams, limit, offset) as Array<MessageEvidenceRow & { snippet: string }>;
+    return { rows, mode: channels.mode, fallbackReason: null };
+  } catch (error) {
+    if (!isFtsQueryError(error)) throw error;
+    return { rows: likeAll(likeAllTerms(channels.plan)), mode: `like_fallback${channels.identifiers.length > 0 ? '+entity' : ''}`, fallbackReason: error instanceof Error ? error.message : String(error) };
+  }
+}
+
+const isFtsMode = (mode: string): boolean => mode.startsWith('fts5');
+
+export function searchMessageEvidence(store: Store, args: Record<string, unknown>) {
+  const q = typeof args.q === 'string' ? args.q.trim() : '';
+  if (!q || q.length > 500) throw new MessageEvidenceError('INVALID_ARGUMENT', 'q must contain 1..500 characters');
+  const limit = integer(args.limit, 20, 1, 100);
+  const params: Array<string | number> = [];
+  const where = whereFilters(args, params);
+  const offset = integer(args.offset, 0, 0, 1_000_000);
+  const channels = channelsFor(q, store.messageEntitiesReady());
+  const { rows, mode: searchMode, fallbackReason } = rowsMatchingAll(store, where, params, channels, limit + 1, offset, 48);
+  return {
+    items: rows.slice(0, limit).map((row) => {
+      return { source_ref: sourceRef(row), role: row.role, kind: row.kind,
+        timestamp: row.timestamp, snippet: visibleHighlights(row.snippet ?? likeSnippet(row.text, channels.plan.terms.length > 0 ? channels.plan.terms : channels.terms, 60)), content_complete: row.fullText != null,
+        source_status: sourceStatus(store, row), indexed_at: row.indexedAt,
+        why: whyFor(channels, row.text) };
+    }),
+    truncated: rows.length > limit,
+    next_offset: rows.length > limit ? offset + limit : null,
+    search_mode: searchMode,
+    freshness: 'indexed_snapshot',
+    warnings: [
+      'Search covers the existing indexed text excerpt (visible text up to 10000 characters); read_message can recover retained full text.',
+      'Search pagination is a live view; SourceRef pins message content, not the result list.',
+      ...(isFtsMode(searchMode) ? [] : ['LIKE fallback may scan more rows; narrow project/provider/time for large histories.']),
+      ...(fallbackReason != null ? [`The full-text index rejected this query (${fallbackReason}); it ran as a LIKE scan instead.`] : []),
+      ...(channels.identifiers.length > 0 ? ['Identifier terms (INV numbers, shas, paths, PR numbers, uuids, references, error classes) are matched exactly through the entity channel; why.channels says which channels found each hit.'] : []),
+      'Hits in snippets are marked «like this».',
+    ],
+  };
+}
+
 /** Ordinals are view positions; source_seq and SourceRef remain stable across filters. */
 export function listMessageEvidencePage(store: Store, sessionId: string, offset: number, limit: number, args: Record<string, unknown>) {
   const params: Array<string | number> = [];
@@ -133,63 +262,6 @@ export function listMessageEvidencePage(store: Store, sessionId: string, offset:
     ORDER BY m.seq, m.id LIMIT ? OFFSET ?`).all(...params, limit, offset - 1) as MessageEvidenceRow[];
   return { total, rows: rows.map((row) => ({ ...row, source_ref: sourceRef(row) })) };
 }
-
-export function searchMessageEvidence(store: Store, args: Record<string, unknown>) {
-  const q = typeof args.q === 'string' ? args.q.trim() : '';
-  if (!q || q.length > 500) throw new MessageEvidenceError('INVALID_ARGUMENT', 'q must contain 1..500 characters');
-  const limit = integer(args.limit, 20, 1, 100);
-  const params: Array<string | number> = [];
-  const where = whereFilters(args, params);
-  const offset = integer(args.offset, 0, 0, 1_000_000);
-  const plan = planMessageQuery(q);
-  // Every term is required (INV-899): long terms through FTS, short ones as LIKE in the same statement.
-  const like = (patterns: string[]) => store.db.query(`SELECT ${COLUMNS} FROM session_messages m
-    JOIN sessions s ON s.id=m.session_id WHERE ${where} AND ${searchableRowSql('m')} AND ${likeClauses('m.text', patterns.length)}
-    ORDER BY m.timestamp DESC, m.session_id, m.seq, m.id LIMIT ? OFFSET ?`).all(...params, ...patterns, limit + 1, offset) as MessageEvidenceRow[];
-  let rows: Array<MessageEvidenceRow & { snippet?: string }>;
-  let fallbackReason: string | null = null;
-  let searchMode = plan.likes.length > 0 ? 'fts5+like' : 'fts5';
-  if (plan.match == null) {
-    rows = like(plan.likes);
-    searchMode = 'like_short_query';
-  } else {
-    const shortTerms = plan.likes.length > 0 ? ` AND ${likeClauses('m.text', plan.likes.length)}` : '';
-    try {
-      // FTS5's rank column supports its ranked scan; a separate bm25 + tie sort
-      // forces SQLite to sort all common-term matches before applying LIMIT.
-      rows = store.db.query(`SELECT ${COLUMNS}, snippet(session_messages_fts, 0, char(1), char(2), '…', 48) AS snippet
-        FROM session_messages_fts JOIN session_messages m ON m.rowid=session_messages_fts.rowid
-        JOIN sessions s ON s.id=m.session_id
-        WHERE ${where} AND ${searchableRowSql('m')} AND session_messages_fts MATCH ?${shortTerms}
-        ORDER BY session_messages_fts.rank LIMIT ? OFFSET ?`)
-        .all(...params, plan.match, ...plan.likes, limit + 1, offset) as Array<MessageEvidenceRow & { snippet: string }>;
-    } catch (error) {
-      if (!isFtsQueryError(error)) throw error;
-      rows = like(likeAllTerms(plan));
-      searchMode = 'like_fallback';
-      fallbackReason = error instanceof Error ? error.message : String(error);
-    }
-  }
-  return {
-    items: rows.slice(0, limit).map((row) => {
-      return { source_ref: sourceRef(row), role: row.role, kind: row.kind,
-        timestamp: row.timestamp, snippet: visibleHighlights(row.snippet ?? likeSnippet(row.text, plan.terms, 60)), content_complete: row.fullText != null,
-        source_status: sourceStatus(store, row), indexed_at: row.indexedAt };
-    }),
-    truncated: rows.length > limit,
-    next_offset: rows.length > limit ? offset + limit : null,
-    search_mode: searchMode,
-    freshness: 'indexed_snapshot',
-    warnings: [
-      'Search covers the existing indexed text excerpt (visible text up to 10000 characters); read_message can recover retained full text.',
-      'Search pagination is a live view; SourceRef pins message content, not the result list.',
-      ...(searchMode === 'fts5' || searchMode === 'fts5+like' ? [] : ['LIKE fallback may scan more rows; narrow project/provider/time for large histories.']),
-      ...(fallbackReason != null ? [`The full-text index rejected this query (${fallbackReason}); it ran as a LIKE scan instead.`] : []),
-      'Hits in snippets are marked «like this».',
-    ],
-  };
-}
-
 export function readMessageEvidence(store: Store, args: Record<string, unknown>) {
   let filters = args;
   let ref: unknown = args.source_ref;
@@ -267,36 +339,89 @@ export function registerMessageEvidenceRoutes(app: Hono, store: Store): void {
   }
 }
 
-/** One session's standing in a content search (INV-901). */
+/** One session's standing in a content search (INV-901, tiers from INV-1608). */
 export interface SessionContentHit {
   sessionId: string;
-  /** Best FTS rank among its matching messages (lower is better); null on the LIKE path. */
+  /**
+   * 2: every identifier term hit exactly (or the query appears verbatim in its best
+   * message when there are no identifiers); 1: every term hit; 0: only some terms.
+   */
+  tier: 2 | 1 | 0;
+  /** Best FTS rank (lower is better); null when nothing was ranked. */
   bestRank: number | null;
+  /** Term-message hits summed over the terms (two terms in one message count twice). */
   hits: number;
   lastHitAt: number | null;
-  /** The best-matching message: by rank, or the most recent on the LIKE path. */
+  /** The best-matching message: by rank, or the most recent when nothing was ranked. */
   bestRowid: number;
+  /** Query terms that hit this session, in query order. */
+  terms: string[];
+  /** How many messages contain every term; null unless the session was found by the all-terms query. */
+  allTermsMessages: number | null;
+  /** Per term, how many of the session's messages contain it (sessions found by the per-term pass). */
+  termHits: Array<{ term: string; count: number }>;
+  /** Channels that produced hits: entity / fts5 / like. */
+  channels: string[];
+  /** Some single message contains every term. */
+  allInOneMessage: boolean;
+}
+
+export interface SessionContentSearch {
+  sessions: SessionContentHit[];
+  mode: string;
+  /** How the list was built, for the caller to tell the user. */
+  ranking: {
+    /** tier-2 / tier-1 sessions found. */
+    strict: number;
+    /** tier-0 sessions listed after them (only when the strict list was short). */
+    partial: number;
+    /** Whether pass 2 ran: fewer than `fillBelow` sessions had every term in one message. */
+    filled: boolean;
+    fillBelow: number;
+    /** tier-0 sessions that hit too few terms to be listed. */
+    suppressed: number;
+    /** Tier-0 needs this many distinct term hits. */
+    minTerms: number;
+  };
 }
 
 const SESSION_HIT_CAP = 500;
+/**
+ * Pass 2 only runs when fewer than this many sessions have every term in one message:
+ * each short term there is one LIKE scan of the whole index (about 7 s on a 2 GB index),
+ * so the every-term list is left alone once it can fill a result page.
+ */
+const TIER0_FILL_BELOW = 20;
+const TIER0_CAP = 100;
+
+type AggregateRow = { sessionId: string; r: number; n: number; last: number | null; rid: number };
 
 /**
- * Content search aggregated per session in SQL (INV-901). Every matching message counts,
- * so a long session with hundreds of hits cannot crowd others out of a fixed message
- * window, and each session reports its best rank, hit count and last hit. Same planner,
- * filters and searchability as message_search.
+ * Content search aggregated per session, ranked by (tier, score) (INV-1608).
+ *
+ * Pass 1 is the every-term query of INV-901 (every term in one message, counted
+ * per session in SQL, so a long session with hundreds of hits cannot crowd the
+ * others out); its sessions are tier 2 when an identifier hit exactly or the
+ * best message carries the whole query verbatim, tier 1 otherwise. Only when
+ * that list is short does pass 2 look for the rest: each term in its own channel
+ * (identifiers exactly in message_entities, long terms in FTS, short terms as
+ * LIKE), tallied per session — a session where every term appears somewhere is
+ * tier 1, one with some terms is tier 0 and is listed only when at least two
+ * terms hit, so a session that shares one common word with the query is not
+ * passed off as a match. How many were held back is reported instead of being
+ * silently dropped.
  */
-export function searchSessionsByContent(store: Store, args: Record<string, unknown>, q: string): { sessions: SessionContentHit[]; mode: string } {
+export function searchSessionsByContent(store: Store, args: Record<string, unknown>, q: string): SessionContentSearch {
   const params: Array<string | number> = [];
   const where = whereFilters(args, params);
-  const plan = planMessageQuery(q);
-  const shortTerms = plan.likes.length > 0 ? ` AND ${likeClauses('m.text', plan.likes.length)}` : '';
-  const aggregate = (matches: string, matchParams: Array<string | number>, rankExpr: string) => store.db.query(
+  const channels = channelsFor(q, store.messageEntitiesReady());
+  const aggregate = (from: string, predicate: string, predicateParams: Array<string | number>, rankExpr: string) => store.db.query(
     // One pass over the matches: window functions give each session its best row, hit
     // count and last hit together (a correlated subquery re-ran the match per session).
     `WITH hits AS MATERIALIZED (
        SELECT m.session_id AS sid, m.rowid AS rid, ${rankExpr} AS r, m.timestamp AS ts
-       ${matches}
+       ${from}
+       WHERE ${where} AND ${searchableRowSql('m')} AND ${predicate}
      ), ranked AS (
        SELECT sid, rid, r,
          row_number() OVER (PARTITION BY sid ORDER BY r, ts DESC) AS rn,
@@ -304,37 +429,131 @@ export function searchSessionsByContent(store: Store, args: Record<string, unkno
          max(ts) OVER (PARTITION BY sid) AS last
        FROM hits
      )
-     SELECT sid AS sessionId, r AS bestRank, n AS hits, last AS lastHitAt, rid AS bestRowid
-     FROM ranked WHERE rn = 1 ORDER BY r, n DESC, last DESC LIMIT ?`,
-  ).all(...matchParams, SESSION_HIT_CAP) as SessionContentHit[];
-  const likeAll = (patterns: string[]) => aggregate(
-    `FROM session_messages m JOIN sessions s ON s.id = m.session_id
-       WHERE ${where} AND ${searchableRowSql('m')} AND ${likeClauses('m.text', patterns.length)}`,
-    [...params, ...patterns],
-    // No rank without FTS: the most recent hit stands in, so ORDER BY r picks it.
-    '-coalesce(m.timestamp, 0)',
-  ).map((hit) => ({ ...hit, bestRank: null }));
-  if (plan.match == null) return { sessions: likeAll(plan.likes), mode: 'like_short_query' };
-  try {
-    const sessions = aggregate(
-      `FROM session_messages_fts JOIN session_messages m ON m.rowid = session_messages_fts.rowid
-         JOIN sessions s ON s.id = m.session_id
-         WHERE ${where} AND ${searchableRowSql('m')} AND session_messages_fts MATCH ?${shortTerms}`,
-      [...params, plan.match, ...plan.likes],
-      'session_messages_fts.rank',
-    );
-    return { sessions, mode: plan.likes.length > 0 ? 'fts5+like' : 'fts5' };
-  } catch (error) {
-    if (!isFtsQueryError(error)) throw error;
-    return { sessions: likeAll(likeAllTerms(plan)), mode: 'like_fallback' };
+     SELECT sid AS sessionId, r AS r, n AS n, last AS last, rid AS rid
+     FROM ranked WHERE rn = 1`
+  ).all(...predicateParams) as AggregateRow[];
+  const FROM_TABLE = 'FROM session_messages m JOIN sessions s ON s.id = m.session_id';
+  const FROM_FTS = 'FROM session_messages_fts JOIN session_messages m ON m.rowid = session_messages_fts.rowid JOIN sessions s ON s.id = m.session_id';
+  const likePattern = (term: string): string => `%${term.replace(/[\\%_]/g, (ch) => `\\${ch}`)}%`;
+  const allChannels = [
+    ...(channels.identifiers.length > 0 ? ['entity'] : []),
+    ...(channels.plan.match != null ? ['fts5'] : []),
+    ...(channels.plan.likes.length > 0 ? ['like'] : []),
+  ];
+
+  // ── pass 1: every term in one message ──
+  let mode = channels.mode;
+  let ranked: boolean;
+  let rows: AggregateRow[];
+  if (channels.plan.match == null) {
+    ranked = false;
+    const likes = channels.plan.likes.length > 0 ? ` AND ${likeClauses('m.text', channels.plan.likes.length)}` : '';
+    rows = aggregate(FROM_TABLE, `1 = 1${likes}${channels.entitySql}`, [...params, ...channels.plan.likes, ...channels.entityParams], '-coalesce(m.timestamp, 0)');
+  } else {
+    const shortTerms = channels.plan.likes.length > 0 ? ` AND ${likeClauses('m.text', channels.plan.likes.length)}` : '';
+    try {
+      ranked = true;
+      rows = aggregate(FROM_FTS, `session_messages_fts MATCH ?${shortTerms}${channels.entitySql}`, [...params, channels.plan.match, ...channels.plan.likes, ...channels.entityParams], 'session_messages_fts.rank');
+    } catch (error) {
+      if (!isFtsQueryError(error)) throw error;
+      ranked = false;
+      mode = `like_fallback${channels.identifiers.length > 0 ? '+entity' : ''}`;
+      const all = likeAllTerms(channels.plan);
+      rows = aggregate(FROM_TABLE, `${likeClauses('m.text', all.length)}${channels.entitySql}`, [...params, ...all, ...channels.entityParams], '-coalesce(m.timestamp, 0)');
+    }
   }
+  const strict = new Map<string, SessionContentHit>();
+  const lowerQuery = q.toLowerCase();
+  const textAt = store.db.query('SELECT text FROM session_messages WHERE rowid = ?');
+  for (const row of rows) {
+    // verbatim: the best message carries the whole query (only meaningful without identifiers, which are exact already)
+    const verbatim = channels.identifiers.length === 0 && q.length >= 3
+      && String((textAt.get(row.rid) as { text: string | null } | null)?.text ?? '').toLowerCase().includes(lowerQuery);
+    strict.set(row.sessionId, { sessionId: row.sessionId, tier: channels.identifiers.length > 0 || verbatim ? 2 : 1,
+      bestRank: ranked ? row.r : null, hits: row.n, lastHitAt: row.last, bestRowid: row.rid, terms: [...channels.terms],
+      allTermsMessages: row.n, termHits: [], channels: [...allChannels], allInOneMessage: true });
+  }
+
+  // ── pass 2: the terms spread over messages, only when the strict list is short ──
+  const filled = strict.size < TIER0_FILL_BELOW;
+  const partial: SessionContentHit[] = [];
+  let suppressed = 0;
+  if (filled) {
+    // a one-character term matches almost everything and ranks nothing: it is not looked for here
+    const terms = [...new Set([...channels.identifiers.map((term) => term.text), ...channels.plan.terms])].filter((term) => [...term].length > 1);
+    const tallies = new Map<string, { terms: string[]; channels: string[]; rank: number; ranked: boolean; hits: number; termCounts: Map<string, number>; last: number | null; best: { rid: number; r: number; ts: number | null } }>();
+    const add = (hits: AggregateRow[], term: string, channel: string, wasRanked: boolean): void => {
+      for (const row of hits) {
+        if (strict.has(row.sessionId)) continue;
+        const tally = tallies.get(row.sessionId) ?? { terms: [], channels: [], rank: 0, ranked: false, hits: 0, termCounts: new Map<string, number>(), last: null, best: { rid: row.rid, r: row.r, ts: row.last } };
+        if (!tally.terms.includes(term)) tally.terms.push(term);
+        if (!tally.channels.includes(channel)) tally.channels.push(channel);
+        if (wasRanked) { tally.rank += row.r; tally.ranked = true; }
+        tally.hits += row.n;
+        tally.termCounts.set(term, Math.max(tally.termCounts.get(term) ?? 0, row.n));
+        if (row.last != null && (tally.last == null || row.last > tally.last)) tally.last = row.last;
+        if (wasRanked || !tally.ranked) {
+          if (row.r < tally.best.r || (row.r === tally.best.r && (row.last ?? 0) > (tally.best.ts ?? 0))) tally.best = { rid: row.rid, r: row.r, ts: row.last };
+        }
+        tallies.set(row.sessionId, tally);
+      }
+    };
+    for (const term of channels.identifiers) {
+      if ([...term.text].length > 1) add(aggregate(FROM_TABLE, entityClause(term).sql, [...params, ...entityClause(term).params], '0'), term.text, 'entity', false);
+    }
+    for (const term of channels.plan.terms) {
+      if ([...term].length > 1 && [...term].length < 3) { add(aggregate(FROM_TABLE, "m.text LIKE ? ESCAPE '\\'", [...params, likePattern(term)], '0'), term, 'like', false); continue; }
+      if ([...term].length >= 3) {
+        try {
+          add(aggregate(FROM_FTS, 'session_messages_fts MATCH ?', [...params, `"${term.replaceAll('"', '""')}"`], 'session_messages_fts.rank'), term, 'fts5', true);
+        } catch (error) {
+          if (!isFtsQueryError(error)) throw error;
+          add(aggregate(FROM_TABLE, "m.text LIKE ? ESCAPE '\\'", [...params, likePattern(term)], '0'), term, 'like', false);
+        }
+      }
+    }
+    const longTerms = channels.plan.terms.filter((term) => [...term].length >= 3).map((term) => term.toLowerCase());
+    const enough = (hit: string[]): boolean => (longTerms.length >= 2 ? hit.filter((term) => longTerms.includes(term)).length : hit.length) >= 2;
+    const candidates: SessionContentHit[] = [];
+    for (const [sessionId, tally] of tallies) {
+      const everyTerm = terms.every((term) => tally.terms.includes(term));
+      const tier: 2 | 1 | 0 = everyTerm && channels.identifiers.length > 0 && channels.identifiers.every((term) => tally.terms.includes(term.text))
+        ? 2 : everyTerm ? 1 : 0;
+      if (tier === 0 && !enough(tally.terms)) { suppressed += 1; continue; }
+      candidates.push({ sessionId, tier, bestRank: tally.ranked ? tally.rank : null, hits: tally.hits, lastHitAt: tally.last, bestRowid: tally.best.rid,
+        terms: tally.terms, allTermsMessages: null, termHits: tally.terms.map((term) => ({ term, count: tally.termCounts.get(term) ?? 0 })),
+        channels: tally.channels, allInOneMessage: false });
+    }
+    const rest = candidates.filter((hit) => hit.tier === 0);
+    partial.push(...rest.sort(byScore).slice(0, TIER0_CAP));
+    suppressed += rest.length - partial.length;
+    // sessions with every term spread over messages rank after the ones that have them in one message
+    for (const hit of candidates.filter((candidate) => candidate.tier > 0)) strict.set(hit.sessionId, hit);
+  }
+  const ordered = [...strict.values()].sort(byScore).slice(0, SESSION_HIT_CAP);
+  return { sessions: [...ordered, ...partial.slice(0, Math.max(0, SESSION_HIT_CAP - ordered.length))], mode,
+    ranking: { strict: ordered.length, partial: partial.length, filled, suppressed, minTerms: 2, fillBelow: TIER0_FILL_BELOW } };
 }
 
-/** The search-result item for one message row, with hits marked «like this». */
+function byScore(a: SessionContentHit, b: SessionContentHit): number {
+  return b.tier - a.tier
+    || Number(b.allInOneMessage) - Number(a.allInOneMessage)
+    || b.terms.length - a.terms.length
+    || (a.bestRank ?? 0) - (b.bestRank ?? 0)
+    || b.hits - a.hits
+    || (b.lastHitAt ?? 0) - (a.lastHitAt ?? 0)
+    || a.sessionId.localeCompare(b.sessionId);
+}
+
+/** The search-result item for one message row, with hits marked «like this» and why it matched. */
 export function messageEvidenceItem(store: Store, rowid: number, q: string) {
   const row = store.db.query(`SELECT ${COLUMNS} FROM session_messages m JOIN sessions s ON s.id = m.session_id WHERE m.rowid = ?`)
     .get(rowid) as MessageEvidenceRow | null;
   if (!row) return null;
+  const channels = channelsFor(q, store.messageEntitiesReady());
+  const lower = (row.text ?? '').toLowerCase();
+  const terms = channels.terms.filter((term) => lower.includes(term.toLowerCase()));
   return { source_ref: sourceRef(row), role: row.role, kind: row.kind, timestamp: row.timestamp,
-    snippet: visibleHighlights(likeSnippet(row.text, planMessageQuery(q).terms, 60)) };
+    snippet: visibleHighlights(likeSnippet(row.text, channels.terms.length > 0 ? channels.terms : [q], 60)),
+    why: { terms, channels: [...(terms.some((term) => channels.identifiers.some((id) => id.text === term)) ? ['entity'] : []), ...(channels.plan.match != null ? ['fts5'] : []), ...(channels.plan.likes.length > 0 ? ['like'] : [])] } };
 }

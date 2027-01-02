@@ -1,5 +1,7 @@
 import { Database } from 'bun:sqlite';
-import { isFtsQueryError, likeAllTerms, likeClauses, likeSnippet, planMessageQuery, searchableRowSql } from './message-query.ts';
+import { isFtsQueryError, isSearchableTool, likeAllTerms, likeClauses, likeSnippet, planMessageQuery, searchableRowSql } from './message-query.ts';
+import { extractEntities } from './entities.ts';
+import { channelsFor, rowsMatchingAll, whyFor } from './message-evidence.ts';
 import { redactNullable } from './redact.ts';
 import { createHash } from 'node:crypto';
 import type {
@@ -284,6 +286,16 @@ CREATE INDEX IF NOT EXISTS idx_session_messages_session ON session_messages(sess
 CREATE VIRTUAL TABLE IF NOT EXISTS session_messages_fts USING fts5(
   text, content=session_messages, content_rowid=rowid, tokenize='trigram');
 ${ftsTriggerSql(true).join(';\n')};
+-- 标识符实体(INV-1608):从可检索的消息正文抽出的 INV 号 / git sha / uuid / 路径 / PR 号 /
+-- 跨系统引用 / 错误类名,给查询一条精确通道(trigram 只会子串匹配,"INV-1008" 会命中
+-- "INV-10085")。只抽全文索引本来就看得见的正文(脱敏之后),随消息行同写同删。
+CREATE TABLE IF NOT EXISTS message_entities (
+  message_id TEXT NOT NULL,
+  kind TEXT NOT NULL,
+  value TEXT COLLATE NOCASE NOT NULL,
+  PRIMARY KEY (message_id, kind, value)
+) WITHOUT ROWID;
+CREATE INDEX IF NOT EXISTS idx_message_entities_value ON message_entities(kind, value, message_id);
 -- 消息级行级续扫水位（字节偏移 + 行号 + 解析器版本）。
 CREATE TABLE IF NOT EXISTS session_index_state (
   path TEXT PRIMARY KEY,
@@ -998,6 +1010,12 @@ export class Store {
       this.upsertSessionIndexState({
         path: UPDATED_AT_RECONCILE_STATE_PATH, mtimeMs: Date.now(), size: 0, parsedBytes: 0, lines: fixed, parserVersion: 0,
       });
+    }
+    // 空库没有存量可补:标识符实体通道(INV-1608)直接就绪。有存量消息的库等扫描收尾的
+    // backfillMessageEntities,在那之前查询侧把标识符词当普通词处理(messageEntitiesReady),
+    // 不比改动前差。要放在 maintenance_state 建表之后。
+    if (!this.messageEntitiesReady() && db.query('SELECT 1 FROM session_messages LIMIT 1').get() == null) {
+      this.setMaintenanceState('message_entities.backfill', 'v1');
     }
   }
 
@@ -2765,9 +2783,52 @@ export class Store {
           row.fullText ?? null,
           row.parserVersion ?? null,
         );
+        this.replaceMessageEntities(row.id, row.text ?? null, row.kind !== 'tool_use' || isSearchableTool(row.toolName));
       }
     });
     return changed.length;
+  }
+
+  /**
+   * 一条消息的实体整体重写(INV-1608):正文只抽全文索引看得见的行(其余工具入参不进
+   * 搜索,也不进实体);行从可检索变成不可检索时实体要跟着清掉,所以不可检索也走删除。
+   * 实体表按 (message_id, kind, value) 主键去重,靠 INSERT OR IGNORE 幂等。
+   */
+  private replaceMessageEntities(messageId: string, text: string | null, searchable: boolean): void {
+    this.db.query('DELETE FROM message_entities WHERE message_id = ?').run(messageId);
+    if (!searchable || !text) return;
+    const insert = this.db.query('INSERT OR IGNORE INTO message_entities (message_id, kind, value) VALUES (?, ?, ?)');
+    for (const entity of extractEntities(text)) insert.run(messageId, entity.kind, entity.value);
+  }
+
+  /**
+   * 存量消息补实体(INV-1608):建表之前入库的行没有实体,扫描收尾一次性补齐,哨兵记在
+   * maintenance_state;中途失败不记哨兵,下一轮从头再来(重写是幂等的)。
+   * 返回处理的行数;已补过返回 0。
+   */
+  messageEntitiesReady(): boolean {
+    return this.getMaintenanceState('message_entities.backfill') === 'v1';
+  }
+
+  backfillMessageEntities(): number {
+    const KEY = 'message_entities.backfill';
+    if (this.messageEntitiesReady()) return 0;
+    let processed = 0;
+    this.withTransaction(() => {
+      // 逐行游标不物化:游标与 replaceMessageEntities 的写入同在一个事务里,
+      // 按 rowid 顺序读、按主键写,互不干扰。只扫可检索的行(与 upsert 口径一致)
+      const stmt = this.db.prepare(`SELECT m.id, m.text FROM session_messages m WHERE ${searchableRowSql('m')} ORDER BY m.rowid`);
+      try {
+        for (const row of stmt.iterate() as Generator<{ id: string; text: string | null; }>) {
+          this.replaceMessageEntities(row.id, row.text, true);
+          processed += 1;
+        }
+      } finally {
+        stmt.finalize();
+      }
+      this.setMaintenanceState(KEY, 'v1');
+    });
+    return processed;
   }
 
   /** 库内已有行的内容比对(id+全部业务列),供重扫去 churn。逐行主键点查,
@@ -2794,6 +2855,7 @@ export class Store {
   }
 
   deleteSessionMessages(sessionId: string): void {
+    this.db.query('DELETE FROM message_entities WHERE message_id IN (SELECT id FROM session_messages WHERE session_id = ?)').run(sessionId);
     this.db.query('DELETE FROM session_messages WHERE session_id = ?').run(sessionId);
   }
 
@@ -2982,9 +3044,10 @@ export class Store {
     return stale.length;
   }
 
-  /** 级联删除：session 本体 + repo 归属 + 消息索引 + 文件 touch + commit 归因 + Launch 边(FTS 由触发器同步）。 */
+  /** 级联删除：session 本体 + repo 归属 + 消息索引 + 文件 touch + commit 归因 + Launch 边(FTS 由触发器同步，实体先于消息行删）。 */
   deleteSession(id: string): void {
     this.withTransaction(() => {
+      this.db.query('DELETE FROM message_entities WHERE message_id IN (SELECT id FROM session_messages WHERE session_id = ?)').run(id);
       this.db.query('DELETE FROM session_messages WHERE session_id = ?').run(id);
       this.db.query('DELETE FROM session_file_touches WHERE session_id = ?').run(id);
       this.db.query('DELETE FROM session_commits WHERE session_id = ?').run(id);
@@ -4327,45 +4390,24 @@ export class Store {
   }
 
   /**
-   * 内容级搜索：trigram FTS5 命中按 session 聚合（count + 最佳片段）。
-   * trigram 最少 3 个字符，更短的查询回退 LIKE 子串扫描。
-   * snippet 里用 \u0001/\u0002 包住命中词，由展示层转高亮标签。
+   * 内容级搜索：命中按 session 聚合（count + 最佳片段）。每个词都必须出现(INV-899),
+   * 标识符词走实体表精确匹配,其余词长词 FTS / 短词 LIKE(INV-1608);与 message_search
+   * 同一条语句,结果附 tier 与 why。snippet 里用 \u0001/\u0002 包住命中词,由展示层转高亮标签。
    */
   searchSessionMessages(query: string, limit = 80): SessionMessageHit[] {
-    const plan = planMessageQuery(query);
-    if (plan.terms.length === 0) return [];
-    // Every term is required (INV-899, message-query.ts): long terms through FTS,
-    // short ones as LIKE in the same statement; all-short queries are LIKE only.
-    if (plan.match == null) return this.searchSessionMessagesLike(plan.likes, plan.terms, limit);
-    const shortTerms = plan.likes.length > 0 ? ` AND ${likeClauses('m.text', plan.likes.length)}` : '';
-    try {
-      const rows = this.db.query(
-        `SELECT m.session_id AS sessionId,
-                snippet(session_messages_fts, 0, char(1), char(2), '…', 24) AS snippet,
-                bm25(session_messages_fts) AS rank
-         FROM session_messages_fts
-         JOIN session_messages m ON m.rowid = session_messages_fts.rowid
-         WHERE session_messages_fts MATCH ?${shortTerms}
-         ORDER BY rank
-         LIMIT ?`,
-      ).all(plan.match, ...plan.likes, limit) as Array<{ sessionId: string; snippet: string; rank: number }>;
-      return aggregateMessageHits(rows.map((row) => ({ sessionId: row.sessionId, snippet: row.snippet })));
-    } catch (error) {
-      // 只有 FTS 拒绝查询本身才兜底到 LIKE;库锁/损坏等错误照常抛出(INV-904)
-      if (!isFtsQueryError(error)) throw error;
-      return this.searchSessionMessagesLike(likeAllTerms(plan), plan.terms, limit);
+    const channels = channelsFor(query, this.messageEntitiesReady());
+    if (channels.terms.length === 0) return [];
+    const { rows } = rowsMatchingAll(this, '1 = 1', [], channels, limit, 0, 24, true);
+    const snippetTerms = channels.plan.terms.length > 0 ? channels.plan.terms : channels.terms;
+    const bySession = new Map<string, SessionMessageHit>();
+    for (const row of rows) {
+      const why = whyFor(channels, row.text);
+      const hit = bySession.get(row.sessionId);
+      if (hit) { hit.count += 1; continue; }
+      bySession.set(row.sessionId, { sessionId: row.sessionId, count: 1,
+        snippet: row.snippet ?? likeSnippet(row.text ?? '', snippetTerms), tier: why.tier, why });
     }
-  }
-
-  private searchSessionMessagesLike(patterns: string[], terms: string[], limit: number): SessionMessageHit[] {
-    const rows = this.db.query(
-      `SELECT session_id AS sessionId, text
-       FROM session_messages m
-       WHERE ${searchableRowSql('m')} AND ${likeClauses('m.text', patterns.length)}
-       ORDER BY timestamp DESC
-       LIMIT ?`,
-    ).all(...patterns, limit) as Array<{ sessionId: string; text: string | null }>;
-    return aggregateMessageHits(rows.map((row) => ({ sessionId: row.sessionId, snippet: likeSnippet(row.text ?? '', terms) })));
+    return [...bySession.values()];
   }
 
   // ── Agent 记忆(INV-3747) ──────────────────────────────────────────
@@ -4760,18 +4802,6 @@ function commitEvidenceOf(row: { kind: string; evidence: string | null }): Sessi
 }
 
 /** 命中行聚合成每 session 一条：保留最好（最靠前）的片段，统计命中条数。 */
-function aggregateMessageHits(rows: Array<{ sessionId: string; snippet: string }>): SessionMessageHit[] {  const bySession = new Map<string, SessionMessageHit>();
-  for (const row of rows) {
-    const hit = bySession.get(row.sessionId);
-    if (hit) {
-      hit.count += 1;
-    } else {
-      bySession.set(row.sessionId, { sessionId: row.sessionId, count: 1, snippet: row.snippet });
-    }
-  }
-  return [...bySession.values()];
-}
-
 function stripGlmRegion(extra: Record<string, string>): Record<string, string> {
   const { region: _region, ...rest } = extra ?? {};
   return rest;

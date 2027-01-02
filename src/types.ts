@@ -253,6 +253,10 @@ export interface SessionMessageHit {
   sessionId: string;
   count: number;
   snippet: string;
+  /** 2 = an identifier matched exactly (or the query appears verbatim); 1 = every term matched (INV-1608). */
+  tier?: 2 | 1;
+  /** Terms hit and the channels that found them. */
+  why?: { channels: string[]; terms: string[] };
 }
 
 /** session_links 表行:session ↔ session 关系边(Launch 实体,§1.4b)。 */

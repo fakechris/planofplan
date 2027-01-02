@@ -125,3 +125,59 @@ export function isFtsQueryError(error: unknown): boolean {
 export function visibleHighlights(snippet: string): string {
   return snippet.replaceAll('\u0001', '«').replaceAll('\u0002', '»');
 }
+
+// ── 标识符通道 (INV-1608) ──────────────────────────────────────────────
+//
+// A term that is an identifier (an INV number, a commit sha, a path, a PR
+// number, a uuid, a cross-system reference, an error class) is not ranked as
+// free text: the trigram index matches substrings, so "INV-1008" ranks
+// "INV-10085" equal and a short sha cannot be told from a longer hex run.
+// Such terms are looked up exactly in message_entities instead (hex, uuid and
+// path prefixes match by prefix), and the remaining terms go to FTS / LIKE as
+// before. The classification mirrors src/entities.ts: whatever a query can be
+// classified as, the extractor already indexed wherever it occurs.
+
+export interface IdentifierTerm {
+  /** As typed, for the why line. */
+  text: string;
+  /** Entity kinds to look in (a bare 8-hex term is a sha prefix or a uuid prefix). */
+  kinds: string[];
+  /** Canonical lookup value. */
+  value: string;
+  /** Match values that start with the term (sha / uuid / path prefixes). */
+  prefix: boolean;
+  /** Also match values that end with "/"+term (a query by the tail of an absolute path). */
+  suffix: boolean;
+}
+
+const PATH_TERM_RE = /^(\.{1,2}\/|~\/|\/)?[A-Za-z0-9_@+.~-]+(\/[A-Za-z0-9_@+.~-]+)+(:\d+(?:-\d+)?)?$/;
+
+export function identifierTerms(query: string): IdentifierTerm[] {
+  const out: IdentifierTerm[] = [];
+  for (const term of query.trim().split(/\s+/).filter(Boolean)) {
+    if (/^inv-\d{1,7}$/i.test(term)) out.push({ text: term, kinds: ['inv'], value: `INV-${term.slice(4)}`, prefix: false, suffix: false });
+    else if (/^[0-9a-f]{8}-[0-9a-f-]+$/i.test(term)) out.push({ text: term, kinds: ['uuid'], value: term.toLowerCase(), prefix: true, suffix: false });
+    else if (/^[0-9a-f]{7,40}$/i.test(term)) out.push({ text: term, kinds: term.length === 8 ? ['sha', 'uuid'] : ['sha'], value: term.toLowerCase(), prefix: true, suffix: false });
+    else if (/^#\d{3,5}$/.test(term)) out.push({ text: term, kinds: ['pr'], value: term, prefix: false, suffix: false });
+    else if (/^(ovp:\/\/|inv:|pop:)\S+$/i.test(term)) out.push({ text: term, kinds: ['ref'], value: term.replace(/^(ovp|inv|pop)/i, (scheme) => scheme.toLowerCase()), prefix: false, suffix: false });
+    else if (/^\w+(Error|Exception|Timeout)$/.test(term)) out.push({ text: term, kinds: ['error'], value: term, prefix: false, suffix: false });
+    else if (PATH_TERM_RE.test(term)) {
+      const value = term.replace(/:\d+(?:-\d+)?$/, '').replace(/^\.\//, '');
+      out.push({ text: term, kinds: ['path'], value, prefix: true, suffix: !value.startsWith('/') && !value.startsWith('~') });
+    }
+  }
+  return out;
+}
+
+/** SQL making a message row satisfy one identifier term, plus its bound parameters. `m` is the session_messages alias. */
+export function entityClause(term: IdentifierTerm, m = 'm'): { sql: string; params: string[] } {
+  const sql = [`${m}.id IN (SELECT message_id FROM message_entities WHERE kind IN (${term.kinds.map(() => '?').join(',')}) AND value = ?`];
+  const params = [...term.kinds, term.value];
+  if (term.prefix) { sql.push(" OR value LIKE ? ESCAPE '\\'"); params.push(`${escapeLike(term.value)}%`); }
+  if (term.suffix) { sql.push(" OR value LIKE ? ESCAPE '\\'"); params.push(`%/${escapeLike(term.value)}`); }
+  return { sql: `${sql.join('')})`, params };
+}
+
+function escapeLike(value: string): string {
+  return value.replace(/[\\%_]/g, (ch) => `\\${ch}`);
+}
