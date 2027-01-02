@@ -96,8 +96,25 @@
 ## zcode
 
 - **存储**：自有 SQLite（`db/db.sqlite` 或 `db.sqlite`），`part` 表自带稳定 id。
-- **WAL 坑**：主文件 mtime 在 WAL 模式下不可信——**总是重扫**，幂等 upsert 保全
-  正确性（part id 稳定）。消息直接读其 SQLite 而非 jsonl。
+- **WAL 坑**：主文件 mtime 在 WAL 模式下不可信，字节水位用不上。消息直接读其
+  SQLite 而非 jsonl；part id 稳定，upsert 幂等。
+- **按会话的变更信号（INV-4021）**：每轮对 `part` 做一次索引-only 的分组计数
+  （本机 32 万行约 90 毫秒）取每个会话的行数，连同 zcode 自己的
+  `session.time_updated` 一起记在 `zcode_session_state`；两者都和上一轮一样的
+  会话不重抽，消息 / touch / 目击沿用。原地更新（工具调用 pending → completed、
+  assistant 消息补全）不加行、只抬 `time_updated`，在 zcode 里同时抬
+  `session.time_updated`（本机快照 385 个会话、17.5 万次原地更新，没有一次 part
+  比 session 行新），所以行数加 session 时间够用。不直接对 `part` 取
+  `max(time_updated)`：那要读遍大字段所在的叶页，本机实测 4–6 秒。
+- **核对**：便宜信号假定「原地更新会碰 session 行」。每轮挑最久没核对的一个
+  会话，用精确聚合（行数 + `max(part.time_updated)`，按会话走索引，最大的会话
+  约 3 秒）和记下的比，变了而便宜信号没变的当场重抽；全部会话轮一遍要会话数
+  那么多轮。
+- **语义**：信号在抽取完整走完后的同一个事务里记，中途失败或整块回滚的会话
+  不记，下一轮照旧重抽；保留期外被裁过、之后保留期调大的会话即使信号没变也
+  重抽一次；解析器版本变了全部重抽；会话从 zcode 库里消失或在这里被删，信号
+  行跟着删。此前每轮整库重抽（本机 117 个会话 42–82 秒），是稳态一轮扫描几乎
+  全部的耗时；现在没人动 zcode 时一轮 0.3–0.7 秒，有一个活跃会话时只重抽它。
 
 ## factory（Droid）
 

@@ -37,6 +37,8 @@ export interface ZcodeSessionExtraction {
   /** 头部 TOUCH_BYTES 内的已解析 part(zcode 的 repo/touch 归因原料),
    *  与通用 JSONL 路径同语义;替代旧 recordsFromZcodeDb 的第三趟全量。 */
   headRecords: unknown[];
+  /** 抽取时精确的 max(part.time_updated)(INV-4021 的核对基准)。 */
+  partUpdated: number;
 }
 
 interface TouchSpec {
@@ -49,6 +51,33 @@ interface TouchSpec {
   cwd: string | null;
 }
 
+/**
+ * 每个会话的 part 行数(INV-4021),索引-only 的分组计数(part_session_idx),本机 32 万 part
+ * 上约 90 毫秒:抓新增与删除。行数一样时的原地更新(工具调用 pending → completed)靠
+ * zcode 自己的 session.time_updated 判断,不在这里——对 part 表取 max(time_updated) 要
+ * 读遍大字段所在的叶页,本机实测 4–6 秒,空转一轮也省不下来。
+ */
+export function zcodePartCounts(db: Database): Map<string, number> {
+  const counts = new Map<string, number>();
+  for (const row of db.query('SELECT session_id, count(*) AS n FROM part GROUP BY session_id').iterate() as Generator<{ session_id: string; n: number }>) {
+    counts.set(row.session_id, row.n);
+  }
+  return counts;
+}
+
+/** part 表有没有 time_updated 列(更老的库、测试夹具可能没有)。 */
+function partHasTimeUpdated(db: Database): boolean {
+  return (db.query('PRAGMA table_info(part)').all() as Array<{ name: string }>).some((column) => column.name === 'time_updated');
+}
+
+/** 一个会话精确的 part 行数与 max(time_updated):只给每轮一次的核对用。没有该列就只有行数。 */
+export function zcodePartStamp(db: Database, nativeId: string): { parts: number; partUpdated: number } {
+  const row = partHasTimeUpdated(db)
+    ? db.query('SELECT count(*) AS parts, coalesce(max(time_updated), 0) AS part_updated FROM part WHERE session_id = ?').get(nativeId) as { parts: number; part_updated: number }
+    : db.query('SELECT count(*) AS parts, 0 AS part_updated FROM part WHERE session_id = ?').get(nativeId) as { parts: number; part_updated: number };
+  return { parts: row.parts, partUpdated: row.part_updated };
+}
+
 export function extractZcodeSession(
   db: Database,
   nativeId: string,
@@ -56,11 +85,11 @@ export function extractZcodeSession(
   fallbackCwd: string | null,
 ): ZcodeSessionExtraction {
   const messages: SessionMessageRow[] = [];
-  const { touches, witnesses, messageWitnesses, headRecords } = extractZcodeSessionStreaming(
+  const { touches, witnesses, messageWitnesses, headRecords, partUpdated } = extractZcodeSessionStreaming(
     db, nativeId, sessionId, fallbackCwd,
     (batch) => { messages.push(...batch); },
   );
-  return { messages, touches, witnesses, messageWitnesses, headRecords };
+  return { messages, touches, witnesses, messageWitnesses, headRecords, partUpdated };
 }
 
 /**
@@ -75,7 +104,7 @@ export function extractZcodeSessionStreaming(
   sessionId: string,
   fallbackCwd: string | null,
   onMessages: (rows: SessionMessageRow[]) => void,
-): { touches: SessionFileTouch[]; witnesses: CommitWitness[]; messageWitnesses: CommitMessageWitness[]; headRecords: unknown[] } {
+): { touches: SessionFileTouch[]; witnesses: CommitWitness[]; messageWitnesses: CommitMessageWitness[]; headRecords: unknown[]; partUpdated: number } {
   const witnesses: CommitWitness[] = [];
   const messageWitnesses: CommitMessageWitness[] = [];
   const touchSpecs: TouchSpec[] = [];
@@ -86,9 +115,11 @@ export function extractZcodeSessionStreaming(
   let batchBytes = 0;
   const headRecords: unknown[] = [];
   let approxBytes = 0;
+  // 抽取时精确的 max(part.time_updated)(INV-4021 的核对基准)
+  let partUpdated = 0;
 
   const stmt = db.query(
-    `SELECT p.id AS part_id, p.time_created AS part_created, m.data AS message, p.data AS part, m.time_created AS created
+    `SELECT p.id AS part_id, p.time_created AS part_created, ${partHasTimeUpdated(db) ? 'p.time_updated' : 'NULL'} AS part_updated, m.data AS message, p.data AS part, m.time_created AS created
      FROM part p JOIN message m ON m.id = p.message_id
      WHERE p.session_id = ?
      ORDER BY m.time_created, p.sequence, p.time_created`,
@@ -97,11 +128,13 @@ export function extractZcodeSessionStreaming(
   for (const row of stmt.iterate(nativeId) as Generator<{
     part_id: string;
     part_created: number | null;
+    part_updated: number | null;
     message: string;
     part: string;
     created: number | null;
   }>) {
     seq += 1;
+    if (row.part_updated != null && row.part_updated > partUpdated) partUpdated = row.part_updated;
     partRefs.push({ id: row.part_id, created: row.created, partCreated: row.part_created });
     let role: string | undefined;
     let part: {
@@ -203,5 +236,5 @@ export function extractZcodeSessionStreaming(
     ts: spec.ts,
     ordinal: (positionById.get(spec.partId) ?? 0) * 1000 + (spec.fIdx >= 0 ? spec.fIdx : 0),
   }));
-  return { touches, witnesses, messageWitnesses, headRecords };
+  return { touches, witnesses, messageWitnesses, headRecords, partUpdated };
 }
