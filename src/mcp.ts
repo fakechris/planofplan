@@ -242,12 +242,17 @@ function toolSessionSearch(store: Store, args: Record<string, unknown>): string 
   const total = content.sessions.length;
   const scored = [...candidates.values()].map((session) => {
     const found = contentById.get(session.id);
-    // Content: 1.0 for the best-ranked session down toward 0 for the last; title/project: +0.5.
-    const contentScore = found ? 1 - found.index / Math.max(1, total) : 0;
-    const score = contentScore + (metaMatched.has(session.id) ? 0.5 : 0);
+    // Tier first (INV-1608): 2 = an identifier matched exactly or the query appears verbatim,
+    // 1 = every term hit, 0 = only some terms; within the tier the best-ranked session
+    // comes first; a title/project match adds weight, but never lifts a title-only match
+    // above a session that matched the content.
+    const tier = found?.hit.tier ?? 0;
+    const contentScore = found ? (tier === 2 ? 1 : tier === 1 ? 0.7 : 0.35) - 0.1 * (found.index / Math.max(1, total)) : 0;
+    const score = contentScore + (metaMatched.has(session.id) ? 0.3 : 0);
     return { session, found: found?.hit ?? null, score };
   });
   scored.sort((a, b) => b.score - a.score
+    || (b.found?.tier ?? 0) - (a.found?.tier ?? 0)
     || (b.found?.hits ?? 0) - (a.found?.hits ?? 0)
     || b.session.updatedAt - a.session.updatedAt);
   if (scored.length === 0) return `No sessions match "${q}" in the last ${days} days.`;
@@ -255,12 +260,15 @@ function toolSessionSearch(store: Store, args: Record<string, unknown>): string 
   const shown = Math.min(limit, scored.length);
   const lines: string[] = [
     `${scored.length} session(s) match "${q}" (last ${days} days, showing ${shown}).`,
-    `Ranked by the best-matching message (${content.mode === 'fts5' || content.mode === 'fts5+like' ? 'full-text relevance' : 'hit count'}); a title/project match adds weight; ties by hit count, then recency.`,
+    'Ranked by tier (2 = identifier matched exactly or query verbatim, 1 = every term, 0 = some terms), then by the best-matching message (relevance, hit count, recency); a title/project match adds weight.',
   ];
   for (const { session, found } of scored.slice(0, limit)) {
     const date = new Date(session.updatedAt).toISOString().slice(0, 16).replace('T', ' ');
     const title = clipLine(requirements.get(session.id)?.text ?? session.title ?? '无标题', 160);
-    const why = [found ? `${found.hits} hit${found.hits === 1 ? '' : 's'}` : null, metaMatched.has(session.id) ? 'title/project match' : null].filter(Boolean).join(', ');
+    const why = [
+      found ? `tier ${found.tier} · ${found.allTermsMessages != null ? `every term in ${found.allTermsMessages} message${found.allTermsMessages === 1 ? '' : 's'} · ${found.terms.join(', ')}` : found.termHits.map((hit) => `${hit.term} ×${hit.count}`).join(', ')} (${found.channels.join('+')})` : null,
+      metaMatched.has(session.id) ? 'title/project match' : null,
+    ].filter(Boolean).join(' · ');
     lines.push(`- [${session.provider}] ${date} ${title} (${session.id}) — ${why}`);
     const item = found ? messageEvidenceItem(store, found.bestRowid, q) : null;
     if (item) {
@@ -269,6 +277,11 @@ function toolSessionSearch(store: Store, args: Record<string, unknown>): string 
       lines.push(`  source_ref=${JSON.stringify(item.source_ref)}`);
     }
   }
+  // no full match at all: say that weaker ones existed instead of returning an empty-looking answer
+  if (content.ranking.strict === 0 && content.ranking.suppressed > 0) {
+    lines.push(`Note: ${content.ranking.suppressed} session(s) matched fewer than the ${content.ranking.minTerms} terms a tier-0 match needs and were not listed — they share only one term with the query. A match is not ruled out; try fewer terms.`);
+  }
+  if (content.ranking.partial > 0) lines.push(`Note: ${content.ranking.partial} session(s) listed at tier 0 matched only some terms.`);
   lines.push(`Message search mode: ${content.mode}. Search indexes bounded excerpts; read_message returns retained full text; message_search lists every matching message.`);
   lines.push(truncationNote(shown, scored.length, 'pass a higher limit (max 30), narrow the query, or shorten days').trim());
   return lines.filter((line) => line !== '').join('\n');

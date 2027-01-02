@@ -47,7 +47,7 @@ describe('session_search ranks by relevance (INV-901)', () => {
     const text = sessionSearch(seeded(), { q: 'involute deployment' });
     expect(order(text)[0]).toBe('claude:focused');
     expect(order(text)).toContain('claude:titled'); // title/project matches take part
-    expect(text).toContain('Ranked by the best-matching message');
+    expect(text).toContain('Ranked by tier'); // INV-1608: tiers first, then the best-matching message
   });
 
   test('every matching message counts: the long session reports all its hits', () => {

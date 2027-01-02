@@ -1980,6 +1980,10 @@ export async function collectSessionCatalog(store: Store, options: SessionCollec
     if (Number.isFinite(retentionDays) && retentionDays > 0) {
       store.pruneSessionDataBefore(Date.now() - retentionDays * DAY_MS);
     }
+    // 存量消息补标识符实体(INV-1608):一次性,建表之前入库的行在这里补齐;放在裁剪
+    // 之后,刚被裁掉的消息不必再抽。失败不记哨兵,下一轮重来。
+    const backfilled = store.backfillMessageEntities();
+    if (backfilled > 0) scanTrace(`entities-backfilled rows=${backfilled}`);
     // 库空间治理(INV-1329):空闲页超阈值才动手(未激活的老库一次性
     // auto_vacuum=INCREMENTAL + VACUUM,已激活的增量回收),并截断 WAL。
     // 均为 best-effort:库忙(BUSY)时留给下一轮扫描。

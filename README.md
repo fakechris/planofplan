@@ -125,7 +125,10 @@ daemon 在 `POST http://localhost:<port>/mcp` 提供只读 MCP（streamable HTTP
 
 - `plan_quota_status` 各订阅的配额窗口、重置倒计时与本地消耗预测
 - `usage_summary` 本地日志的 token 用量/成本估算（按天/provider/模型）
-- `session_search` 跨全部 agent 会话的元数据 ∪ 消息正文 FTS 搜索
+- `session_search` 跨全部 agent 会话的元数据 ∪ 消息正文搜索，按 (tier, score) 排名：
+  标识符精确命中 / 查询逐字出现为 tier 2，每个词都命中（同一条消息里，或分散在该会话的
+  多条消息里）为 tier 1，只命中部分词为 tier 0（至少两个词才列出，被略去的会计数说明）；
+  每行带命中的词与通道（INV-1608）
   （`exclude` 参数可排除调用者自己的 session id——agent 搜历史时不把当前会话误当证据）
 - `read_session` 分页深读一条会话的消息正文（信封已过滤；每条截 2000 字符，
   整页有字节预算，页尾给出 `Use offset=N to continue` 续读指示）
@@ -135,7 +138,9 @@ daemon 在 `POST http://localhost:<port>/mcp` 提供只读 MCP（streamable HTTP
 - `lineage_report` 需求 × commit × token 消耗的谱系周报，附偏差裁决段（INV-2167：
   只报差异，四分类 PROPOSE FIX/CONTEST/ESCALATE/DECLINE；CONTEST 附可两跳核验的
   引用，无可解析引用自动降级 ESCALATE；全一致输出 No drift detected）
-- `message_search` 消息级搜索，返回稳定的 `SourceRef`（引用证据用）
+- `message_search` 消息级搜索，返回稳定的 `SourceRef`（引用证据用）；查询里的标识符
+  （INV 号 / git sha / 路径 / PR 号 / uuid / `pop:` 等引用 / 错误类名）走实体表精确命中，
+  `INV-1008` 不会命中 `INV-10085`，每条结果带 `why`（tier、命中的词、通道）
 - `read_message` 按完整 `SourceRef` 读取消息快照（保留换行与代码块，`next_cursor` 续读；
   源日志已变化时返回 `STALE_SOURCE`）
 - `session_handoff` 导出会话或单个需求的交接包（三段信封 INV-2168：Core 自包含摘要 /
